@@ -2,18 +2,22 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 // Public browser-safe configuration ONLY.
 // SUPABASE_SERVICE_ROLE_KEY is NEVER referenced or exposed in frontend code.
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
+const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim();
+const supabasePublishableKey = (
+  (import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined) ||
+  (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)
+)?.trim();
 
 export const isSupabaseConfigured = Boolean(
   supabaseUrl &&
-    supabaseAnonKey &&
+    supabasePublishableKey &&
     !supabaseUrl.includes('your-project-ref') &&
-    !supabaseAnonKey.includes('your-supabase-anon')
+    !supabasePublishableKey.includes('your-supabase-anon') &&
+    !supabasePublishableKey.includes('your-supabase-publishable')
 );
 
 export const supabase: SupabaseClient | null = isSupabaseConfigured
-  ? createClient(supabaseUrl!, supabaseAnonKey!, {
+  ? createClient(supabaseUrl!, supabasePublishableKey!, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,

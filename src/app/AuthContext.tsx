@@ -55,6 +55,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const { data } = await supabase.auth.getSession();
         if (data.session?.access_token) {
           setAuthToken(data.session.access_token);
+          try {
+            const me = await apiRequest<{ user: AuthUser }>('/api/auth/me');
+            setUser(me.user);
+          } catch {
+            setAuthToken(null);
+          }
         }
       }
       setLoading(false);
@@ -67,23 +73,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const { data, error } = await supabase.auth.signInWithPassword({ email, password });
       if (error || !data.session) throw new Error(error?.message || 'Invalid credentials');
       setAuthToken(data.session.access_token);
-      const { data: roleRow } = await supabase.from('user_roles').select('role').eq('user_id', data.user.id).maybeSingle();
-      const { data: prof } = await supabase.from('profiles').select('full_name, status').eq('id', data.user.id).maybeSingle();
-      if (prof?.status && prof.status !== 'active') {
+      try {
+        const me = await apiRequest<{ user: AuthUser }>('/api/auth/me');
+        setUser(me.user);
+        return;
+      } catch (err) {
         await supabase.auth.signOut();
         setAuthToken(null);
-        throw new Error('Your account is deactivated.');
+        throw err instanceof Error ? err : new Error('Failed to verify session with the server.');
       }
-      const { data: memberships } = await supabase.from('institute_memberships').select('institute_id').eq('user_id', data.user.id).eq('is_active', true);
-      setUser({
-        id: data.user.id,
-        email: data.user.email || email,
-        full_name: prof?.full_name || data.user.user_metadata?.full_name || email,
-        role: (roleRow?.role as AuthUser['role']) || 'student',
-        status: 'active',
-        institute_ids: (memberships || []).map((m) => m.institute_id),
-      });
-      return;
     }
     const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/login', {
       method: 'POST',

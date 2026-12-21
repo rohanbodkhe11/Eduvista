@@ -30,18 +30,33 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   }
 
   const res = await fetch(path, { ...options, headers });
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+
   let payload: Record<string, unknown> = {};
-  try {
-    payload = await res.json();
-  } catch {
-    payload = {};
+  if (isJson) {
+    try {
+      payload = await res.json();
+    } catch {
+      payload = {};
+    }
+  } else {
+    if (res.ok) {
+      throw new ApiError(
+        `API routing error: ${path} returned non-JSON content (${res.status}). Ensure Vercel serverless API routes under /api are deployed.`,
+        res.status
+      );
+    }
   }
 
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/bootstrap' && onUnauthorized) {
       onUnauthorized();
     }
-    throw new ApiError(String(payload.error || `Request failed (${res.status})`), res.status);
+    const fallbackMsg = !isJson
+      ? `Server returned non-JSON response (${res.status}). Check API routing and server configuration.`
+      : `Request failed (${res.status})`;
+    throw new ApiError(String(payload.error || fallbackMsg), res.status);
   }
   return payload as T;
 }

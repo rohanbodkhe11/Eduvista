@@ -260,14 +260,19 @@ export function LoginPage() {
             </div>
           )}
 
-          {systemInfo && !systemInfo.pg_configured && !systemInfo.supabase_configured && (
+          {systemInfo && !systemInfo.pg_configured && (
             <div className="mb-5 flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100 leading-relaxed">
               <Database className="h-4 w-4 shrink-0 mt-0.5 text-[#F5B942]" />
               <div>
                 <div className="font-semibold text-amber-200">Database connection required</div>
                 <p className="mt-0.5 text-amber-100/80">
-                  Add <code className="font-mono text-[11px] bg-black/30 px-1 py-0.5 rounded">SUPABASE_DB_URL</code> in Settings → Secrets to connect EduVista to your live PostgreSQL database.
+                  Set <code className="font-mono text-[11px] bg-black/30 px-1 py-0.5 rounded">SUPABASE_DB_URL</code> (Supabase Transaction Pooler, port 6543) in your Vercel Environment Variables or Settings → Secrets, then redeploy.
                 </p>
+                {systemInfo.pg_error && (
+                  <p className="mt-1 font-mono text-[10px] text-amber-200/80 break-words">
+                    {systemInfo.pg_error}
+                  </p>
+                )}
               </div>
             </div>
           )}

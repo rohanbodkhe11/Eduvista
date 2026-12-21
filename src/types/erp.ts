@@ -390,6 +390,7 @@ export interface SystemModeInfo {
   supabase_configured: boolean;
   pg_configured?: boolean;
   pg_table_count?: number;
+  pg_pool_mode?: string;
   pg_error?: string;
   needs_bootstrap: boolean;
   ai_configured: boolean;

@@ -2,36 +2,126 @@ import pg from 'pg';
 
 const { Pool } = pg;
 
-let pool: pg.Pool | null = null;
+declare global {
+  // eslint-disable-next-line no-var
+  var __eduvistaPgPool: pg.Pool | undefined;
+  // eslint-disable-next-line no-var
+  var __eduvistaPgPoolKey: string | undefined;
+}
+
+const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+export function getPoolConnectionString(): string | null {
+  const url = process.env.SUPABASE_DB_URL?.trim();
+  if (!url) return null;
+  if (url.includes('[YOUR-PASSWORD]') || url.includes('[PROJECT-REF]')) return null;
+  if (!url.startsWith('postgres://') && !url.startsWith('postgresql://')) return null;
+  return url;
+}
 
 export function isPgConfigured(): boolean {
-  const url = process.env.SUPABASE_DB_URL;
-  return Boolean(url && !url.includes('[YOUR-PASSWORD]') && url.startsWith('postgres'));
+  return getPoolConnectionString() !== null;
+}
+
+export function getConnectionMode(): 'transaction_pooler' | 'session_pooler' | 'direct' | 'unknown' | 'unconfigured' {
+  const url = getPoolConnectionString();
+  if (!url) return 'unconfigured';
+  try {
+    const parsed = new URL(url);
+    const isPoolerHost = parsed.hostname.endsWith('.pooler.supabase.com');
+    const port = parsed.port || '5432';
+    if (port === '6543') return 'transaction_pooler';
+    if (isPoolerHost && port === '5432') return 'session_pooler';
+    if (!isPoolerHost) return 'direct';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export function sanitizePgError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : 'Database connection error';
+  // Strip any accidental credentials or connection URLs from error text
+  return raw
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[redacted-db-url]')
+    .replace(/password=[^\s&;'"]+/gi, 'password=[redacted]');
 }
 
 export function getPgPool(): pg.Pool | null {
-  if (!isPgConfigured()) return null;
-  if (!pool) {
-    pool = new Pool({
-      connectionString: process.env.SUPABASE_DB_URL,
-      ssl: { rejectUnauthorized: false },
-      max: 10,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
-    });
+  const connString = getPoolConnectionString();
+  if (!connString) return null;
+
+  // Reuse existing pool across warm Vercel serverless invocations unless env rotated
+  if (globalThis.__eduvistaPgPool && globalThis.__eduvistaPgPoolKey === connString) {
+    return globalThis.__eduvistaPgPool;
   }
+
+  // Close previous pool if connection string changed
+  if (globalThis.__eduvistaPgPool) {
+    globalThis.__eduvistaPgPool.end().catch(() => {});
+    globalThis.__eduvistaPgPool = undefined;
+  }
+
+  const caCert = process.env.SUPABASE_DB_CA_CERT?.replace(/\\n/g, '\n');
+  const sslConfig: pg.ConnectionConfig['ssl'] = caCert
+    ? { ca: caCert, rejectUnauthorized: true }
+    : { rejectUnauthorized: false };
+
+  const pool = new Pool({
+    connectionString: connString,
+    ssl: sslConfig,
+    max: isServerless ? 3 : 10,
+    min: 0,
+    idleTimeoutMillis: isServerless ? 10000 : 30000,
+    connectionTimeoutMillis: 10000,
+    allowExitOnIdle: true,
+    statement_timeout: 15000,
+  });
+
+  pool.on('error', (err) => {
+    console.error('[EduVista DB Pool Error]', sanitizePgError(err));
+  });
+
+  globalThis.__eduvistaPgPool = pool;
+  globalThis.__eduvistaPgPoolKey = connString;
   return pool;
 }
 
-export async function testPgConnection(): Promise<{ ok: boolean; tableCount: number; error?: string }> {
+export async function testPgConnection(): Promise<{
+  ok: boolean;
+  tableCount: number;
+  poolMode: string;
+  latencyMs?: number;
+  error?: string;
+}> {
+  const poolMode = getConnectionMode();
   const p = getPgPool();
-  if (!p) return { ok: false, tableCount: 0, error: 'SUPABASE_DB_URL not set' };
+  if (!p) {
+    return {
+      ok: false,
+      tableCount: 0,
+      poolMode,
+      error: 'SUPABASE_DB_URL is not configured on the server.',
+    };
+  }
+  const start = Date.now();
   try {
     const res = await p.query(
       "SELECT count(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public'"
     );
-    return { ok: true, tableCount: res.rows[0]?.cnt ?? 0 };
+    return {
+      ok: true,
+      tableCount: res.rows[0]?.cnt ?? 0,
+      poolMode,
+      latencyMs: Date.now() - start,
+    };
   } catch (err) {
-    return { ok: false, tableCount: 0, error: err instanceof Error ? err.message : 'Connection failed' };
+    return {
+      ok: false,
+      tableCount: 0,
+      poolMode,
+      latencyMs: Date.now() - start,
+      error: sanitizePgError(err),
+    };
   }
 }

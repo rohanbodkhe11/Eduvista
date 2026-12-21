@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <defs>
+    <linearGradient id="evIconBg" x1="12" y1="8" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#101B3D" />
+      <stop offset="55%" stop-color="#192D66" />
+      <stop offset="100%" stop-color="#0B1228" />
+    </linearGradient>
+    <linearGradient id="evIconRing" x1="18" y1="100" x2="102" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="55%" stop-color="#5B4CF5" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="evIconGold" x1="52" y1="14" x2="68" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE69A" />
+      <stop offset="100%" stop-color="#F5B942" />
+    </linearGradient>
+    <linearGradient id="evBookLeft" x1="28" y1="78" x2="60" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    <linearGradient id="evBookRight" x1="60" y1="78" x2="92" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6D28D9" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded emblem container -->
+  <rect x="4" y="4" width="112" height="112" rx="28" fill="url(#evIconBg)" stroke="rgba(255,255,255,0.12)" stroke-width="1.5" />
+
+  <!-- Subtle outer progress ring & gold accent dot -->
+  <circle cx="60" cy="60" r="46" stroke="url(#evIconRing)" stroke-width="4" stroke-dasharray="224 66" stroke-linecap="round" transform="rotate(-118 60 60)" />
+  <circle cx="60" cy="60" r="40" stroke="rgba(255,255,255,0.08)" stroke-width="1" />
+  <circle cx="88" cy="24" r="3" fill="#F5B942" opacity="0.9" />
+
+  <!-- Gold Star of Excellence -->
+  <path d="M60 19L63.1 26.7L71.4 27.3L65 32.6L67 40.7L60 36.2L53 40.7L55 32.6L48.6 27.3L56.9 26.7L60 19Z" fill="url(#evIconGold)" />
+
+  <!-- Graduation Cap -->
+  <path d="M60 40L88 51.2L60 62.4L32 51.2L60 40Z" fill="#FFFFFF" />
+  <path d="M44 57.2L60 63.6L76 57.2V62.8C76 66.2 68.8 68.6 60 68.6C51.2 68.6 44 66.2 44 62.8V57.2Z" fill="#CBD5E1" fill-opacity="0.35" />
+  <path d="M84.5 53V65.5" stroke="#F5B942" stroke-width="2.6" stroke-linecap="round" />
+  <circle cx="84.5" cy="67.5" r="2.8" fill="#F5B942" />
+
+  <!-- Three Student-Inspired Figures rising from the book -->
+  <g>
+    <!-- Left student -->
+    <circle cx="43.5" cy="70.5" r="3.4" fill="#93C5FD" />
+    <path d="M36.5 81.5C37.5 77 40.2 75 43.5 75C46.8 75 49.5 77 50.5 81.5" stroke="#93C5FD" stroke-width="2.6" stroke-linecap="round" />
+    <!-- Center student -->
+    <circle cx="60" cy="68" r="3.9" fill="#FFFFFF" />
+    <path d="M52 80.5C53.2 75.5 56.2 73 60 73C63.8 73 66.8 75.5 68 80.5" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" />
+    <!-- Right student -->
+    <circle cx="76.5" cy="70.5" r="3.4" fill="#C4B5FD" />
+    <path d="M69.5 81.5C70.5 77 73.2 75 76.5 75C79.8 75 82.5 77 83.5 81.5" stroke="#C4B5FD" stroke-width="2.6" stroke-linecap="round" />
+  </g>
+
+  <!-- Open Book -->
+  <path d="M29 85C39 79.2 49.8 79.5 60 86.2V95.2C49.8 89 39 88.8 29 94.2V85Z" fill="url(#evBookLeft)" />
+  <path d="M91 85C81 79.2 70.2 79.5 60 86.2V95.2C70.2 89 81 88.8 91 94.2V85Z" fill="url(#evBookRight)" />
+  <path d="M31.5 83.2C40.5 78.2 50.5 78.5 60 84.5C69.5 78.5 79.5 78.2 88.5 83.2" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" opacity="0.92" />
+</svg>

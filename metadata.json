@@ -1,0 +1,6 @@
+{
+  "name": "Coaching ERP + LMS",
+  "description": "Multi-institute Coaching ERP and Learning Management System powered by Supabase PostgreSQL, Auth, Storage, RLS, and AI quiz generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

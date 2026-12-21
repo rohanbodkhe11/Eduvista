@@ -1,0 +1,105 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Inter", system-ui, -apple-system, sans-serif;
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-ev-navy: #101B3D;
+  --color-ev-blue: #2563EB;
+  --color-ev-purple: #7C3AED;
+  --color-ev-gold: #F5B942;
+  --color-ev-bg: #F5F7FC;
+  --color-ev-dark: #0B1228;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  body {
+    overflow-x: hidden;
+    background-color: var(--color-ev-bg);
+  }
+
+  .dark body {
+    background-color: var(--color-ev-dark);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Smooth animated navy/blue/purple ambient canvas */
+@keyframes meshDrift {
+  0% { transform: translate3d(0%, 0%, 0) scale(1); }
+  50% { transform: translate3d(-3%, 4%, 0) scale(1.06); }
+  100% { transform: translate3d(0%, 0%, 0) scale(1); }
+}
+
+@keyframes floatSlow {
+  0%, 100% { transform: translate3d(0, 0px, 0); }
+  50% { transform: translate3d(0, -10px, 0); }
+}
+
+@keyframes evProgress {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(220%); }
+}
+
+.animate-mesh-drift {
+  animation: meshDrift 18s ease-in-out infinite;
+}
+
+.animate-float-slow {
+  animation: floatSlow 8s ease-in-out infinite;
+}
+
+.animate-ev-progress {
+  animation: evProgress 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-mesh-drift,
+  .animate-float-slow,
+  .animate-ev-progress {
+    animation: none !important;
+  }
+}
+
+/* Print styles for EduVista PDF confirmations, receipts, question papers, and reports */
+@media print {
+  aside, header, .no-print {
+    display: none !important;
+  }
+  html, body {
+    background: #FFFFFF !important;
+    color: #101B3D !important;
+  }
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+  }
+  .print-only-modal {
+    position: static !important;
+    background: transparent !important;
+    padding: 0 !important;
+    backdrop-filter: none !important;
+  }
+  .print-card {
+    border: none !important;
+    box-shadow: none !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
+}

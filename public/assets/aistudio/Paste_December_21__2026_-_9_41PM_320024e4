@@ -1,0 +1,1729 @@
+# MASTER PROJECT DEVELOPMENT PROMPT
+## Multi-Institute Coaching ERP + LMS Management Platform
+
+Act as a senior full-stack software architect, UI/UX designer, database architect, cybersecurity engineer, and AI integration specialist.
+
+Build a complete, production-oriented **Multi-Institute Coaching ERP + Learning Management System (LMS)** for managing multiple coaching institutes through one centralized platform.
+
+The application must have a premium, modern, professional interface, a fully animated login experience, responsive dashboards, secure role-based access, centralized academic resources, institute-specific records, AI-powered quiz generation, online examinations, financial management, attendance, and reporting.
+
+**Important:** Do not create only a frontend demonstration. Build a functional application with a properly structured database, authentication, backend operations, access control, validation, and real data persistence.
+
+---
+
+# 1. PROJECT OVERVIEW
+
+### Application name
+Coaching ERP + LMS
+
+Create a professional, modern identity for the platform. Keep the application name and branding configurable so they can be changed later.
+
+### Institutes managed by the platform
+
+Initially configure these three institutes:
+
+1. Excellence Coaching Classes — Galle Borgaon
+2. Saraswati Coaching Classes — Devgaon
+3. DSP Coaching Classes — Khultabad
+
+These institutes operate under one common owner.
+
+**Critical architecture requirement:** Do not hardcode institute names throughout the application. Store institute details in the database. The Class Owner must be able to add, edit, deactivate, and manage additional institutes in the future without modifying application code.
+
+### Main objective
+
+One centralized system should allow the owner to manage all institutes while keeping their financial, attendance, admission, and student records completely separated.
+
+Academic resources, teachers, courses, question banks, and common examinations should be shareable across institutes.
+
+---
+
+# 2. USER ROLES AND ACCESS CONTROL
+
+There must be exactly four primary roles.
+
+### A. Superadmin — Developer
+
+This is the platform-level administrator.
+
+Permissions:
+- Access all platform modules.
+- Create and manage Class Owner accounts.
+- Create, edit, activate, deactivate, and manage institutes.
+- View platform-wide analytics.
+- Manage platform configuration.
+- Manage user accounts and permissions.
+- Monitor database and storage usage.
+- View system activity and audit logs.
+- Manage AI provider configuration.
+- Configure application-wide settings.
+- Manage backups and platform maintenance.
+- Access all institute data for authorized support and administration.
+
+### B. Class Owner — Main Administrator
+
+One owner account should manage all three institutes.
+
+Permissions:
+- Access all assigned institutes.
+- Switch between individual institutes.
+- View consolidated reports for all institutes.
+- Manage admissions and students.
+- Manage teachers and teacher allocations.
+- Create courses, subjects, chapters, and batches.
+- Upload and distribute study materials.
+- Manage attendance.
+- Manage fees, installments, and receipts.
+- Manage staff salaries and payments.
+- Create quizzes and examinations.
+- Generate AI-powered question papers.
+- Publish examinations to selected institutes or batches.
+- View results and leaderboards.
+- Send announcements and notifications.
+- Export reports.
+
+Provide an institute selector:
+
+- All Institutes
+- Excellence Coaching Classes
+- Saraswati Coaching Classes
+- DSP Coaching Classes
+
+When All Institutes is selected, show consolidated information. When one institute is selected, filter the dashboard and records to that institute.
+
+### C. Teacher
+
+Teachers should be managed through one shared teacher directory.
+
+A teacher may be allocated to one or multiple institutes, courses, and batches.
+
+Permissions:
+- View assigned batches.
+- View enrolled students in assigned batches.
+- Mark attendance.
+- Upload study materials if authorized.
+- Create assignments.
+- Create quizzes if authorized.
+- Conduct examinations if authorized.
+- Evaluate descriptive answers.
+- View student performance.
+- Publish marks where authorized.
+- Send batch announcements if authorized.
+
+Teachers must not access unauthorized institute financial records or other teachers' private data.
+
+### D. Student
+
+Students belong to a specific institute and enrollment.
+
+Permissions:
+- View personal dashboard.
+- View assigned courses and subjects.
+- Access study materials.
+- Download permitted PDFs.
+- Watch permitted educational videos.
+- View assignments.
+- Submit assignments.
+- Attempt published quizzes and examinations.
+- View examination results.
+- View personal attendance.
+- View fee details and payment history.
+- View institute announcements.
+- View permitted combined and institute-wise leaderboards.
+
+Do not create a separate Parent login role in the initial version. Store parent/guardian information and contact numbers in the student's admission record.
+
+### Security requirements
+
+- Enforce role permissions on the backend and database, not only in the frontend.
+- Implement Supabase Row Level Security (RLS).
+- Every protected API operation must verify the authenticated user and permissions.
+- Students must never access another student's private records.
+- Teachers must only access assigned batches and authorized resources.
+- Institute-specific records must be isolated.
+- Superadmin access must be explicitly authorized.
+- Maintain audit logs for sensitive operations.
+
+---
+
+# 3. AUTHENTICATION AND ANIMATED LOGIN EXPERIENCE
+
+Create a visually impressive, fully animated login page.
+
+This is an important part of the project. The login screen should look like a premium SaaS product, not a basic student management website.
+
+### Design direction
+
+Use a modern educational technology aesthetic:
+
+- Deep navy / midnight blue background.
+- Subtle blue, violet, and cyan gradients.
+- Clean white typography.
+- Glassmorphism login card.
+- Soft shadows and ambient lighting.
+- Smooth micro-interactions.
+- Professional icons.
+- Elegant animations.
+- Excellent contrast and readability.
+
+Avoid excessive decoration, distracting effects, and unnecessary animations.
+
+### Login page layout
+
+Desktop:
+- Two-column layout.
+- Left section: animated branding and educational illustrations.
+- Right section: login card.
+- Optional floating academic elements such as books, mathematical symbols, particles, and abstract educational graphics.
+
+Mobile:
+- Single-column layout.
+- Compact branding at the top.
+- Login card centered.
+- No horizontal scrolling.
+- Animations optimized for mobile performance.
+- All form controls easily usable with touch.
+
+### Animation requirements
+
+Implement:
+1. Smooth animated gradient background.
+2. Subtle floating particles.
+3. Animated abstract educational elements.
+4. Logo reveal animation.
+5. Login card fade-in and slide-up animation.
+6. Smooth input focus transitions.
+7. Button hover and press animations.
+8. Password visibility toggle animation.
+9. Loading spinner during authentication.
+10. Smooth transitions between login, password reset, and success/error states.
+
+Use CSS animations and Framer Motion where appropriate.
+
+Animations must respect the `prefers-reduced-motion` accessibility setting.
+
+Do not sacrifice performance for animation.
+
+### Login form
+
+Fields:
+- Email address
+- Password
+- Show/hide password
+- Remember me (only if implemented with secure session behavior)
+- Forgot password
+- Sign in button
+
+Requirements:
+- Supabase authentication.
+- Validate email and password.
+- Show meaningful error messages.
+- Prevent repeated submission while authenticating.
+- Show loading state.
+- Handle invalid credentials.
+- Handle inactive accounts.
+- Handle expired sessions.
+- Provide password reset through a secure email flow.
+
+### Automatic role-based redirection
+
+After successful authentication:
+
+- Superadmin → Superadmin Dashboard
+- Class Owner → Owner Dashboard
+- Teacher → Teacher Dashboard
+- Student → Student Dashboard
+
+Do not show role selection tabs on the login screen.
+
+The application must retrieve the user's authorized role from the backend/database.
+
+Never trust a role value submitted by the browser.
+
+### Session isolation
+
+Use proper authentication session handling.
+
+Understand that normal browser tabs share the same authenticated session. Do not claim that separate tabs automatically support separate users.
+
+Provide safe sign-out and account-switching behavior. For testing multiple roles, support separate browser profiles or independent sessions.
+
+### Additional authentication screens
+
+Create:
+- Forgot Password
+- Reset Password
+- Unauthorized Access
+- Session Expired
+- Account Deactivated
+- Sign Out confirmation
+
+---
+
+# 4. APPLICATION LAYOUT AND DESIGN SYSTEM
+
+Build a consistent design system across all dashboards.
+
+### Main desktop layout
+
+- Fixed or collapsible sidebar.
+- Top navigation bar.
+- Main content area.
+- Breadcrumb navigation.
+- Page title and contextual actions.
+- Notification icon.
+- Profile dropdown.
+- Search.
+- Institute selector for the owner.
+- Responsive tables and charts.
+
+### Sidebar behavior
+
+- Collapsible on desktop.
+- Slide-in drawer on mobile.
+- Active navigation indicator.
+- Expandable menu groups.
+- Role-specific navigation.
+- Smooth transitions.
+
+### Mobile layout
+
+The application must be fully responsive on:
+
+- Android phones.
+- iPhones.
+- Small-screen phones.
+- Tablets.
+- Laptops.
+- Desktop monitors.
+- Large desktop screens.
+
+Use mobile-first responsive design.
+
+Do not simply shrink the desktop layout. Redesign navigation, cards, tables, forms, and dashboards for small screens.
+
+### Responsive requirements
+
+- No horizontal page overflow.
+- No clipped buttons or text.
+- Touch-friendly controls.
+- Responsive tables with mobile card/list alternatives where necessary.
+- Forms should become single-column on small screens.
+- Charts should resize properly.
+- Dialogs should fit within the viewport.
+- Drawers should work with touch gestures where appropriate.
+- Modals should have accessible close controls.
+- Test common viewport widths from 320px to 1920px.
+
+### UI quality
+
+Use:
+- Consistent typography.
+- Consistent spacing.
+- Reusable components.
+- Clear empty states.
+- Skeleton loading states.
+- Error states.
+- Confirmation dialogs.
+- Toast notifications.
+- Form validation.
+- Pagination.
+- Search and filters.
+- Sorting.
+
+Avoid:
+- Overcrowded dashboards.
+- Excessive gradients.
+- Too many colors.
+- Fake statistics.
+- Placeholder buttons.
+- Non-functional navigation.
+- Unnecessary decorative cards.
+
+---
+
+# 5. SUPERADMIN DASHBOARD
+
+Create a dedicated Superadmin dashboard.
+
+### Dashboard overview cards
+
+- Total Institutes
+- Total Class Owners
+- Total Teachers
+- Total Students
+- Active Users
+- Total Courses
+- Active Examinations
+- Storage Usage
+
+### Superadmin modules
+
+1. Platform Overview
+2. Institute Management
+3. Class Owner Management
+4. User Management
+5. Role and Permission Management
+6. Platform Analytics
+7. AI Configuration
+8. Storage Monitoring
+9. Audit Logs
+10. System Settings
+
+### Institute management
+
+Allow the Superadmin to:
+- Add institutes.
+- Edit institute details.
+- Upload institute logos.
+- Set addresses and contact information.
+- Activate or deactivate institutes.
+- Assign Class Owners.
+- View institute statistics.
+
+### Class Owner management
+
+Allow:
+- Owner account creation.
+- Account activation/deactivation.
+- Assigning multiple institutes to one owner.
+- Resetting access through secure authentication flows.
+- Viewing assigned institutes.
+
+### Audit logs
+
+Track:
+- User login.
+- Failed login attempts.
+- Student creation and modification.
+- Fee transactions.
+- Attendance modifications.
+- Exam creation and publication.
+- Result modifications.
+- Permission changes.
+- Institute configuration changes.
+
+Record user ID, action, affected record, timestamp, and relevant metadata.
+
+---
+
+# 6. CLASS OWNER DASHBOARD
+
+Create a powerful centralized owner dashboard.
+
+### Dashboard cards
+
+- Total Students
+- Total Teachers
+- Total Institutes
+- Today's Attendance
+- Present Students
+- Absent Students
+- Total Fee Collection
+- Pending Fees
+- Upcoming Examinations
+- New Admissions
+
+### Dashboard visualizations
+
+- Student enrollment trends.
+- Institute-wise student distribution.
+- Monthly fee collection.
+- Outstanding fee comparison.
+- Attendance trends.
+- Examination performance.
+- Course-wise student distribution.
+
+### Dashboard controls
+
+- Institute selector.
+- Date range filter.
+- Academic year filter.
+- Course filter.
+- Batch filter.
+
+Every chart and statistic must reflect actual database records.
+
+When All Institutes is selected, display consolidated figures without double-counting shared teachers or common academic resources.
+
+---
+
+# 7. INSTITUTE MANAGEMENT
+
+Build a complete institute configuration module.
+
+Institute information:
+- Institute name.
+- Logo.
+- Address.
+- Contact number.
+- Email.
+- Website.
+- Academic year.
+- Active status.
+- Admission number format.
+- Receipt number format.
+
+Allow the owner to manage institute-specific settings.
+
+The system must support future institute additions.
+
+---
+
+# 8. ADMISSION MANAGEMENT
+
+Create a professional admission management module.
+
+### Admission form fields
+
+Personal information:
+- Student full name.
+- Date of birth.
+- Gender.
+- Student mobile number.
+- Email address.
+- Residential address.
+- Photograph.
+
+Guardian information:
+- Parent/guardian name.
+- Relationship.
+- Guardian mobile number.
+- Alternate contact number.
+
+Academic information:
+- Previous school/college.
+- Previous qualification.
+- Previous marks.
+- Target examination.
+- Course.
+- Subject combination.
+- Academic year.
+
+Enrollment information:
+- Institute.
+- Batch.
+- Admission date.
+- Total course fees.
+- Scholarship/discount if applicable.
+
+### Features
+
+- Add student manually.
+- Edit student information.
+- Search by name, admission number, and phone.
+- Filter by institute, course, and batch.
+- Generate unique admission numbers.
+- Upload student photographs.
+- Import students through CSV.
+- Export student lists.
+- Generate admission confirmation PDFs.
+- Activate/deactivate student accounts.
+
+On approval, create the student's account through a secure account provisioning process.
+
+Do not store plain-text passwords.
+
+---
+
+# 9. STUDENT MANAGEMENT
+
+Create a detailed student profile.
+
+Sections:
+- Personal details.
+- Guardian details.
+- Institute and batch.
+- Course enrollment.
+- Attendance history.
+- Fee details.
+- Examination results.
+- Assignment history.
+- Academic progress.
+- Uploaded documents.
+
+Allow authorized staff to edit information with audit logging.
+
+---
+
+# 10. TEACHER MANAGEMENT
+
+Create a centralized teacher directory.
+
+Teacher information:
+- Full name.
+- Email.
+- Mobile number.
+- Qualification.
+- Specialization.
+- Subjects.
+- Experience.
+- Profile photograph.
+- Employment status.
+
+Features:
+- Add/edit teachers.
+- Allocate teachers to multiple institutes.
+- Assign subjects.
+- Assign courses.
+- Assign batches.
+- Set employment details.
+- View teacher workload.
+- View attendance marking history.
+- View salary/payment history.
+
+A shared teacher must appear once in the central directory, even if assigned to multiple institutes.
+
+---
+
+# 11. COURSE AND ACADEMIC MANAGEMENT
+
+Create a centralized academic structure.
+
+Initially support:
+
+- MHT-CET
+- NEET
+- JEE Main
+- Maharashtra HSC Class 12
+
+### Course hierarchy
+
+Course → Subject → Chapter → Topic → Study Material → Assignment → Quiz.
+
+### Subjects
+
+MHT-CET:
+- Physics
+- Chemistry
+- Mathematics
+- Biology, where the PCB course is configured.
+
+NEET:
+- Physics
+- Chemistry
+- Biology
+
+JEE Main:
+- Physics
+- Chemistry
+- Mathematics
+
+Maharashtra HSC:
+- Physics
+- Chemistry
+- Mathematics
+- Biology
+- Other configurable board subjects.
+
+Allow the owner to add, edit, and organize courses, subjects, chapters, and topics.
+
+Academic resources must be reusable across institutes.
+
+---
+
+# 12. LMS — STUDY MATERIAL MANAGEMENT
+
+Build a complete Learning Management System.
+
+### Study material types
+
+- PDF notes.
+- Documents.
+- Images.
+- Educational videos.
+- YouTube links.
+- External resource links.
+- Assignments.
+- Practice questions.
+
+### Features
+
+- Upload study materials.
+- Organize by course, subject, chapter, and topic.
+- Add title and description.
+- Add tags.
+- Preview PDFs.
+- Preview images.
+- Provide controlled downloads.
+- Search and filter resources.
+- Publish or unpublish materials.
+- Set visibility by institute, course, or batch.
+- Track material access where appropriate.
+
+### Shared resources
+
+A study material should be uploaded once and made available to multiple selected institutes.
+
+Avoid duplicate uploads.
+
+Use database relationships to manage resource visibility.
+
+Use Supabase Storage with secure access policies and signed URLs for restricted content.
+
+---
+
+# 13. ATTENDANCE MANAGEMENT
+
+Create a complete attendance module.
+
+### Teacher attendance interface
+
+- Select institute.
+- Select course.
+- Select batch.
+- Select date.
+- Display enrolled students.
+- Mark Present.
+- Mark Absent.
+- Mark Late.
+- Save attendance.
+
+### Attendance dashboard
+
+- Today's attendance.
+- Present count.
+- Absent count.
+- Late count.
+- Attendance percentage.
+
+### Reports
+
+- Daily report.
+- Weekly report.
+- Monthly report.
+- Student-wise report.
+- Batch-wise report.
+- Institute-wise report.
+
+### Additional features
+
+- Prevent accidental duplicate attendance sessions.
+- Maintain edit history.
+- Allow authorized correction.
+- Calculate attendance percentages correctly.
+- Trigger absence notifications where configured.
+
+Attendance must be institute-specific.
+
+---
+
+# 14. FEES AND FINANCIAL MANAGEMENT
+
+Build an institute-specific fee management module.
+
+### Fee structure
+
+- Student.
+- Institute.
+- Course.
+- Total fees.
+- Discount.
+- Scholarship.
+- Net payable amount.
+- Installment plan.
+- Due dates.
+
+### Payment recording
+
+- Payment date.
+- Amount paid.
+- Payment method.
+- Transaction/reference number.
+- Notes.
+- Recorded by.
+
+Payment methods:
+- Cash.
+- UPI.
+- Bank transfer.
+- Other configurable methods.
+
+### Features
+
+- Record full payments.
+- Record partial payments.
+- Multiple installments.
+- Calculate outstanding balances.
+- Generate payment receipts as PDF.
+- View student payment history.
+- Filter overdue payments.
+- Fee reminders.
+- Monthly collection reports.
+- Institute-wise collection reports.
+- Export CSV/PDF.
+
+### Important financial rules
+
+- Never silently overwrite a financial transaction.
+- Corrections must use audited reversal or adjustment entries.
+- Maintain transaction history.
+- Prevent duplicate payment submissions using idempotency controls.
+- Calculate balances on the server/database.
+- Do not expose financial records to unauthorized teachers or students.
+
+Students can view their own fee details and payment history.
+
+---
+
+# 15. STAFF SALARY AND PAYMENT MANAGEMENT
+
+Create a staff payment module.
+
+Support:
+
+### Salary models
+
+1. Monthly fixed salary.
+2. Per-lecture payment.
+3. Per-hour payment.
+4. Custom payment arrangement.
+
+### Payment fields
+
+- Teacher.
+- Institute.
+- Payment period.
+- Salary/payment type.
+- Number of lectures or hours.
+- Base amount.
+- Advance.
+- Deductions.
+- Bonus.
+- Net payable.
+- Amount paid.
+- Payment date.
+- Payment method.
+- Reference number.
+
+### Features
+
+- Generate monthly salary statements.
+- Record advances.
+- Record deductions.
+- Record partial payments.
+- Generate payment receipts.
+- View teacher payment history.
+- Institute-wise salary reports.
+- Monthly financial reports.
+
+If a teacher works at multiple institutes, maintain separate institute-specific payment allocations.
+
+Avoid duplicate payment counting in consolidated reports.
+
+---
+
+# 16. AI-POWERED QUIZ GENERATOR
+
+Build an AI-powered quiz generation system.
+
+The owner and authorized teachers must be able to create questions using three input methods.
+
+### Method 1: PDF upload
+
+- Upload PDF.
+- Extract text from multiple pages.
+- Display extracted content.
+- Allow the user to select relevant pages or chapters.
+- Generate questions based on the extracted content.
+
+Support scanned PDFs through optional OCR integration.
+
+### Method 2: Pasted text
+
+- Provide a large text editor.
+- Paste study material.
+- Generate questions based on the supplied text.
+
+### Method 3: Topic/chapter generation
+
+- Select examination.
+- Select subject.
+- Select chapter.
+- Enter a topic.
+- Generate questions using an AI model or approved question-bank source.
+
+Do not pretend that PDF text extraction alone can generate questions from an arbitrary topic.
+
+### Quiz configuration
+
+Fields:
+- Examination.
+- Course.
+- Subject.
+- Chapter.
+- Topic.
+- Number of questions.
+- Difficulty.
+- Question type.
+- Marks per question.
+- Negative marking.
+- Duration.
+
+Difficulty:
+- Easy.
+- Medium.
+- Hard.
+- Mixed.
+
+Question types:
+- Single-correct MCQ.
+- Multiple-correct MCQ where applicable.
+- Numerical questions.
+- Assertion and Reason.
+- Descriptive questions for suitable board examinations.
+
+### Mandatory question review interface
+
+AI-generated questions must not be automatically published.
+
+Provide:
+- Question editor.
+- Option editor.
+- Correct answer selector.
+- Explanation editor.
+- Marks editor.
+- Difficulty selector.
+- Delete question.
+- Regenerate individual question.
+- Add manual question.
+- Preview question paper.
+
+The owner or authorized teacher must approve questions before publication.
+
+### Question bank
+
+Store approved questions in a reusable question bank.
+
+Store:
+- Question.
+- Options.
+- Correct answer.
+- Explanation.
+- Subject.
+- Chapter.
+- Difficulty.
+- Question type.
+- Marks.
+- Source.
+- Approval status.
+- Creator.
+- Creation date.
+
+Use a configurable AI provider abstraction.
+
+Store API keys only in secure backend environment variables.
+
+Track AI usage, failures, and quotas.
+
+---
+
+# 17. ONLINE EXAMINATION SYSTEM
+
+Build a secure online examination module.
+
+### Examination creation
+
+The owner can:
+- Create an examination.
+- Select course.
+- Select subject.
+- Select chapters.
+- Add approved questions.
+- Set exam title.
+- Set instructions.
+- Set duration.
+- Set maximum marks.
+- Set start and end times.
+- Configure negative marking.
+- Select eligible institutes.
+- Select batches.
+- Publish or schedule the examination.
+
+### Student examination interface
+
+Design a distraction-free examination page.
+
+Display:
+- Examination name.
+- Subject.
+- Remaining time.
+- Question number.
+- Question text.
+- Answer options.
+- Previous button.
+- Next button.
+- Mark for Review.
+- Clear Response.
+- Question palette.
+- Submit Examination.
+
+Question palette states:
+- Not visited.
+- Answered.
+- Not answered.
+- Marked for review.
+- Answered and marked for review.
+
+### Exam configuration
+
+Save the following as the initial default template:
+
+- Examination: MHT-CET
+- Subject: Physics
+- Questions: 30
+- Duration: 30 minutes
+- Difficulty: Mixed
+- Negative marking: No
+- Correct answer: 1 mark
+- Incorrect answer: 0 marks
+- Unanswered: 0 marks
+- Maximum marks: 30
+
+The owner must be able to modify settings for future examinations.
+
+### Examination security
+
+Implement:
+
+- Server-authoritative examination start and end time.
+- Server-side answer evaluation.
+- Server-side score calculation.
+- Automatic answer saving.
+- Safe reconnection after temporary internet failure.
+- Automatic submission at deadline.
+- Duplicate attempt prevention unless explicitly permitted.
+- Question and answer access restrictions.
+- Answer key protection until the exam closes.
+- Attempt audit records.
+- Rate limiting for sensitive endpoints.
+
+Never trust the browser timer, local clock, or client-calculated marks.
+
+Students must not be able to change scores or correct answers through browser developer tools or direct database requests.
+
+### Results
+
+For objective questions, evaluate automatically.
+
+For descriptive questions, provide a teacher evaluation interface.
+
+Display:
+- Marks obtained.
+- Maximum marks.
+- Percentage.
+- Correct answers.
+- Incorrect answers.
+- Unanswered questions.
+- Explanations.
+- Subject performance.
+- Time taken.
+- Attempt history.
+
+---
+
+# 18. LEADERBOARD AND RANKING SYSTEM
+
+Create two types of leaderboards:
+
+1. Combined leaderboard across eligible participating institutes.
+2. Individual institute leaderboard.
+
+Display:
+- Rank.
+- Student display name.
+- Institute.
+- Marks.
+- Percentage.
+- Time taken where applicable.
+
+### Ranking rules
+
+- Use configurable tie-breaking rules.
+- Default: higher marks, then lower time taken.
+- Do not reveal personal phone numbers or private information.
+- Allow the owner to configure leaderboard visibility.
+- Support anonymized display names.
+
+A common examination should use the same approved question set, marks, and evaluation rules for all eligible participants.
+
+---
+
+# 19. ASSIGNMENTS AND HOMEWORK
+
+Create an assignment module.
+
+Teachers can:
+- Create assignments.
+- Select course and batch.
+- Add descriptions.
+- Attach files.
+- Set due dates.
+- Publish assignments.
+
+Students can:
+- View assignments.
+- Upload submissions.
+- Submit text responses.
+- View submission status.
+- View teacher feedback.
+
+Teachers can:
+- Review submissions.
+- Assign marks.
+- Provide feedback.
+- Mark submissions as evaluated.
+
+---
+
+# 20. NOTIFICATION AND COMMUNICATION SYSTEM
+
+Build a free-first notification system.
+
+### Notification channels
+
+1. In-app notifications.
+2. Browser/web push notifications.
+3. Email through an optional provider.
+4. WhatsApp click-to-chat.
+
+### In-app notifications
+
+Use database-backed notifications with optional Supabase Realtime updates.
+
+### Web push
+
+Use a suitable push service such as Firebase Cloud Messaging where supported.
+
+Handle:
+- Permission requests.
+- Device registration.
+- Token refresh.
+- Invalid tokens.
+- Notification preferences.
+
+### WhatsApp
+
+Provide a button that opens WhatsApp with a prefilled message.
+
+The user must manually press Send.
+
+Do not claim that WhatsApp messages are automatically delivered.
+
+Do not implement unofficial WhatsApp automation.
+
+### Notification events
+
+- New admission.
+- Student absence.
+- Upcoming fee due date.
+- Overdue fees.
+- Payment confirmation.
+- New study material.
+- New assignment.
+- New examination.
+- Examination reminder.
+- Examination submission.
+- Result publication.
+- Important announcement.
+
+### Message templates
+
+Support editable Marathi and English templates.
+
+Allow the owner to configure notification preferences.
+
+Maintain notification history and delivery status where supported.
+
+Do not require paid SMS or WhatsApp Business API in the initial version.
+
+---
+
+# 21. REPORTS AND ANALYTICS
+
+Create professional reporting dashboards.
+
+### Student reports
+
+- Total students.
+- New admissions.
+- Active students.
+- Course-wise distribution.
+- Batch-wise distribution.
+- Institute-wise distribution.
+
+### Attendance reports
+
+- Daily attendance.
+- Monthly attendance.
+- Student attendance percentage.
+- Batch-wise comparison.
+
+### Financial reports
+
+- Total fee collection.
+- Pending fees.
+- Monthly collection.
+- Installment reports.
+- Salary expenditure.
+- Institute-wise financial summary.
+
+### Examination reports
+
+- Average marks.
+- Highest marks.
+- Lowest marks.
+- Pass percentage where applicable.
+- Subject-wise performance.
+- Chapter-wise performance.
+- Student progress over time.
+- Institute-wise comparison.
+
+### Export options
+
+- PDF.
+- CSV.
+
+Ensure exported reports respect the user's permissions and institute filters.
+
+---
+
+# 22. DATABASE ARCHITECTURE
+
+Use PostgreSQL through Supabase.
+
+Design a normalized, scalable schema with proper foreign keys, indexes, constraints, and RLS.
+
+Suggested table groups:
+
+### Authentication and access
+- profiles
+- user_roles
+- institutes
+- institute_memberships
+- audit_logs
+
+### Academic management
+- courses
+- subjects
+- chapters
+- topics
+- academic_years
+- batches
+- enrollments
+
+### Teachers
+- teachers
+- teacher_assignments
+- teacher_batch_assignments
+
+### Students
+- students
+- admissions
+- guardians
+- student_documents
+
+### LMS
+- study_materials
+- material_visibility
+- assignments
+- assignment_submissions
+- assignment_evaluations
+
+### Attendance
+- attendance_sessions
+- attendance_records
+
+### Finance
+- fee_structures
+- student_fee_accounts
+- fee_installments
+- fee_transactions
+- fee_adjustments
+- receipts
+
+### Staff payments
+- salary_structures
+- staff_payment_records
+- staff_payment_adjustments
+
+### AI and examinations
+- quiz_generation_jobs
+- quiz_sources
+- question_banks
+- questions
+- question_options
+- quizzes
+- quiz_institutes
+- quiz_batches
+- quiz_attempts
+- quiz_answers
+- quiz_evaluations
+- quiz_results
+- quiz_leaderboards
+- ai_usage_logs
+
+### Notifications
+- notifications
+- notification_preferences
+- notification_logs
+- device_tokens
+
+### Platform
+- platform_settings
+- institute_settings
+- file_metadata
+
+These are proposed entities. Normalize further where needed and avoid unnecessary duplication.
+
+### Database requirements
+
+- Use UUID primary keys where appropriate.
+- Use foreign keys.
+- Add created_at and updated_at timestamps.
+- Use appropriate indexes.
+- Add unique constraints.
+- Use database transactions for financial operations.
+- Use secure RLS policies.
+- Maintain audit history.
+- Add migrations and seed scripts.
+- Avoid storing secrets or plain-text passwords.
+- Never use a public service-role key in frontend code.
+
+---
+
+# 23. DATA SHARING AND INSTITUTE ISOLATION
+
+This is one of the most important requirements.
+
+### Shared records
+
+- Courses.
+- Subjects.
+- Chapters.
+- Topics.
+- Study materials.
+- Question banks.
+- Common examinations.
+- Teacher directory.
+
+### Institute-specific records
+
+- Students.
+- Admissions.
+- Enrollments.
+- Attendance.
+- Fee accounts.
+- Fee transactions.
+- Staff payment allocations.
+- Institute announcements and settings.
+
+### Example
+
+Suppose the owner publishes a Physics study material to all three institutes.
+
+The material should be uploaded once and made accessible to authorized students in all selected institutes.
+
+However, a student from Excellence Coaching Classes must not be able to access another institute's private admission or fee records.
+
+Implement this distinction through proper database relationships and RLS policies.
+
+---
+
+# 24. TECHNOLOGY STACK
+
+Use the following stack unless a documented technical reason requires a better alternative.
+
+### Frontend
+- React.
+- TypeScript.
+- Vite.
+- Tailwind CSS.
+- Framer Motion.
+- Lucide icons.
+- Reusable component architecture.
+
+### Backend
+- Supabase.
+- Supabase Auth.
+- PostgreSQL.
+- Row Level Security.
+- Supabase Storage.
+- Supabase Edge Functions.
+- Supabase Realtime where appropriate.
+
+### AI integration
+- Configurable AI provider.
+- Secure server-side API integration.
+- Structured JSON output.
+- Question validation.
+- Usage and quota tracking.
+
+### Hosting
+- Vercel for frontend deployment.
+- Supabase for backend services.
+
+### Additional libraries
+
+Choose suitable maintained libraries for:
+- PDF generation.
+- PDF text extraction.
+- CSV import/export.
+- Form validation.
+- Data tables.
+- Charts.
+- Date/time handling.
+- PDF previews.
+
+Use maintained versions and avoid unnecessary dependencies.
+
+---
+
+# 25. PERFORMANCE AND SECURITY
+
+### Performance
+
+- Lazy-load major application modules.
+- Use pagination for large datasets.
+- Optimize images.
+- Avoid loading all students at once.
+- Use database indexes.
+- Cache safe, reusable academic data.
+- Use efficient queries.
+- Optimize mobile performance.
+- Avoid unnecessary API calls.
+- Use loading skeletons.
+- Handle network failures gracefully.
+
+### Security
+
+- Enforce RLS.
+- Validate all input server-side.
+- Protect privileged operations.
+- Store API keys in backend secrets.
+- Use secure session management.
+- Prevent unauthorized record access.
+- Add rate limiting.
+- Protect file downloads.
+- Sanitize user-generated content.
+- Use secure password reset.
+- Maintain audit logs.
+- Validate payment operations.
+- Secure examination endpoints.
+
+Do not rely on hidden frontend buttons as a security mechanism.
+
+---
+
+# 26. ERROR HANDLING AND USER EXPERIENCE
+
+Every module must have:
+
+- Loading state.
+- Empty state.
+- Error state.
+- Success confirmation.
+- Input validation.
+- Network error handling.
+- Permission error handling.
+
+Examples:
+- No students found.
+- No attendance recorded.
+- No study materials available.
+- No examinations published.
+- Payment failed.
+- File upload failed.
+- AI generation failed.
+- Session expired.
+
+Provide clear, understandable error messages.
+
+Never display raw database errors or secret information to users.
+
+---
+
+# 27. PROJECT STRUCTURE
+
+Use a modular and maintainable folder structure.
+
+Suggested structure:
+
+src/
+- app/
+- components/
+  - common/
+  - layout/
+  - forms/
+  - tables/
+  - charts/
+- features/
+  - authentication/
+  - superadmin/
+  - institutes/
+  - students/
+  - teachers/
+  - admissions/
+  - academics/
+  - lms/
+  - attendance/
+  - fees/
+  - payroll/
+  - ai-quiz/
+  - examinations/
+  - assignments/
+  - notifications/
+  - reports/
+- hooks/
+- services/
+- integrations/
+- lib/
+- types/
+- utils/
+- routes/
+- styles/
+
+supabase/
+- migrations/
+- functions/
+- seed/
+
+Adapt the structure as needed, but keep features separated and reusable.
+
+---
+
+# 28. IMPLEMENTATION STRATEGY
+
+Do not attempt to create the entire platform in one unstructured code dump.
+
+Build it in the following phases. Complete and test each phase before moving forward.
+
+### Phase 1 — Foundation
+- Initialize project.
+- Configure React and TypeScript.
+- Configure Tailwind.
+- Create design system.
+- Build animated login.
+- Integrate Supabase.
+- Implement authentication.
+- Implement roles and permissions.
+- Create database migrations.
+- Configure RLS.
+
+### Phase 2 — Platform Administration
+- Superadmin dashboard.
+- Institute management.
+- Class Owner management.
+- User management.
+- Audit logs.
+
+### Phase 3 — Owner and Academic Management
+- Owner dashboard.
+- Institute selector.
+- Courses.
+- Subjects.
+- Chapters.
+- Batches.
+- Teacher directory.
+- Teacher assignments.
+
+### Phase 4 — Student ERP
+- Admissions.
+- Student management.
+- Guardian information.
+- Enrollment.
+- Student profiles.
+- Student dashboard.
+
+### Phase 5 — LMS
+- Study materials.
+- PDF uploads.
+- Video resources.
+- Resource sharing.
+- Assignments.
+- Student submissions.
+
+### Phase 6 — Attendance and Communication
+- Attendance marking.
+- Attendance history.
+- Attendance analytics.
+- In-app notifications.
+- Web push.
+- WhatsApp click-to-chat.
+- Email integration if configured.
+
+### Phase 7 — Finance
+- Fee structures.
+- Installments.
+- Payments.
+- Receipts.
+- Outstanding balances.
+- Staff payments.
+- Financial reports.
+
+### Phase 8 — AI Quiz Generator
+- PDF extraction.
+- Pasted text.
+- Topic generation.
+- AI integration.
+- Question review.
+- Question bank.
+
+### Phase 9 — Examination System
+- Exam creation.
+- Publishing.
+- Student examination interface.
+- Server-side timer.
+- Answer saving.
+- Automatic evaluation.
+- Descriptive evaluation.
+- Leaderboards.
+- Results.
+
+### Phase 10 — Reports and Final Quality Assurance
+- Consolidated reports.
+- Institute reports.
+- PDF/CSV exports.
+- Mobile testing.
+- Security testing.
+- Performance testing.
+- Deployment.
+
+---
+
+# 29. TESTING REQUIREMENTS
+
+Test the actual functionality, not just whether the pages render.
+
+### Authentication tests
+- Superadmin login.
+- Owner login.
+- Teacher login.
+- Student login.
+- Invalid login.
+- Password reset.
+- Account deactivation.
+- Unauthorized route access.
+
+### Multi-institute tests
+- Add a fourth institute.
+- Assign it to the owner.
+- Switch institutes.
+- Verify institute-specific student records.
+- Verify separate attendance.
+- Verify separate financial records.
+- Verify shared academic resources.
+- Verify consolidated reports.
+
+### Permission tests
+- Student cannot access another student's records.
+- Teacher cannot access unauthorized batches.
+- Teacher cannot view restricted financial information.
+- Owner can manage assigned institutes.
+- Superadmin can access platform administration.
+
+### Examination tests
+- Start examination.
+- Save answers.
+- Reconnect after network failure.
+- Automatic submission.
+- Deadline enforcement.
+- Duplicate attempt prevention.
+- Score calculation.
+- Ranking calculation.
+
+### Responsive tests
+Test at:
+- 320px.
+- 360px.
+- 390px.
+- 430px.
+- 768px.
+- 1024px.
+- 1366px.
+- 1920px.
+
+Check:
+- Login page.
+- All dashboards.
+- Sidebar.
+- Tables.
+- Forms.
+- Charts.
+- Examination interface.
+- Modals.
+
+---
+
+# 30. IMPORTANT DEVELOPMENT RULES
+
+1. Build real working features, not static mockups.
+2. Do not use fake student data or fake financial statistics in production.
+3. Use seed data only for clearly identified development/testing environments.
+4. Do not hardcode institute names or user roles into scattered components.
+5. Use reusable components.
+6. Use a consistent design system.
+7. Keep database queries separate from UI components.
+8. Never expose backend secrets.
+9. Enforce security at the database and backend level.
+10. Do not remove previously completed functionality while adding new features.
+11. Do not replace working functionality with placeholders.
+12. Do not leave buttons without actions.
+13. Do not use localStorage as the primary database.
+14. Do not calculate examination marks exclusively on the client.
+15. Do not publish unreviewed AI-generated questions.
+16. Keep the application responsive across all screen sizes.
+17. Make animations smooth without harming accessibility or performance.
+18. Document every database migration.
+19. Use environment variables for configuration.
+20. Verify each module before declaring it complete.
+
+---
+
+# 31. FINAL DELIVERABLES
+
+The completed project must contain:
+
+- Fully animated responsive login.
+- Secure authentication.
+- Four-role access system.
+- Superadmin dashboard.
+- Class Owner dashboard.
+- Teacher dashboard.
+- Student dashboard.
+- Multi-institute management.
+- Admission management.
+- Student management.
+- Teacher management.
+- Course and academic management.
+- LMS and study materials.
+- Attendance.
+- Fees and receipts.
+- Staff salary/payment management.
+- AI quiz generator.
+- Question bank.
+- Online examination system.
+- Results and leaderboards.
+- Assignments.
+- Notifications.
+- Reports and analytics.
+- Responsive mobile interface.
+- Database migrations.
+- RLS policies.
+- Environment configuration.
+- Deployment instructions.
+- Testing documentation.
+
+### FINAL ACCEPTANCE CONDITION
+
+The project is complete only when the core workflows operate end-to-end with real database persistence and verified authorization.
+
+A beautiful dashboard with non-functional buttons is not an acceptable deliverable.
+
+A working backend with an unusable mobile interface is also not acceptable.
+
+Prioritize security, data integrity, responsive design, maintainability, and actual functionality.
+
+**Start by building the design system, animated login page, database architecture, Supabase authentication, and secure role-based routing. Then proceed through the implementation phases in order.**
+
+Before each phase, explain the implementation plan. After each phase, list completed features, files created or modified, database changes, tests performed, and remaining work. Do not claim a feature is complete until it has been tested.

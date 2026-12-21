@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="evFavBg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#101B3D" />
+      <stop offset="60%" stop-color="#172A5E" />
+      <stop offset="100%" stop-color="#0B1228" />
+    </linearGradient>
+    <linearGradient id="evFavArc" x1="10" y1="54" x2="54" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="evFavGold" x1="28" y1="6" x2="36" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE08D" />
+      <stop offset="100%" stop-color="#F5B942" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#evFavBg)" />
+  <circle cx="32" cy="32" r="24" stroke="url(#evFavArc)" stroke-width="2.5" stroke-dasharray="116 36" stroke-linecap="round" transform="rotate(-110 32 32)" />
+  <!-- Gold Excellence Star -->
+  <path d="M32 10.5L33.85 15.1L38.8 15.45L34.95 18.65L36.15 23.5L32 20.85L27.85 23.5L29.05 18.65L25.2 15.45L30.15 15.1L32 10.5Z" fill="url(#evFavGold)" />
+  <!-- Graduation Cap -->
+  <path d="M32 23.5L47.5 29.8L32 36.1L16.5 29.8L32 23.5Z" fill="#FFFFFF" />
+  <path d="M45 31.2V37.6" stroke="#F5B942" stroke-width="2" stroke-linecap="round" />
+  <circle cx="45" cy="38.5" r="1.6" fill="#F5B942" />
+  <!-- Three rising student dots -->
+  <circle cx="24" cy="40.5" r="2.2" fill="#93C5FD" />
+  <circle cx="32" cy="39.2" r="2.5" fill="#FFFFFF" />
+  <circle cx="40" cy="40.5" r="2.2" fill="#C4B5FD" />
+  <!-- Open Book -->
+  <path d="M16 47.5C21 44 26.8 44 32 48.2C37.2 44 43 44 48 47.5V51.2C43 47.8 37.2 47.8 32 52C26.8 47.8 21 47.8 16 51.2V47.5Z" fill="#2563EB" />
+  <path d="M17.5 46.2C22 43.2 27.2 43.2 32 47C36.8 43.2 42 43.2 46.5 46.2" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" />
+</svg>

@@ -79,6 +79,8 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
   const [submittedResult, setSubmittedResult] = useState<{
     result: QuizResult;
     scoring_policy?: { negative_marking: boolean; negative_marks_per_wrong: number; unanswered_marks: number };
+    results_released?: boolean;
+    release_after?: string | null;
     review: ReviewItem[];
   } | null>(null);
 
@@ -465,7 +467,12 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
             </div>
           </div>
 
-          {submittedResult.review.length > 0 && (
+          {submittedResult.results_released === false ? (
+            <div className="border-t border-slate-200 dark:border-slate-800 pt-4 text-xs text-slate-600 dark:text-slate-300">
+              Correct answers and explanations are hidden until the scheduled examination window closes
+              {submittedResult.release_after ? ` (${new Date(submittedResult.release_after).toLocaleString()})` : ''}.
+            </div>
+          ) : submittedResult.review.length > 0 && (
             <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800 pt-3">
               {submittedResult.review.map((item, idx) => (
                 <div key={item.question_id} className="py-3 text-xs space-y-1">

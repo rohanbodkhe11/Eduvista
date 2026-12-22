@@ -17,6 +17,7 @@ import {
 import { generateQuizQuestions, isGeminiConfigured } from './gemini.js';
 import { ensureStandardCourses } from './courses-seed.js';
 import { registerQuizRoutes } from './quiz-routes.js';
+import { registerQuestionBankRoutes } from './question-bank-routes.js';
 import { ensureQuizEngineSchema } from './quiz-schema.js';
 import {
   ALLOWED_MATERIAL_MIMES,
@@ -2797,6 +2798,15 @@ apiApp.patch('/api/quizzes/:id', requireAuth, requireRole('superadmin', 'owner',
 
 // Register upgraded AI Quiz Generator v2 & transactional Exam Engine routes
 registerQuizRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+});
+
+registerQuestionBankRoutes(apiApp, {
   requirePool,
   requireAuth,
   requireRole,

@@ -216,3 +216,124 @@ async function runIdempotentMigrations(pool: Pool): Promise<void> {
   // Invalidate cached schema info so new columns are visible immediately
   cachedInfo = null;
 }
+
+let qbImportSchemaPromise: Promise<void> | null = null;
+
+export function ensureQuestionBankImportSchema(pool: Pool): Promise<void> {
+  if (!qbImportSchemaPromise) {
+    qbImportSchemaPromise = (async () => {
+      await ensureQuizEngineSchema(pool);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.question_bank_sources (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          content_hash text NOT NULL UNIQUE,
+          filename text NOT NULL,
+          mime_type text NOT NULL DEFAULT 'application/pdf',
+          size_bytes bigint NOT NULL DEFAULT 0,
+          total_pages integer NOT NULL DEFAULT 1,
+          storage_bucket text,
+          storage_path text,
+          blob_material_id uuid,
+          exam_name text NOT NULL DEFAULT 'MHT-CET',
+          subject_name text NOT NULL DEFAULT 'Physics',
+          standard text NOT NULL DEFAULT '12',
+          parser_format text NOT NULL DEFAULT 'chapter_key',
+          extraction_method text NOT NULL DEFAULT 'pdfjs_deterministic',
+          status text NOT NULL DEFAULT 'queued'
+            CHECK (status IN ('queued', 'processing', 'partial', 'completed', 'failed')),
+          total_chapters integer NOT NULL DEFAULT 0,
+          total_detected integer NOT NULL DEFAULT 0,
+          total_imported integer NOT NULL DEFAULT 0,
+          total_duplicates integer NOT NULL DEFAULT 0,
+          total_flagged integer NOT NULL DEFAULT 0,
+          total_batches integer NOT NULL DEFAULT 0,
+          completed_batches integer NOT NULL DEFAULT 0,
+          failed_batches integer NOT NULL DEFAULT 0,
+          progress_percent integer NOT NULL DEFAULT 0,
+          warnings_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+          last_error text,
+          uploaded_by_account_id uuid,
+          institute_id uuid REFERENCES public.institutes(id) ON DELETE SET NULL,
+          started_at timestamptz,
+          completed_at timestamptz,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now()
+        )
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.question_bank_import_batches (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          source_pdf_id uuid NOT NULL REFERENCES public.question_bank_sources(id) ON DELETE CASCADE,
+          batch_index integer NOT NULL,
+          chapter_number integer,
+          chapter_name text NOT NULL,
+          subject_name text NOT NULL,
+          standard text NOT NULL,
+          status text NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
+          payload_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+          total_questions integer NOT NULL DEFAULT 0,
+          inserted_count integer NOT NULL DEFAULT 0,
+          duplicate_count integer NOT NULL DEFAULT 0,
+          flagged_count integer NOT NULL DEFAULT 0,
+          attempts integer NOT NULL DEFAULT 0,
+          error_message text,
+          processed_at timestamptz,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          UNIQUE (source_pdf_id, batch_index)
+        )
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.question_bank_source_blobs (
+          source_pdf_id uuid PRIMARY KEY REFERENCES public.question_bank_sources(id) ON DELETE CASCADE,
+          content_bytea bytea NOT NULL,
+          mime_type text NOT NULL DEFAULT 'application/pdf',
+          created_at timestamptz NOT NULL DEFAULT now()
+        )
+      `);
+      const alters = [
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS exam_name text`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS subject_name text`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS standard text`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS chapter_name text`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS chapter_number integer`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS source_pdf_id uuid REFERENCES public.question_bank_sources(id) ON DELETE SET NULL`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS original_question_number integer`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS difficulty_label text NOT NULL DEFAULT 'unclassified'`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS correct_option_label text`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS is_flagged boolean NOT NULL DEFAULT false`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS flag_reason text`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS reviewed_by_account_id uuid`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS reviewed_at timestamptz`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS import_fingerprint text`,
+        `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS source_bank_question_id uuid REFERENCES public.questions(id) ON DELETE SET NULL`,
+        `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS exam_name text`,
+        `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS subject_name text`,
+        `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS standard text`,
+        `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS selected_chapters_json jsonb NOT NULL DEFAULT '[]'::jsonb`,
+        `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS results_release_mode text NOT NULL DEFAULT 'after_end_time'`,
+      ];
+      for (const sql of alters) {
+        await pool.query(sql).catch((err) => {
+          console.warn('[EduVista QB Import Schema] Skipping alter:', err?.message || err);
+        });
+      }
+      const idxs = [
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_questions_import_fingerprint_unique ON public.questions(import_fingerprint) WHERE import_fingerprint IS NOT NULL AND source_bank_question_id IS NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_questions_bank_lookup ON public.questions(exam_name, subject_name, standard, chapter_name, approval_status) WHERE source_bank_question_id IS NULL AND source_pdf_id IS NOT NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_questions_source_pdf ON public.questions(source_pdf_id, chapter_number, original_question_number) WHERE source_bank_question_id IS NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_qb_sources_created ON public.question_bank_sources(created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_qb_batches_source_status ON public.question_bank_import_batches(source_pdf_id, status, batch_index)`,
+      ];
+      for (const sql of idxs) {
+        await pool.query(sql).catch(() => {});
+      }
+      cachedInfo = null;
+    })().catch((err) => {
+      qbImportSchemaPromise = null;
+      throw err;
+    });
+  }
+  return qbImportSchemaPromise;
+}
+

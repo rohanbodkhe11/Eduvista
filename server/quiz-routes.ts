@@ -4,7 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import multer from 'multer';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
-import { ensureQuizEngineSchema, getQuizSchemaInfo, type QuestionSchemaInfo } from './quiz-schema.js';
+import { ensureQuestionBankImportSchema, ensureQuizEngineSchema, getQuizSchemaInfo, type QuestionSchemaInfo } from './quiz-schema.js';
 import {
   computeQuestionFingerprint,
   extractQuizQuestionsDirectlyWithGemini,
@@ -2563,7 +2563,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         return;
       }
       const pool = requirePool();
-      await ensureQuizEngineSchema(pool);
+      await ensureQuestionBankImportSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
 
       const client = await pool.connect();
@@ -2594,7 +2594,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         const quiz = quizRes.rows[0];
         const qsRes = await client.query(
           `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type, q.marks, q.explanation, q.correct_answer_text,
-                  q.topic,
+                  q.topic, q.chapter_name,
                   qa.selected_option_ids, qa.text_answer
            FROM questions q
            LEFT JOIN quiz_answers qa ON qa.attempt_id = $1 AND qa.question_id = q.id
@@ -2700,6 +2700,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
             question_id: q.id,
             stem: q.stem,
             topic: q.topic || quiz.topic || 'General',
+            chapter_name: q.chapter_name || quiz.chapter_name || q.topic || 'General',
             question_type: qType,
             status,
             is_correct: status === 'correct',
@@ -2753,13 +2754,21 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
 
         await client.query('COMMIT');
 
-        const showAns = quiz.show_answers_after_submit !== false;
-        const showExp = quiz.show_explanations_after_submit !== false;
+        const endsAtMs = quiz.ends_at ? new Date(quiz.ends_at).getTime() : null;
+        const releaseMode = String(quiz.results_release_mode || 'after_end_time');
+        const resultsReleased =
+          quiz.mode === 'practice' ||
+          releaseMode === 'immediately' ||
+          !endsAtMs ||
+          Date.now() >= endsAtMs;
+        const showAns = resultsReleased && quiz.show_answers_after_submit !== false;
+        const showExp = resultsReleased && quiz.show_explanations_after_submit !== false;
         const review =
           showAns || showExp
             ? breakdown.map((b) => ({
                 question_id: b.question_id,
                 stem: b.stem,
+                chapter_name: b.chapter_name,
                 status: b.status,
                 is_correct: b.is_correct,
                 marks_awarded: b.marks_awarded,
@@ -2782,6 +2791,8 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
             negative_marks_per_wrong: negMarks,
             unanswered_marks: unansweredMarks,
           },
+          results_released: resultsReleased,
+          release_after: !resultsReleased && quiz.ends_at ? new Date(quiz.ends_at).toISOString() : null,
           review,
         });
       } catch (err) {

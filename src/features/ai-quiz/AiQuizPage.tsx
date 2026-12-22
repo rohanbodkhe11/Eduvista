@@ -22,10 +22,13 @@ import { CreateQuizWizard } from './CreateQuizWizard';
 import { JobProgressPanel } from './JobProgressPanel';
 import { QuestionReviewEditor } from './QuestionReviewEditor';
 import { QuizAnalyticsPanel } from './QuizAnalyticsPanel';
+import { QuestionBankImportPanel } from './QuestionBankImportPanel';
+import { ChapterQuizBuilder } from './ChapterQuizBuilder';
 import { QUESTION_TYPE_LABELS, type QuizGenerationJob } from './types';
 
 type DashboardTab =
   | 'create'
+  | 'chapter_quiz'
   | 'my'
   | 'draft'
   | 'published'
@@ -304,6 +307,7 @@ export function AiQuizPage({
 
   const TABS: Array<{ id: DashboardTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'create', label: 'Create New Quiz', icon: Sparkles },
+    { id: 'chapter_quiz', label: 'Chapter-Wise Quiz', icon: BookOpen },
     { id: 'my', label: 'My Quizzes', icon: ClipboardList },
     { id: 'draft', label: 'Draft Quizzes', icon: FileEdit },
     { id: 'published', label: 'Published Quizzes', icon: Send },
@@ -380,6 +384,19 @@ export function AiQuizPage({
           chapters={chapters}
           onJobCreated={handleJobCreated}
           onQuizExtracted={handleQuizExtracted}
+          onNotify={onNotify}
+        />
+      )}
+
+      {tab === 'chapter_quiz' && (
+        <ChapterQuizBuilder
+          institutes={institutes}
+          courses={courses}
+          batches={batches}
+          onCreated={(quizId) => {
+            setReviewQuizId(quizId);
+            loadQuizzes('published');
+          }}
           onNotify={onNotify}
         />
       )}
@@ -485,9 +502,15 @@ export function AiQuizPage({
       {tab === 'analytics' && <QuizAnalyticsPanel selectedQuizId={analyticsQuizId} />}
 
       {tab === 'bank' && (
-        <div className="space-y-4">
+        <div className="space-y-8">
+          <QuestionBankImportPanel
+            onNotify={onNotify}
+            onOpenChapterQuiz={() => setTab('chapter_quiz')}
+          />
+
+          <div className="space-y-4 border-t border-slate-200 dark:border-slate-800 pt-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-display text-base font-bold text-[#101B3D] dark:text-white">Reusable Question Bank</h2>
+            <h2 className="font-display text-base font-bold text-[#101B3D] dark:text-white">All Quiz & AI Question Bank Items</h2>
             <div className="inline-flex p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
               {(['all', 'pending_review', 'approved'] as const).map((st) => (
                 <button
@@ -562,6 +585,7 @@ export function AiQuizPage({
               ))}
             </div>
           )}
+          </div>
         </div>
       )}
     </div>

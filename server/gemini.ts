@@ -232,7 +232,7 @@ function formatGeminiError(err: unknown): Error {
   return new Error(msg);
 }
 
-async function callWithTimeoutAndRetry<T>(fn: () => Promise<T>, maxRetries = 2, timeoutMs = 45000): Promise<T> {
+async function callWithTimeoutAndRetry<T>(fn: () => Promise<T>, maxRetries = 1, timeoutMs = 35000): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -248,7 +248,7 @@ async function callWithTimeoutAndRetry<T>(fn: () => Promise<T>, maxRetries = 2, 
       const msg = err instanceof Error ? err.message : '';
       const retryable = /503|500|429|UNAVAILABLE|overloaded|timeout|ECONNRESET/i.test(msg);
       if (!retryable || attempt === maxRetries) break;
-      await new Promise((r) => setTimeout(r, 900 * Math.pow(2, attempt)));
+      await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
     }
   }
   throw formatGeminiError(lastErr);
@@ -333,11 +333,11 @@ Quality rules:
 7. NEVER repeat or paraphrase any question listed under "Already generated questions".
 Return ONLY valid JSON matching the requested schema.`;
 
-  // Pick a relevant slice of sourceText for large documents so every batch covers distinct concepts
+  // Pick a focused slice of sourceText for large documents so every batch stays fast & covers distinct concepts
   let effectiveSourceSlice = '';
   if ((params.sourceMethod === 'text' || params.sourceMethod === 'pdf') && params.sourceText) {
     const clean = params.sourceText.trim();
-    const maxWindow = 16000;
+    const maxWindow = 12000;
     if (clean.length <= maxWindow) {
       effectiveSourceSlice = clean;
     } else {
@@ -490,32 +490,207 @@ Return ONLY valid JSON matching the requested schema.`;
   };
 }
 
-export async function extractScannedPdfWithGemini(pdfBase64: string, maxPagesHint = 10): Promise<string> {
+export async function extractScannedPdfWithGemini(
+  fileBase64: string,
+  maxPagesHint = 10,
+  mimeType: 'application/pdf' | 'image/png' | 'image/jpeg' | 'image/webp' = 'application/pdf'
+): Promise<string> {
   const ai = getClient();
+  const isImage = mimeType.startsWith('image/');
   const interaction = await callWithTimeoutAndRetry(
     () =>
       ai.interactions.create({
         model: DEFAULT_MODEL,
         system_instruction:
-          'You are an accurate academic OCR engine. Transcribe all readable text, headings, formulas, units, and numbered points cleanly from the PDF pages. Mark each page with [Page N]. Do not invent or summarize text that is not visible.',
+          'You are a fast, exact academic OCR engine specialized in exam papers and quizzes. Preserve every question number, MCQ option (A, B, C, D), answer key, mathematical formula, chemical symbol, SI unit, and Marathi/Hindi/English wording verbatim. Mark PDF pages with [Page N]. Never summarize or skip questions.',
         input: [
-          {
-            type: 'document',
-            mime_type: 'application/pdf',
-            data: pdfBase64,
-          },
+          isImage
+            ? {
+                type: 'image',
+                mime_type: mimeType,
+                data: fileBase64,
+              }
+            : {
+                type: 'document',
+                mime_type: 'application/pdf',
+                data: fileBase64,
+              },
           {
             type: 'text',
-            text: `Transcribe readable text from this scanned PDF (up to the first ${maxPagesHint} pages). Preserve mathematical formulas, chemical equations, and Marathi/Hindi/English text faithfully.`,
+            text: isImage
+              ? 'Transcribe all quiz questions, options (A–D), answer keys, and study notes from this image cleanly.'
+              : `Transcribe all quiz questions, options (A–D), answer keys, formulas, and readable text from this PDF (first ${maxPagesHint} pages).`,
           },
         ],
         generation_config: { thinking_level: 'low' },
         store: false,
       }),
     1,
-    50000
+    35000
   );
   return (interaction.output_text ?? '').trim();
+}
+
+export interface DirectExtractionResult {
+  model: string;
+  questions: GeneratedQuestionDraft[];
+  sourceTextDetected: string;
+}
+
+/**
+ * Extracts real quiz/MCQ questions directly from an uploaded PDF, image, or pasted text
+ * in a single fast Gemini call — ideal for question papers, worksheets, and screenshots.
+ */
+export async function extractQuizQuestionsDirectlyWithGemini(params: {
+  sourceText?: string;
+  fileBase64?: string;
+  mimeType?: 'application/pdf' | 'image/png' | 'image/jpeg' | 'image/webp';
+  language?: QuizLanguage;
+  defaultMarks?: number;
+  maxQuestions?: number;
+}): Promise<DirectExtractionResult> {
+  const ai = getClient();
+  const model = DEFAULT_MODEL;
+  const fallbackMarks = Number.isFinite(params.defaultMarks) && (params.defaultMarks || 0) > 0 ? Number(params.defaultMarks) : 1;
+  const maxQ = Math.min(60, Math.max(1, params.maxQuestions || 40));
+
+  const systemInstruction = `You are a precision exam-paper parser for EduVista Coaching ERP + LMS.
+Your job is to EXTRACT the ACTUAL quiz/exam questions from the supplied document, image, or text accurately and quickly.
+Rules:
+1. Extract every clear question verbatim (fix only obvious OCR spacing typos). Preserve formulas, units, superscripts/subscripts (x², H₂O, Ω, θ, Δ, √, ∫), and original language (English/Marathi/Hindi).
+2. For MCQs, extract options A, B, C, D exactly as written.
+3. If an answer key or ticked/highlighted/bold answer is shown, mark that exact option is_correct: true (or fill correct_answer_text for numerical/fill_blank/descriptive).
+4. If the document does NOT mark the answer key, solve the question carefully and mark the mathematically/factually correct option is_correct: true.
+5. Write a concise, accurate 1–2 sentence explanation for each question.
+6. Set question_type correctly: single_mcq, multi_mcq, true_false, fill_blank, assertion_reason, numerical, or descriptive.
+7. Extract up to ${maxQ} unique questions. Do NOT invent unrelated filler questions beyond what is in the uploaded content.
+8. If the content contains notes rather than ready-made questions, return the most important factual quiz questions directly derived from it.
+Return ONLY valid JSON matching the schema.`;
+
+  const inputParts: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; mime_type: string; data: string }
+    | { type: 'document'; mime_type: string; data: string }
+  > = [];
+
+  if (params.fileBase64 && params.mimeType) {
+    if (params.mimeType.startsWith('image/')) {
+      inputParts.push({ type: 'image', mime_type: params.mimeType, data: params.fileBase64 });
+    } else {
+      inputParts.push({ type: 'document', mime_type: 'application/pdf', data: params.fileBase64 });
+    }
+  }
+
+  const trimmedText = (params.sourceText || '').trim().slice(0, 28000);
+  inputParts.push({
+    type: 'text',
+    text: [
+      `Extract all quiz questions directly (up to ${maxQ} questions). Default marks per question: ${fallbackMarks}.`,
+      params.language ? `Preferred language if solving/explaining: ${params.language}.` : null,
+      trimmedText ? `\nExtracted/pasted content:\n"""\n${trimmedText}\n"""` : null,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  });
+
+  const interaction = await callWithTimeoutAndRetry(
+    () =>
+      ai.interactions.create({
+        model,
+        system_instruction: systemInstruction,
+        input: inputParts,
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              questions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    stem: { type: 'string' },
+                    question_type: {
+                      type: 'string',
+                      enum: [
+                        'single_mcq',
+                        'multi_mcq',
+                        'true_false',
+                        'fill_blank',
+                        'assertion_reason',
+                        'numerical',
+                        'descriptive',
+                      ],
+                    },
+                    difficulty: { type: 'string', enum: ['easy', 'medium', 'hard'] },
+                    options: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          label: { type: 'string' },
+                          text: { type: 'string' },
+                          is_correct: { type: 'boolean' },
+                        },
+                        required: ['label', 'text', 'is_correct'],
+                      },
+                    },
+                    correct_answer_text: { type: 'string' },
+                    explanation: { type: 'string' },
+                    marks: { type: 'number' },
+                  },
+                  required: ['stem', 'question_type', 'difficulty', 'options', 'explanation', 'marks'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      }),
+    1,
+    45000
+  );
+
+  const rawText = stripJsonFences(interaction.output_text ?? '');
+  if (!rawText) {
+    throw new Error('Could not extract questions from this file. Please try a clearer image or PDF.');
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    const rawJson = JSON.parse(rawText);
+    parsed = Array.isArray(rawJson) ? { questions: rawJson } : (rawJson as Record<string, unknown>);
+  } catch {
+    throw new Error('AI returned an unreadable format while extracting questions. Please retry.');
+  }
+
+  const list = Array.isArray(parsed.questions) ? parsed.questions : [];
+  const seen = new Set<string>();
+  const acceptedStems: string[] = [];
+  const out: GeneratedQuestionDraft[] = [];
+
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const q = normalizeQuestion(item as Record<string, unknown>, 'single_mcq', fallbackMarks, 'medium');
+    if (!q) continue;
+    if (seen.has(q.fingerprint_hash)) continue;
+    if (acceptedStems.some((s) => jaccardSimilarity(s, q.stem) >= 0.85)) continue;
+    seen.add(q.fingerprint_hash);
+    acceptedStems.push(q.stem);
+    out.push(q);
+  }
+
+  if (out.length === 0) {
+    throw new Error('No clear quiz questions were found in this file. Try a clearer scan or use Generate New Questions.');
+  }
+
+  return {
+    model,
+    questions: out,
+    sourceTextDetected: trimmedText,
+  };
 }
 
 // Legacy helper kept for backward compatibility

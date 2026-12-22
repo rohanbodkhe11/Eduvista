@@ -1,4 +1,5 @@
-// Centralized API client holding the Bearer token strictly in memory (not localStorage)
+// Centralized API client holding any explicit Bearer token in memory
+// and sending credentials so the HttpOnly session cookie persists across refreshes.
 let authToken: string | null = null;
 let onUnauthorized: (() => void) | null = null;
 
@@ -22,14 +23,24 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers || {});
+export interface ApiRequestOptions extends RequestInit {
+  suppressUnauthorized?: boolean;
+}
+
+export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  const { suppressUnauthorized = false, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  headers.set('X-Requested-With', 'EduVista');
   if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
-  if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
+  if (!(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, {
+    ...fetchOptions,
+    headers,
+    credentials: 'include',
+  });
   const contentType = res.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
 
@@ -50,7 +61,13 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   }
 
   if (!res.ok) {
-    if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/bootstrap' && onUnauthorized) {
+    if (
+      res.status === 401 &&
+      !suppressUnauthorized &&
+      path !== '/api/auth/login' &&
+      path !== '/api/auth/bootstrap' &&
+      onUnauthorized
+    ) {
       onUnauthorized();
     }
     const fallbackMsg = !isJson
@@ -63,9 +80,10 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
 
 export async function apiFetchBlob(path: string): Promise<{ blob: Blob; contentType: string; filename: string | null }> {
   const headers = new Headers();
+  headers.set('X-Requested-With', 'EduVista');
   if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
 
-  const res = await fetch(path, { method: 'GET', headers });
+  const res = await fetch(path, { method: 'GET', headers, credentials: 'include' });
   if (!res.ok) {
     if (res.status === 401 && onUnauthorized) {
       onUnauthorized();

@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { ensureQuizEngineSchema, getQuizSchemaInfo, type QuestionSchemaInfo } from './quiz-schema.js';
 import {
   computeQuestionFingerprint,
+  extractQuizQuestionsDirectlyWithGemini,
   extractScannedPdfWithGemini,
   generateQuizBatch,
   isGeminiConfigured,
@@ -48,7 +49,38 @@ const pdfUpload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
-const BATCH_SIZE = 5;
+const BATCH_SIZE = 10;
+
+function detectQuizUploadMime(buffer: Buffer): 'application/pdf' | 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (!buffer || buffer.length < 8) return null;
+  if (buffer[0] === 0x25 && buffer[1] === 0x50 && buffer[2] === 0x44 && buffer[3] === 0x46 && buffer[4] === 0x2d) {
+    return 'application/pdf';
+  }
+  if (
+    buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+    buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function hasUsableExtractedText(pages: Array<{ page: number; text: string }>, totalPages: number): boolean {
+  const joined = pages.map((p) => p.text).join(' ').trim();
+  if (joined.length < Math.max(40, totalPages * 25)) return false;
+  const words = joined.split(/\s+/).filter((w) => /[a-zA-Z0-9\u0900-\u097F]/.test(w));
+  return words.length >= Math.max(10, totalPages * 5);
+}
 
 function csvCell(val: unknown): string {
   const s = String(val ?? '');
@@ -573,7 +605,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   };
 
   // -------------------------------------------------------------------------
-  // 1. PDF UPLOAD, CACHE REUSE, SCANNED DETECTION & OPTIONAL OCR + STORAGE
+  // 1. FAST PDF / IMAGE UPLOAD, CACHE REUSE, QUIZ-FOCUSED OCR & EXTRACTION
   // -------------------------------------------------------------------------
   apiApp.post(
     '/api/quiz-generator/extract-pdf',
@@ -581,21 +613,23 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
     requireRole('superadmin', 'owner', 'teacher'),
     pdfUpload.single('file'),
     asyncHandler(async (req, res) => {
-      if (!req.file) {
-        res.status(400).json({ error: 'Please select a PDF file (max 15 MB).' });
+      if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+        res.status(400).json({ error: 'Please select a PDF or image file (max 15 MB).' });
         return;
       }
-      if (req.file.mimetype !== 'application/pdf' && !req.file.originalname.toLowerCase().endsWith('.pdf')) {
-        res.status(400).json({ error: 'Only PDF documents are supported.' });
+      const verifiedMime = detectQuizUploadMime(req.file.buffer);
+      if (!verifiedMime) {
+        res.status(400).json({ error: 'Only valid PDF, PNG, JPG, or WEBP files are supported.' });
         return;
       }
+      const isImage = verifiedMime.startsWith('image/');
 
       const pool = requirePool();
       await ensureQuizEngineSchema(pool);
 
       const contentHash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
 
-      // Reuse previously extracted PDF without re-extracting or re-uploading!
+      // Reuse previously extracted file instantaneously without re-extracting!
       const existing = await pool.query(
         'SELECT * FROM quiz_extracted_documents WHERE content_hash = $1 LIMIT 1',
         [contentHash]
@@ -618,34 +652,41 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         return;
       }
 
-      // Extract readable text page-by-page using unpdf
-      let rawPages: string[] = [];
+      let pages: Array<{ page: number; text: string }> = [];
       let totalPages = 1;
-      try {
-        const pdf = await getDocumentProxy(new Uint8Array(req.file.buffer));
-        const extracted = await extractText(pdf, { mergePages: false });
-        totalPages = extracted.totalPages || 1;
-        rawPages = Array.isArray(extracted.text) ? extracted.text : [String(extracted.text || '')];
-      } catch (err) {
-        res.status(400).json({
-          error: `Could not read this PDF file: ${sanitizePgError(err)}`,
-        });
-        return;
-      }
-
-      let pages = rawPages.map((text, idx) => ({
-        page: idx + 1,
-        text: text.replace(/\s+\n/g, '\n').trim(),
-      }));
-      const totalChars = pages.reduce((sum, p) => sum + p.text.length, 0);
-      const isScanned = totalChars < Math.max(40, totalPages * 25);
+      let isScanned = isImage;
       let ocrUsed = false;
 
-      // Support OCR via Gemini when PDF is scanned & key is configured
+      if (!isImage) {
+        // Extract readable text page-by-page using unpdf (instant for digital PDFs!)
+        let rawPages: string[] = [];
+        try {
+          const pdf = await getDocumentProxy(new Uint8Array(req.file.buffer));
+          const extracted = await extractText(pdf, { mergePages: false });
+          totalPages = extracted.totalPages || 1;
+          rawPages = Array.isArray(extracted.text) ? extracted.text : [String(extracted.text || '')];
+        } catch (err) {
+          res.status(400).json({
+            error: `Could not read this PDF file: ${sanitizePgError(err)}`,
+          });
+          return;
+        }
+        pages = rawPages.map((text, idx) => ({
+          page: idx + 1,
+          text: text.replace(/\s+\n/g, '\n').trim(),
+        }));
+        isScanned = !hasUsableExtractedText(pages, totalPages);
+      }
+
+      // Fast Gemini OCR for scanned PDFs or quiz images
       if (isScanned && isGeminiConfigured() && req.file.buffer.length <= 10 * 1024 * 1024) {
         try {
-          const ocrText = await extractScannedPdfWithGemini(req.file.buffer.toString('base64'), Math.min(totalPages, 10));
-          if (ocrText.length >= 40) {
+          const ocrText = await extractScannedPdfWithGemini(
+            req.file.buffer.toString('base64'),
+            Math.min(totalPages, 12),
+            verifiedMime
+          );
+          if (ocrText.length >= 20) {
             ocrUsed = true;
             const chunks = ocrText.split(/\[Page\s+(\d+)\]/i);
             const parsedOcr: Array<{ page: number; text: string }> = [];
@@ -659,28 +700,19 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
             if (parsedOcr.length > 0) pages = parsedOcr;
           }
         } catch {
-          // Keep scanned warning so teacher knows OCR was unavailable
+          // Return partial/empty state gracefully
         }
       }
-
-      // Upload original PDF to Supabase Storage (metadata + path saved in Postgres, NEVER blobs!)
-      const storageRes = await uploadPdfToSupabaseStorage({
-        contentHash,
-        filename: req.file.originalname,
-        buffer: req.file.buffer,
-      });
 
       const primaryInst = req.user!.institute_ids[0] || null;
       const ins = await pool.query(
         `INSERT INTO quiz_extracted_documents
            (content_hash, filename, storage_bucket, storage_path, size_bytes, total_pages, pages_json, is_scanned, ocr_used, uploaded_by_account_id, institute_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11)
+         VALUES ($1,$2,NULL,NULL,$3,$4,$5::jsonb,$6,$7,$8,$9)
          RETURNING *`,
         [
           contentHash,
           req.file.originalname,
-          storageRes.bucket,
-          storageRes.path,
           req.file.size,
           totalPages,
           JSON.stringify(pages),
@@ -692,15 +724,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
       );
       const doc = ins.rows[0];
 
-      // Also track file metadata for storage/bandwidth monitoring
-      if (storageRes.uploaded && storageRes.path) {
-        await pool.query(
-          `INSERT INTO file_metadata (institute_id, storage_bucket, storage_path, original_name, mime_type, size_bytes, category)
-           VALUES ($1,$2,$3,$4,'application/pdf',$5,'quiz_source')`,
-          [isValidUuid(primaryInst) ? primaryInst : null, storageRes.bucket, storageRes.path, req.file.originalname, req.file.size]
-        ).catch(() => {});
-      }
-
+      // Respond immediately without blocking on optional remote Storage upload!
       res.json({
         document_id: doc.id,
         content_hash: doc.content_hash,
@@ -710,11 +734,244 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         is_scanned: isScanned,
         ocr_used: ocrUsed,
         reused_cache: false,
-        storage_bucket: doc.storage_bucket,
-        storage_path: doc.storage_path,
-        storage_uploaded: Boolean(storageRes.uploaded),
-        storage_note: storageRes.uploaded ? null : storageRes.error || null,
+        storage_bucket: null,
+        storage_path: null,
+        storage_uploaded: false,
       });
+
+      // Fire-and-forget Storage archiving when credentials exist
+      if (!isImage && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+        const bufferCopy = req.file.buffer;
+        const originalName = req.file.originalname;
+        const fileSize = req.file.size;
+        void uploadPdfToSupabaseStorage({ contentHash, filename: originalName, buffer: bufferCopy })
+          .then(async (storageRes) => {
+            if (!storageRes.uploaded || !storageRes.path) return;
+            await pool.query(
+              'UPDATE quiz_extracted_documents SET storage_bucket = $1, storage_path = $2 WHERE id = $3',
+              [storageRes.bucket, storageRes.path, doc.id]
+            );
+            await pool
+              .query(
+                `INSERT INTO file_metadata (institute_id, storage_bucket, storage_path, original_filename, mime_type, size_bytes, checksum_sha256, is_public)
+                 VALUES ($1,$2,$3,$4,'application/pdf',$5,$6,false)
+                 ON CONFLICT (storage_bucket, storage_path) DO NOTHING`,
+                [isValidUuid(primaryInst) ? primaryInst : null, storageRes.bucket, storageRes.path, originalName, fileSize, contentHash]
+              )
+              .catch(() => {});
+          })
+          .catch(() => {});
+      }
+    })
+  );
+
+  // Direct one-step Quiz Extraction (PDF / Image / Pasted Text → Draft Quiz ready to review!)
+  apiApp.post(
+    '/api/quiz-generator/extract-questions',
+    requireAuth,
+    requireRole('superadmin', 'owner', 'teacher'),
+    pdfUpload.single('file'),
+    asyncHandler(async (req, res) => {
+      if (!isGeminiConfigured()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured in server environment variables.',
+        });
+        return;
+      }
+
+      const pool = requirePool();
+      await ensureQuizEngineSchema(pool);
+
+      const file = req.file;
+      const bodySourceText = typeof req.body?.sourceText === 'string' ? req.body.sourceText.trim() : '';
+      let verifiedMime: 'application/pdf' | 'image/png' | 'image/jpeg' | 'image/webp' | null = null;
+      let textForExtraction = bodySourceText;
+      let fileBase64ForAi: string | undefined;
+
+      if (file && file.buffer && file.buffer.length > 0) {
+        verifiedMime = detectQuizUploadMime(file.buffer);
+        if (!verifiedMime) {
+          res.status(400).json({ error: 'Only valid PDF, PNG, JPG, or WEBP files are supported.' });
+          return;
+        }
+        if (verifiedMime === 'application/pdf') {
+          try {
+            const pdf = await getDocumentProxy(new Uint8Array(file.buffer));
+            const extracted = await extractText(pdf, { mergePages: false });
+            const rawPages = Array.isArray(extracted.text) ? extracted.text : [String(extracted.text || '')];
+            const pages = rawPages.map((t, i) => ({ page: i + 1, text: t.replace(/\s+\n/g, '\n').trim() }));
+            if (hasUsableExtractedText(pages, extracted.totalPages || 1)) {
+              textForExtraction = pages.map((p) => `[Page ${p.page}]\n${p.text}`).join('\n\n');
+            } else {
+              // Scanned / image PDF — send directly to Gemini in ONE fast call!
+              fileBase64ForAi = file.buffer.toString('base64');
+            }
+          } catch {
+            fileBase64ForAi = file.buffer.toString('base64');
+          }
+        } else {
+          // Image file — send directly to Gemini in ONE fast call!
+          fileBase64ForAi = file.buffer.toString('base64');
+        }
+      }
+
+      if (!textForExtraction && !fileBase64ForAi) {
+        res.status(400).json({ error: 'Upload a PDF/image or paste quiz text to extract questions.' });
+        return;
+      }
+
+      const rawTitle = String(req.body?.title || '').trim();
+      const title =
+        rawTitle ||
+        (file?.originalname
+          ? `${file.originalname.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 60)} Quiz`
+          : 'Extracted Quiz');
+      const examCategory = String(req.body?.examCategory || 'MHT-CET');
+      const language = (['English', 'Marathi', 'Hindi'].includes(String(req.body?.language))
+        ? String(req.body.language)
+        : 'English') as QuizLanguage;
+      const targetClass = typeof req.body?.targetClass === 'string' ? req.body.targetClass.trim() : null;
+      const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : null;
+      const courseId = isValidUuid(req.body?.courseId) ? String(req.body.courseId) : null;
+      const subjectId = isValidUuid(req.body?.subjectId) ? String(req.body.subjectId) : null;
+      const chapterId = isValidUuid(req.body?.chapterId) ? String(req.body.chapterId) : null;
+      const instituteId = isValidUuid(req.body?.instituteId)
+        ? String(req.body.instituteId)
+        : req.user!.institute_ids[0] || null;
+      if (instituteId && isValidUuid(instituteId) && !canAccessInstitute(req.user!, instituteId)) {
+        res.status(403).json({ error: 'Unauthorized institute selection.' });
+        return;
+      }
+
+      const marksPerCorrect = Math.max(0.25, Math.min(20, Number(req.body?.marksPerCorrect) || 1));
+      const negativeMarking = req.body?.negativeMarking === 'true' || req.body?.negativeMarking === true;
+      const negativeMarks = negativeMarking ? Math.max(0, Math.min(10, Number(req.body?.negativeMarks) || 0)) : 0;
+      const unansweredMarks = Math.max(-5, Math.min(5, Number(req.body?.unansweredMarks) || 0));
+      const isTimed = req.body?.isTimed !== 'false' && req.body?.isTimed !== false;
+      const durationMinutes = Math.max(1, Math.min(360, Number(req.body?.durationMinutes) || 30));
+
+      const extraction = await extractQuizQuestionsDirectlyWithGemini({
+        sourceText: textForExtraction || undefined,
+        fileBase64: fileBase64ForAi,
+        mimeType: fileBase64ForAi && verifiedMime ? verifiedMime : undefined,
+        language,
+        defaultMarks: marksPerCorrect,
+        maxQuestions: 40,
+      });
+
+      const qCols = await getQuizSchemaInfo(pool);
+      const descCol = normalizeQuizTextCol(qCols);
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const quizCols: string[] = [
+          'title',
+          descCol === 'description' ? 'description' : 'instructions',
+          'course_id',
+          'subject_id',
+          'exam_category',
+          'target_class',
+          'topic',
+          'language',
+          'difficulty',
+          'duration_minutes',
+          'is_timed',
+          'total_marks',
+          'marks_per_correct',
+          'negative_marking',
+          'negative_marks_per_wrong',
+          'unanswered_marks',
+          'status',
+          'created_by_account_id',
+        ];
+        const quizVals: unknown[] = [
+          title.slice(0, 180),
+          `Extracted directly from ${file?.originalname || 'uploaded quiz content'}. Review answer keys before publishing.`,
+          courseId,
+          subjectId,
+          examCategory,
+          targetClass,
+          topic,
+          language,
+          'mixed',
+          durationMinutes,
+          isTimed,
+          extraction.questions.reduce((s, q) => s + q.marks, 0),
+          marksPerCorrect,
+          negativeMarking,
+          negativeMarks,
+          unansweredMarks,
+          'draft',
+          req.user!.id,
+        ];
+        if (qCols.hasQuizIsPublished) {
+          quizCols.push('is_published');
+          quizVals.push(false);
+        }
+        const ph = quizVals.map((_, i) => `$${i + 1}`).join(',');
+        const qIns = await client.query(
+          `INSERT INTO quizzes (${quizCols.join(',')}) VALUES (${ph}) RETURNING id`,
+          quizVals
+        );
+        const quizId = String(qIns.rows[0].id);
+
+        if (instituteId && isValidUuid(instituteId)) {
+          await client.query(
+            `INSERT INTO quiz_institutes (quiz_id, institute_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
+            [quizId, instituteId]
+          );
+        }
+
+        const seen = new Set<string>();
+        let qNum = 1;
+        for (const q of extraction.questions) {
+          if (seen.has(q.fingerprint_hash)) continue;
+          seen.add(q.fingerprint_hash);
+          await insertGeneratedQuestion(client, qCols, {
+            quizId,
+            subjectId,
+            chapterId,
+            topic,
+            language,
+            jobId: null,
+            batchIndex: 0,
+            questionNumber: qNum++,
+            sourceMethod: 'ai_pdf',
+            createdByAccountId: req.user!.id,
+            isAiGenerated: true,
+            stem: q.stem,
+            questionType: q.question_type,
+            difficulty: q.difficulty,
+            explanation: q.explanation,
+            marks: q.marks,
+            negativeMarks,
+            correctAnswerText: q.correct_answer_text,
+            approvalStatus: 'pending_review',
+            options: q.options,
+            fingerprintHash: q.fingerprint_hash,
+          });
+        }
+        await recalcQuizTotalMarks(client, quizId);
+        await client.query('COMMIT');
+
+        await logAuditPg(pool, req.user, 'QUIZ_EXTRACTED_DIRECT', 'quizzes', quizId, instituteId, {
+          title,
+          extracted_count: qNum - 1,
+          source: file?.originalname || 'text',
+        });
+
+        res.status(201).json({
+          quiz_id: quizId,
+          title,
+          extracted_count: qNum - 1,
+          model: extraction.model,
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
     })
   );
 

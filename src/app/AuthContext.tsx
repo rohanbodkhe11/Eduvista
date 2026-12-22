@@ -56,12 +56,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (data.session?.access_token) {
           setAuthToken(data.session.access_token);
           try {
-            const me = await apiRequest<{ user: AuthUser }>('/api/auth/me');
+            const me = await apiRequest<{ user: AuthUser }>('/api/auth/me', { suppressUnauthorized: true });
             setUser(me.user);
+            setLoading(false);
+            return;
           } catch {
             setAuthToken(null);
           }
         }
+      }
+      // Restore server-backed HttpOnly session cookie across refreshes until explicit logout
+      try {
+        const me = await apiRequest<{ user: AuthUser }>('/api/auth/me', { suppressUnauthorized: true });
+        if (me?.user) {
+          setUser(me.user);
+        }
+      } catch {
+        // Not signed in yet
       }
       setLoading(false);
     })();

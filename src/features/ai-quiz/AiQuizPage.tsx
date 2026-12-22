@@ -112,7 +112,7 @@ export function AiQuizPage({
     }
   }, [tab, quizSearch, loadQuizzes, loadBank]);
 
-  // Drives a durable generation job ONE small batch per request (zero 504 timeout!)
+  // Drives a durable generation job with up to 2 parallel fast batches (zero 504 timeout!)
   const runJobBatches = useCallback(
     async (jobId: string) => {
       if (activeRunRef.current === jobId) return;
@@ -122,28 +122,55 @@ export function AiQuizPage({
       try {
         let keepGoing = true;
         let safetyCounter = 0;
-        while (keepGoing && activeRunRef.current === jobId && safetyCounter < 30) {
+        let finalJob: QuizGenerationJob | null = null;
+
+        while (keepGoing && activeRunRef.current === jobId && safetyCounter < 20) {
           safetyCounter++;
-          const res = await apiRequest<{ job: QuizGenerationJob; processed: boolean }>(
-            `/api/quiz-generator/jobs/${jobId}/process-batch`,
-            { method: 'POST', body: JSON.stringify({}) }
+          const workers = [0, 1].map(() =>
+            apiRequest<{ job: QuizGenerationJob; processed: boolean }>(
+              `/api/quiz-generator/jobs/${jobId}/process-batch`,
+              { method: 'POST', body: JSON.stringify({}) }
+            )
           );
+          const settled = await Promise.allSettled(workers);
+          let anyProcessed = false;
+          let latest: QuizGenerationJob | null = null;
+
+          for (const item of settled) {
+            if (item.status === 'fulfilled') {
+              if (item.value.processed) anyProcessed = true;
+              const j = item.value.job;
+              if (!latest || j.generated_count >= latest.generated_count) {
+                latest = j;
+              }
+            }
+          }
+
+          if (!latest) {
+            const firstErr = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+            throw firstErr?.reason || new Error('Batch worker paused.');
+          }
+
+          finalJob = latest;
           setJobs((prev) => {
             const exists = prev.some((j) => j.id === jobId);
-            return exists ? prev.map((j) => (j.id === jobId ? res.job : j)) : [res.job, ...prev];
+            return exists ? prev.map((j) => (j.id === jobId ? latest! : j)) : [latest!, ...prev];
           });
 
-          const hasPending = res.job.batches.some((b) => b.status === 'pending');
-          if (!res.processed || !hasPending) {
+          const hasPending = latest.batches.some((b) => b.status === 'pending');
+          if (!anyProcessed || !hasPending) {
             keepGoing = false;
-            if (res.job.status === 'review_required' && res.job.quiz_id) {
-              onNotify(`Quiz ready! ${res.job.generated_count} question(s) generated — opening review editor.`);
-              setReviewQuizId(res.job.quiz_id);
-            } else if (res.job.status === 'partial') {
-              onNotify(`Saved ${res.job.generated_count} question(s). Some batches failed — you can retry only failed batches.`);
-            } else if (res.job.status === 'failed') {
-              onNotify('Generation failed. Check the error notice and retry.');
-            }
+          }
+        }
+
+        if (finalJob) {
+          if (finalJob.status === 'review_required' && finalJob.quiz_id) {
+            onNotify(`Quiz ready! ${finalJob.generated_count} question(s) generated — opening review editor.`);
+            setReviewQuizId(finalJob.quiz_id);
+          } else if (finalJob.status === 'partial') {
+            onNotify(`Saved ${finalJob.generated_count} question(s). Some batches failed — you can retry only failed batches.`);
+          } else if (finalJob.status === 'failed') {
+            onNotify('Generation failed. Check the error notice and retry.');
           }
         }
       } catch (err) {
@@ -163,6 +190,14 @@ export function AiQuizPage({
     setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
     runJobBatches(job.id);
   };
+
+  const handleQuizExtracted = useCallback(
+    (quizId: string, count: number) => {
+      onNotify(`Extracted ${count} question(s) — review answer keys and publish.`);
+      setReviewQuizId(quizId);
+    },
+    [onNotify]
+  );
 
   const handleRetryFailed = async (jobId: string) => {
     try {
@@ -344,6 +379,7 @@ export function AiQuizPage({
           subjects={subjects}
           chapters={chapters}
           onJobCreated={handleJobCreated}
+          onQuizExtracted={handleQuizExtracted}
           onNotify={onNotify}
         />
       )}

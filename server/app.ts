@@ -117,16 +117,109 @@ function asyncHandler(fn: (req: AuthedRequest, res: Response, next: NextFunction
   };
 }
 
+const SESSION_COOKIE_NAME = 'eduvista_session';
+const SESSION_TTL_MS = 180 * 24 * 60 * 60 * 1000; // 180 days sliding until explicit logout
+const SESSION_RENEW_THRESHOLD_MS = 90 * 24 * 60 * 60 * 1000;
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function isSecureRequest(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (proto === 'https' || req.secure) return true;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  return host.startsWith('localhost') || host.startsWith('127.0.0.1');
+}
+
+function setSessionCookie(req: Request, res: Response, rawToken: string, expiresAt: Date) {
+  const maxAgeSec = Math.max(60, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
+  const encoded = encodeURIComponent(rawToken);
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const isHttps = proto === 'https' || req.secure;
+  if (isHttps || isSecureRequest(req)) {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encoded}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+    );
+  } else {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encoded}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax`
+    );
+  }
+}
+
+function clearSessionCookie(req: Request, res: Response) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const isHttps = proto === 'https' || req.secure;
+  if (isHttps || isSecureRequest(req)) {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+    );
+  } else {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`
+    );
+  }
+}
+
+function verifyCookieCsrf(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (req.headers['x-requested-with']) return true;
+  const origin = String(req.headers.origin || '').trim();
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   try {
+    let token = '';
+    let viaCookie = false;
     const auth = req.headers.authorization;
-    if (!auth || !auth.startsWith('Bearer ')) {
+    if (auth && auth.startsWith('Bearer ')) {
+      token = auth.slice(7).trim();
+    }
+    if (!token) {
+      const cookieToken = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+      if (cookieToken) {
+        token = cookieToken;
+        viaCookie = true;
+      }
+    }
+    if (!token) {
       res.status(401).json({ error: 'Authentication required. Please sign in.' });
       return;
     }
-    const token = auth.slice(7).trim();
-    if (!token) {
-      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+
+    if (viaCookie && !verifyCookieCsrf(req)) {
+      res.status(403).json({ error: 'Cross-site request blocked. Please refresh and try again.' });
       return;
     }
 
@@ -144,15 +237,28 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     );
     const row = sessRes.rows[0];
     if (row) {
-      if (new Date(row.expires_at).getTime() < Date.now()) {
+      const expiresMs = new Date(row.expires_at).getTime();
+      if (expiresMs < Date.now()) {
         await pool.query('DELETE FROM app_sessions WHERE token_hash = $1', [tHash]);
+        if (viaCookie) clearSessionCookie(req, res);
         res.status(401).json({ error: 'Session expired. Please sign in again.' });
         return;
       }
       if (row.status !== 'active') {
+        if (viaCookie) clearSessionCookie(req, res);
         res.status(403).json({ error: 'Account has been deactivated. Contact your administrator.' });
         return;
       }
+
+      // Sliding renewal: keep user logged in across refreshes until explicit logout
+      if (expiresMs - Date.now() < SESSION_RENEW_THRESHOLD_MS) {
+        const nextExpiry = new Date(Date.now() + SESSION_TTL_MS);
+        pool
+          .query('UPDATE app_sessions SET expires_at = $1 WHERE token_hash = $2', [nextExpiry, tHash])
+          .catch(() => {});
+        setSessionCookie(req, res, token, nextExpiry);
+      }
+
       req.user = {
         id: row.id,
         email: row.email,
@@ -178,6 +284,7 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       return;
     }
 
+    if (viaCookie) clearSessionCookie(req, res);
     res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
   } catch (err) {
     sendError(res, err, 'Authentication verification failed.');
@@ -479,12 +586,13 @@ apiApp.post('/api/auth/bootstrap', asyncHandler(async (req, res) => {
   );
   const acc = inserted.rows[0];
   const rawToken = crypto.randomBytes(32).toString('base64url');
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
   await pool.query(
     'INSERT INTO app_sessions (token_hash, account_id, expires_at) VALUES ($1, $2, $3)',
     [hashToken(rawToken), acc.id, expiresAt]
   );
   clearPublicSiteCache();
+  setSessionCookie(req, res, rawToken, expiresAt);
   await logAuditPg(pool, { id: acc.id, role: acc.role }, 'SUPERADMIN_INITIALIZED', 'app_accounts', acc.id, null, { email: acc.email });
   res.status(201).json({ token: rawToken, expiresAt: expiresAt.toISOString(), user: acc });
 }));
@@ -518,8 +626,7 @@ apiApp.post('/api/auth/login', asyncHandler(async (req, res) => {
     return;
   }
   const rawToken = crypto.randomBytes(32).toString('base64url');
-  const ttlMs = parsed.data.rememberMe ? 7 * 24 * 60 * 60 * 1000 : 12 * 60 * 60 * 1000;
-  const expiresAt = new Date(Date.now() + ttlMs);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
   await pool.query('INSERT INTO app_sessions (token_hash, account_id, expires_at) VALUES ($1, $2, $3)', [
     hashToken(rawToken),
     acc.id,
@@ -527,6 +634,7 @@ apiApp.post('/api/auth/login', asyncHandler(async (req, res) => {
   ]);
   await pool.query('UPDATE app_accounts SET last_login_at = now() WHERE id = $1', [acc.id]);
   await logAuditPg(pool, { id: acc.id, role: acc.role }, 'LOGIN_SUCCESS', 'auth', acc.id);
+  setSessionCookie(req, res, rawToken, expiresAt);
   res.json({
     token: rawToken,
     expiresAt: expiresAt.toISOString(),
@@ -544,10 +652,25 @@ apiApp.post('/api/auth/login', asyncHandler(async (req, res) => {
   });
 }));
 
-apiApp.post('/api/auth/logout', requireAuth, asyncHandler(async (req, res) => {
-  const pool = requirePool();
-  if (req.tokenHash) await pool.query('DELETE FROM app_sessions WHERE token_hash = $1', [req.tokenHash]);
-  await logAuditPg(pool, req.user, 'LOGOUT', 'auth', req.user?.id);
+apiApp.post('/api/auth/logout', asyncHandler(async (req, res) => {
+  const pool = isPgConfigured() ? requirePool() : null;
+  const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null;
+  const cookieToken = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+  const usingCookieOnly = !bearer && Boolean(cookieToken);
+  if (usingCookieOnly && !verifyCookieCsrf(req)) {
+    res.status(403).json({ error: 'Cross-site logout request blocked.' });
+    return;
+  }
+  const rawToken = bearer || cookieToken;
+  if (rawToken && pool) {
+    const tHash = hashToken(rawToken);
+    const delRes = await pool.query('DELETE FROM app_sessions WHERE token_hash = $1 RETURNING account_id', [tHash]).catch(() => ({ rows: [] }));
+    const accId = delRes.rows[0]?.account_id;
+    if (accId) {
+      await logAuditPg(pool, { id: String(accId), role: 'user' }, 'LOGOUT', 'auth', String(accId)).catch(() => {});
+    }
+  }
+  clearSessionCookie(req, res);
   res.json({ ok: true });
 }));
 

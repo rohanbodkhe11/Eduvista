@@ -28,6 +28,7 @@ interface CreateQuizWizardProps {
   subjects: Subject[];
   chapters: Chapter[];
   onJobCreated: (job: QuizGenerationJob) => void;
+  onQuizExtracted: (quizId: string, count: number) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -37,9 +38,12 @@ export function CreateQuizWizard({
   subjects,
   chapters,
   onJobCreated,
+  onQuizExtracted,
   onNotify,
 }: CreateQuizWizardProps) {
-  const [sourceMethod, setSourceMethod] = useState<'topic' | 'text' | 'pdf'>('topic');
+  const [sourceMethod, setSourceMethod] = useState<'pdf' | 'text' | 'topic'>('pdf');
+  const [extractMode, setExtractMode] = useState<'direct' | 'generate'>('direct');
+  const [rawUploadFile, setRawUploadFile] = useState<File | null>(null);
   const [examCategory, setExamCategory] = useState<ExamCategory>('MHT-CET');
   const [title, setTitle] = useState('');
   const [instituteId, setInstituteId] = useState('');
@@ -109,7 +113,7 @@ export function CreateQuizWizard({
 
   const batchCount = useMemo(() => {
     const n = Math.max(1, Math.min(100, Number(count) || 10));
-    return n <= 5 ? 1 : Math.ceil(n / 5);
+    return n <= 10 ? 1 : Math.ceil(n / 10);
   }, [count]);
 
   const applyPdfResponse = (res: {
@@ -143,9 +147,26 @@ export function CreateQuizWizard({
     if (!file) return;
     setError(null);
     if (file.size > 15 * 1024 * 1024) {
-      setError('PDF must be under 15 MB.');
+      setError('File must be under 15 MB.');
       return;
     }
+    setRawUploadFile(file);
+    setPdfFilename(file.name);
+    if (!title.trim()) {
+      setTitle(`${file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 60)} Quiz`);
+    }
+
+    // In direct mode, skip slow separate OCR step — extract questions directly in ONE fast step on submit!
+    if (extractMode === 'direct') {
+      setPdfPages([]);
+      setSelectedPageNums([]);
+      setPdfDocId(null);
+      setPdfInfo(null);
+      setSourceText('');
+      onNotify(`Ready to extract quiz questions directly from ${file.name}.`);
+      return;
+    }
+
     setUploadingPdf(true);
     const fd = new FormData();
     fd.append('file', file);
@@ -167,7 +188,7 @@ export function CreateQuizWizard({
           : `Extracted ${res.pages.length} page(s) from ${res.filename}${res.ocr_used ? ' using OCR' : ''}.`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'PDF extraction failed.');
+      setError(err instanceof Error ? err.message : 'File extraction failed.');
     } finally {
       setUploadingPdf(false);
     }
@@ -215,6 +236,53 @@ export function CreateQuizWizard({
       title.trim() ||
       (topic.trim() ? `${examCategory} — ${topic.trim()}` : `${examCategory} Practice Quiz`);
 
+    // FAST DIRECT EXTRACTION: one request sends PDF/image/text → extracts real MCQs directly!
+    if ((sourceMethod === 'pdf' || sourceMethod === 'text') && extractMode === 'direct') {
+      if (sourceMethod === 'pdf' && !rawUploadFile && sourceText.trim().length < 20) {
+        setError('Please select a PDF or image quiz file (or choose a cached document).');
+        return;
+      }
+      if (sourceMethod === 'text' && sourceText.trim().length < 20) {
+        setError('Paste your quiz questions or text (at least 20 characters).');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const fd = new FormData();
+        if (sourceMethod === 'pdf' && rawUploadFile) {
+          fd.append('file', rawUploadFile);
+        } else {
+          fd.append('sourceText', sourceText.trim());
+        }
+        fd.append('title', finalTitle);
+        fd.append('examCategory', examCategory);
+        fd.append('language', language);
+        if (instituteId) fd.append('instituteId', instituteId);
+        if (courseId) fd.append('courseId', courseId);
+        if (subjectId) fd.append('subjectId', subjectId);
+        if (chapterId) fd.append('chapterId', chapterId);
+        if (topic.trim()) fd.append('topic', topic.trim());
+        if (targetClass.trim()) fd.append('targetClass', targetClass.trim());
+        fd.append('marksPerCorrect', String(Number(marksPerCorrect) || 1));
+        fd.append('negativeMarking', String(negativeMarking));
+        fd.append('negativeMarks', String(negativeMarking ? Number(negativeMarks) || 0 : 0));
+        fd.append('unansweredMarks', String(Number(unansweredMarks) || 0));
+        fd.append('isTimed', String(isTimed));
+        fd.append('durationMinutes', String(Math.max(1, Number(durationMinutes) || 30)));
+
+        const res = await apiRequest<{ quiz_id: string; extracted_count: number }>(
+          '/api/quiz-generator/extract-questions',
+          { method: 'POST', body: fd }
+        );
+        onQuizExtracted(res.quiz_id, res.extracted_count);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to extract quiz questions.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (sourceMethod === 'topic' && !topic.trim() && !subjectId && !chapterId) {
       setError('Enter a topic or select a subject/chapter to generate questions.');
       return;
@@ -224,7 +292,7 @@ export function CreateQuizWizard({
       return;
     }
     if (sourceMethod === 'pdf' && sourceText.trim().length < 30) {
-      setError('Upload a readable PDF and select at least one page with text.');
+      setError('Upload a readable PDF/image and select at least one page with text.');
       return;
     }
 
@@ -263,7 +331,7 @@ export function CreateQuizWizard({
           sourceText: sourceMethod === 'topic' ? '' : sourceText,
         }),
       });
-      onNotify(`Generation queued (${res.job.total_batches} batch${res.job.total_batches === 1 ? '' : 'es'}) — starting safely.`);
+      onNotify(`Generation queued (${res.job.total_batches} batch${res.job.total_batches === 1 ? '' : 'es'}) — starting in parallel.`);
       onJobCreated(res.job);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start generation job.');
@@ -288,9 +356,9 @@ export function CreateQuizWizard({
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {([
-              ['topic', 'Topic-Based', 'From verified syllabus context', BookOpen],
-              ['text', 'Paste Notes', 'Textbook text or paragraphs', FileText],
-              ['pdf', 'Upload PDF', 'Extract, cache & select pages', Upload],
+              ['pdf', 'Upload PDF / Image', 'Extract quiz directly (fastest)', Upload],
+              ['text', 'Paste Quiz / Notes', 'Questions or textbook text', FileText],
+              ['topic', 'Topic-Based AI', 'Generate from syllabus topic', BookOpen],
             ] as const).map(([key, label, desc, Icon]) => (
               <button
                 key={key}
@@ -311,6 +379,56 @@ export function CreateQuizWizard({
             ))}
           </div>
 
+          {(sourceMethod === 'pdf' || sourceMethod === 'text') && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-lg bg-[#F5F7FC] dark:bg-[#0B1228] p-1.5 border border-slate-200/70 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setExtractMode('direct')}
+                className={`rounded-md px-3 py-2 text-xs font-semibold transition ${
+                  extractMode === 'direct'
+                    ? 'bg-white dark:bg-[#101B3D] text-[#2563EB] shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Extract Questions Directly (Fastest)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExtractMode('generate');
+                  if (sourceMethod === 'pdf' && rawUploadFile && !sourceText && !uploadingPdf) {
+                    setUploadingPdf(true);
+                    const fd = new FormData();
+                    fd.append('file', rawUploadFile);
+                    apiRequest<{
+                      document_id: string;
+                      filename: string;
+                      total_pages: number;
+                      pages: Array<{ page: number; text: string }>;
+                      is_scanned: boolean;
+                      ocr_used: boolean;
+                      reused_cache: boolean;
+                      storage_uploaded: boolean;
+                    }>('/api/quiz-generator/extract-pdf', { method: 'POST', body: fd })
+                      .then((res) => {
+                        applyPdfResponse(res);
+                        onNotify(`Extracted ${res.pages.length} page(s) from ${res.filename}.`);
+                      })
+                      .catch((err) => setError(err instanceof Error ? err.message : 'File extraction failed.'))
+                      .finally(() => setUploadingPdf(false));
+                  }
+                }}
+                className={`rounded-md px-3 py-2 text-xs font-semibold transition ${
+                  extractMode === 'generate'
+                    ? 'bg-white dark:bg-[#101B3D] text-[#7C3AED] shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Generate New Questions From Material
+              </button>
+            </div>
+          )}
+
           {sourceMethod === 'pdf' && (
             <div className="space-y-3">
               <label className="flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-700 bg-[#F5F7FC] dark:bg-[#0B1228] p-6 text-center cursor-pointer hover:border-[#2563EB] transition">
@@ -321,15 +439,23 @@ export function CreateQuizWizard({
                 )}
                 <div className="text-xs font-semibold text-[#101B3D] dark:text-white">
                   {uploadingPdf
-                    ? 'Extracting text & checking cache...'
+                    ? 'Reading file & checking cache...'
                     : pdfFilename
-                    ? `${pdfFilename} (${pdfPages.length} pages loaded)`
-                    : 'Click to upload PDF study material (max 15 MB)'}
+                    ? `${pdfFilename}${pdfPages.length > 0 ? ` (${pdfPages.length} pages loaded)` : ' (ready to extract)'}`
+                    : 'Click to upload Quiz PDF or Question Image (PNG, JPG, WEBP · max 15 MB)'}
                 </div>
                 <div className="text-[11px] text-slate-500">
-                  Duplicates are reused automatically without re-extracting. Scanned PDFs trigger OCR.
+                  {extractMode === 'direct'
+                    ? 'Extracts exact questions, MCQ options, formulas & answer keys in one fast step.'
+                    : 'Extracts text once, caches duplicates, and triggers OCR automatically for scans.'}
                 </div>
-                <input type="file" accept="application/pdf" onChange={handlePdfUpload} disabled={uploadingPdf} className="hidden" />
+                <input
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
+                  onChange={handlePdfUpload}
+                  disabled={uploadingPdf}
+                  className="hidden"
+                />
               </label>
 
               {savedDocs.length > 0 && !pdfDocId && (
@@ -670,11 +796,13 @@ export function CreateQuizWizard({
             <div className="flex justify-between gap-2"><dt className="text-slate-500">Maximum Marks</dt><dd className="font-mono font-bold text-emerald-600">{maxMarks}</dd></div>
             <div className="flex justify-between gap-2"><dt className="text-slate-500">Scoring</dt><dd className="font-mono font-semibold">+{marksPerCorrect} / {negativeMarking ? `-${negativeMarks}` : '0'} / {unansweredMarks}</dd></div>
             <div className="flex justify-between gap-2"><dt className="text-slate-500">Time</dt><dd className="font-semibold">{isTimed ? `${durationMinutes} min` : 'Untimed'}</dd></div>
-            <div className="flex justify-between gap-2"><dt className="text-slate-500">Execution Batches</dt><dd className="font-mono font-semibold text-[#7C3AED]">{batchCount} × up to 5 Qs</dd></div>
+            <div className="flex justify-between gap-2"><dt className="text-slate-500">Mode</dt><dd className="font-semibold text-[#2563EB]">{(sourceMethod === 'pdf' || sourceMethod === 'text') && extractMode === 'direct' ? 'Direct Extract (1 Step)' : `${batchCount} × up to 10 Qs`}</dd></div>
           </dl>
 
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            Questions are queued durably and generated in fast batches of 5. Refreshing the page preserves your job progress and saved questions.
+            {(sourceMethod === 'pdf' || sourceMethod === 'text') && extractMode === 'direct'
+              ? 'Pulls the actual quiz questions, options, formulas, and answer keys directly into Review Editor in one fast pass.'
+              : 'Questions are queued durably and generated in parallel batches of 10. Refreshing the page preserves all progress.'}
           </p>
 
           {error && (
@@ -690,7 +818,13 @@ export function CreateQuizWizard({
             className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-5 py-3 text-sm font-bold text-white shadow-md shadow-blue-500/20 hover:opacity-95 disabled:opacity-60 transition"
           >
             {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {submitting ? 'Queuing Generation Job...' : `Generate ${count} Questions`}
+            {(sourceMethod === 'pdf' || sourceMethod === 'text') && extractMode === 'direct'
+              ? submitting
+                ? 'Extracting Quiz Questions...'
+                : 'Extract Quiz Questions Now'
+              : submitting
+              ? 'Queuing Generation Job...'
+              : `Generate ${count} Questions`}
           </button>
         </div>
       </div>

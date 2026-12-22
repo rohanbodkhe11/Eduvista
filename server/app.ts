@@ -18,6 +18,13 @@ import { generateQuizQuestions, isGeminiConfigured } from './gemini.js';
 import { ensureStandardCourses } from './courses-seed.js';
 import { registerQuizRoutes } from './quiz-routes.js';
 import { ensureQuizEngineSchema } from './quiz-schema.js';
+import {
+  ALLOWED_MATERIAL_MIMES,
+  deleteFromSupabaseStorage,
+  downloadFromSupabaseStorage,
+  uploadMaterialToSupabaseStorage,
+  type AllowedMaterialMime,
+} from './storage.js';
 import type { AppRole, AuthUser, DashboardSummary } from '../src/types/erp.js';
 
 let cachedQuestionCols: { textCol: 'question_text' | 'stem'; orderCol: 'option_order' | 'sort_order' } | null = null;
@@ -1337,6 +1344,121 @@ apiApp.post('/api/teachers', requireAuth, requireRole('superadmin', 'owner'), as
 // ---------------------------------------------------------------------------
 // LMS — SHARED STUDY MATERIALS & ASSIGNMENTS
 // ---------------------------------------------------------------------------
+let studyMaterialBlobsReady = false;
+async function ensureStudyMaterialBlobsTable(pool: ReturnType<typeof requirePool>) {
+  if (studyMaterialBlobsReady) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS study_material_blobs (
+      file_id uuid PRIMARY KEY REFERENCES file_metadata(id) ON DELETE CASCADE,
+      mime_type text NOT NULL,
+      size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
+      content bytea NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
+  studyMaterialBlobsReady = true;
+}
+
+function sanitizeDownloadFilename(name: string, fallback = 'study-material'): string {
+  const base = (name || fallback).split(/[\\/]/).pop() || fallback;
+  const cleaned = base
+    .replace(/[\r\n\t"]/g, '')
+    .replace(/[^a-zA-Z0-9._\- ()]+/g, '_')
+    .trim()
+    .slice(0, 120);
+  return cleaned || fallback;
+}
+
+function detectVerifiedMaterialFile(
+  buffer: Buffer,
+  originalName: string
+): { mimeType: AllowedMaterialMime; materialType: 'pdf' | 'image'; ext: string } | null {
+  if (!buffer || buffer.length < 8) return null;
+
+  // PDF: %PDF-
+  if (
+    buffer[0] === 0x25 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x44 &&
+    buffer[3] === 0x46 &&
+    buffer[4] === 0x2d
+  ) {
+    return { mimeType: 'application/pdf', materialType: 'pdf', ext: 'pdf' };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return { mimeType: 'image/png', materialType: 'image', ext: 'png' };
+  }
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { mimeType: 'image/jpeg', materialType: 'image', ext: 'jpg' };
+  }
+  // GIF: GIF87a or GIF89a
+  if (buffer.subarray(0, 6).toString('ascii') === 'GIF87a' || buffer.subarray(0, 6).toString('ascii') === 'GIF89a') {
+    return { mimeType: 'image/gif', materialType: 'image', ext: 'gif' };
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp', materialType: 'image', ext: 'webp' };
+  }
+
+  // Reject SVG, HTML, executables, or spoofed extensions
+  void originalName;
+  return null;
+}
+
+function parseInstituteIdsField(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.filter(isValidUuid);
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return Array.isArray(parsed) ? parsed.filter(isValidUuid) : [];
+      } catch {
+        return [];
+      }
+    }
+    return trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(isValidUuid);
+  }
+  return [];
+}
+
+function materialUploadMiddleware(req: Request, res: Response, next: NextFunction) {
+  upload.single('file')(req, res, (err: unknown) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'File is too large. Maximum allowed size is 15 MB.' });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid file upload request.' });
+      return;
+    }
+    if (err) {
+      res.status(400).json({ error: 'Unable to process uploaded file.' });
+      return;
+    }
+    next();
+  });
+}
+
 apiApp.get('/api/materials', requireAuth, asyncHandler(async (req, res) => {
   const pool = requirePool();
   const user = req.user!;
@@ -1354,7 +1476,7 @@ apiApp.get('/api/materials', requireAuth, asyncHandler(async (req, res) => {
   const rows = await pool.query(
     `SELECT m.*,
             coalesce(fm.size_bytes, 0)::bigint AS size_bytes,
-            fm.storage_bucket, fm.storage_path,
+            fm.storage_bucket, fm.storage_path, fm.original_filename, fm.mime_type,
             coalesce((SELECT array_agg(mv.institute_id) FROM material_visibility mv WHERE mv.material_id = m.id), '{}') AS institute_ids
      FROM study_materials m
      LEFT JOIN file_metadata fm ON fm.id = m.file_id
@@ -1363,6 +1485,7 @@ apiApp.get('/api/materials', requireAuth, asyncHandler(async (req, res) => {
   let items = rows.rows.map((r) => ({
     ...r,
     size_bytes: Number(r.size_bytes || 0),
+    has_file: Boolean(r.file_id),
     uploaded_by: 'Faculty',
   }));
   if (instFilter) {
@@ -1373,6 +1496,257 @@ apiApp.get('/api/materials', requireAuth, asyncHandler(async (req, res) => {
   res.json({ items });
 }));
 
+apiApp.post('/api/materials/upload', requireAuth, requireRole('superadmin', 'owner', 'teacher'), materialUploadMiddleware, asyncHandler(async (req, res) => {
+  const file = req.file;
+  if (!file || !file.buffer || file.buffer.length === 0) {
+    res.status(400).json({ error: 'Please select a PDF or image file to upload.' });
+    return;
+  }
+  const verified = detectVerifiedMaterialFile(file.buffer, file.originalname);
+  if (!verified) {
+    res.status(400).json({
+      error: 'Unsupported file format. Please upload a valid PDF, PNG, JPG, WEBP, or GIF file.',
+    });
+    return;
+  }
+
+  const titleRaw = String(req.body?.title || '').trim();
+  const safeOriginalName = sanitizeDownloadFilename(file.originalname, `study-material.${verified.ext}`);
+  const title = titleRaw || safeOriginalName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+  const description = typeof req.body?.description === 'string' && req.body.description.trim() ? req.body.description.trim().slice(0, 2000) : null;
+  const courseId = isValidUuid(req.body?.course_id) ? String(req.body.course_id) : null;
+  const subjectId = typeof req.body?.subject_id === 'string' ? req.body.subject_id : '';
+  const chapterId = isValidUuid(req.body?.chapter_id) ? String(req.body.chapter_id) : null;
+  const allowDownload = req.body?.allow_download !== 'false' && req.body?.allow_download !== false;
+  const requestedInsts = Array.from(new Set(parseInstituteIdsField(req.body?.institute_ids)));
+
+  if (!title || title.length < 2 || !isValidUuid(subjectId)) {
+    res.status(400).json({ error: 'Title (min 2 chars) and a valid subject are required.' });
+    return;
+  }
+  if (requestedInsts.length === 0) {
+    res.status(400).json({ error: 'Select at least one institute to share this material with.' });
+    return;
+  }
+  if (requestedInsts.some((id) => !canAccessInstitute(req.user!, id))) {
+    res.status(403).json({ error: 'Unauthorized institute visibility target.' });
+    return;
+  }
+
+  const pool = requirePool();
+  await ensureStudyMaterialBlobsTable(pool);
+
+  const checksum = crypto.createHash('sha256').update(file.buffer).digest('hex');
+
+  // Check for existing identical file (zero duplicate uploads)
+  let existingFile: {
+    id: string;
+    storage_bucket: string;
+    storage_path: string;
+    original_filename: string;
+    mime_type: string;
+    size_bytes: number;
+  } | null = null;
+
+  const dupRes = await pool.query(
+    `SELECT fm.id, fm.storage_bucket, fm.storage_path, fm.original_filename, fm.mime_type, fm.size_bytes,
+            EXISTS(SELECT 1 FROM study_material_blobs b WHERE b.file_id = fm.id) AS has_blob
+     FROM file_metadata fm
+     WHERE fm.checksum_sha256 = $1
+     ORDER BY fm.created_at DESC
+     LIMIT 1`,
+    [checksum]
+  );
+  if (dupRes.rows[0]) {
+    const cand = dupRes.rows[0];
+    if (cand.storage_bucket !== 'postgres-storage' || cand.has_blob) {
+      existingFile = {
+        id: cand.id,
+        storage_bucket: cand.storage_bucket,
+        storage_path: cand.storage_path,
+        original_filename: cand.original_filename,
+        mime_type: cand.mime_type,
+        size_bytes: Number(cand.size_bytes),
+      };
+    }
+  }
+
+  let uploadedBucket = existingFile?.storage_bucket || '';
+  let uploadedPath = existingFile?.storage_path || '';
+  let usePgFallback = false;
+
+  if (!existingFile) {
+    const storageRes = await uploadMaterialToSupabaseStorage({
+      contentHash: checksum,
+      filename: safeOriginalName,
+      buffer: file.buffer,
+      mimeType: verified.mimeType,
+      folder: 'study-materials',
+    });
+    if (storageRes.uploaded && storageRes.bucket && storageRes.path) {
+      uploadedBucket = storageRes.bucket;
+      uploadedPath = storageRes.path;
+    } else {
+      usePgFallback = true;
+      uploadedBucket = 'postgres-storage';
+      uploadedPath = `materials/${checksum.slice(0, 16)}_${safeOriginalName}`;
+    }
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    let fileRecord = existingFile;
+    if (!fileRecord) {
+      const fmIns = await client.query(
+        `INSERT INTO file_metadata (storage_bucket, storage_path, original_filename, mime_type, size_bytes, checksum_sha256, institute_id, is_public)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,false)
+         ON CONFLICT (storage_bucket, storage_path)
+         DO UPDATE SET original_filename = EXCLUDED.original_filename, mime_type = EXCLUDED.mime_type, size_bytes = EXCLUDED.size_bytes
+         RETURNING id, storage_bucket, storage_path, original_filename, mime_type, size_bytes`,
+        [uploadedBucket, uploadedPath, safeOriginalName, verified.mimeType, file.buffer.length, checksum, requestedInsts[0] || null]
+      );
+      const row = fmIns.rows[0];
+      fileRecord = {
+        id: row.id,
+        storage_bucket: row.storage_bucket,
+        storage_path: row.storage_path,
+        original_filename: row.original_filename,
+        mime_type: row.mime_type,
+        size_bytes: Number(row.size_bytes),
+      };
+      if (usePgFallback) {
+        await client.query(
+          `INSERT INTO study_material_blobs (file_id, mime_type, size_bytes, content)
+           VALUES ($1,$2,$3,$4)
+           ON CONFLICT (file_id) DO NOTHING`,
+          [fileRecord.id, verified.mimeType, file.buffer.length, file.buffer]
+        );
+      }
+    }
+
+    const matIns = await client.query(
+      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, file_id, allow_download, is_published)
+       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,$8,true)
+       RETURNING *`,
+      [courseId, subjectId, chapterId, title, description, verified.materialType, fileRecord.id, allowDownload]
+    );
+    const mat = matIns.rows[0];
+    for (const instId of requestedInsts) {
+      await client.query('INSERT INTO material_visibility (material_id, institute_id) VALUES ($1,$2)', [mat.id, instId]);
+    }
+    await client.query('COMMIT');
+
+    // Non-blocking storage usage tracking & audit log
+    pool
+      .query(
+        `INSERT INTO storage_usage_logs (file_id, institute_id, event_type, bytes_delta)
+         VALUES ($1,$2,'upload',$3)`,
+        [fileRecord.id, requestedInsts[0] || null, existingFile ? 0 : file.buffer.length]
+      )
+      .catch(() => {});
+    await logAuditPg(pool, req.user, 'MATERIAL_UPLOADED', 'study_materials', mat.id, requestedInsts[0] || null, {
+      title,
+      material_type: verified.materialType,
+      size_bytes: file.buffer.length,
+      deduplicated: Boolean(existingFile),
+      storage_mode: uploadedBucket === 'postgres-storage' ? 'database' : 'supabase_storage',
+    });
+
+    res.status(201).json({
+      item: {
+        ...mat,
+        size_bytes: fileRecord.size_bytes,
+        original_filename: fileRecord.original_filename,
+        mime_type: fileRecord.mime_type,
+        storage_bucket: fileRecord.storage_bucket,
+        storage_path: fileRecord.storage_path,
+        has_file: true,
+        institute_ids: requestedInsts,
+        uploaded_by: req.user!.full_name,
+      },
+      deduplicated: Boolean(existingFile),
+      storage_mode: uploadedBucket === 'postgres-storage' ? 'database' : 'supabase_storage',
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}));
+
+apiApp.get('/api/materials/:id/file', requireAuth, asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid material ID.' });
+    return;
+  }
+  const pool = requirePool();
+  const user = req.user!;
+  const matRes = await pool.query(
+    `SELECT m.id, m.title, m.allow_download, m.file_id,
+            fm.storage_bucket, fm.storage_path, fm.original_filename, fm.mime_type, fm.size_bytes,
+            coalesce((SELECT array_agg(mv.institute_id) FROM material_visibility mv WHERE mv.material_id = m.id), '{}') AS institute_ids
+     FROM study_materials m
+     LEFT JOIN file_metadata fm ON fm.id = m.file_id
+     WHERE m.id = $1`,
+    [req.params.id]
+  );
+  const row = matRes.rows[0];
+  if (!row || !row.file_id) {
+    res.status(404).json({ error: 'Study material file not found.' });
+    return;
+  }
+  const instIds: string[] = Array.isArray(row.institute_ids) ? row.institute_ids : [];
+  if (user.role !== 'superadmin' && !instIds.some((id) => user.institute_ids.includes(id))) {
+    res.status(403).json({ error: 'You do not have access to this study material.' });
+    return;
+  }
+  const isDownload = req.query.download === '1' || req.query.download === 'true';
+  if (isDownload && user.role === 'student' && row.allow_download === false) {
+    res.status(403).json({ error: 'Downloading is disabled for this study material.' });
+    return;
+  }
+
+  let fileBuffer: Buffer | null = null;
+  if (row.storage_bucket === 'postgres-storage') {
+    await ensureStudyMaterialBlobsTable(pool);
+    const blobRes = await pool.query('SELECT content FROM study_material_blobs WHERE file_id = $1', [row.file_id]);
+    if (blobRes.rows[0]?.content) {
+      fileBuffer = Buffer.isBuffer(blobRes.rows[0].content)
+        ? blobRes.rows[0].content
+        : Buffer.from(blobRes.rows[0].content);
+    }
+  } else if (row.storage_bucket && row.storage_path) {
+    fileBuffer = await downloadFromSupabaseStorage(String(row.storage_bucket), String(row.storage_path));
+  }
+
+  if (!fileBuffer) {
+    res.status(404).json({ error: 'File contents are currently unavailable in storage.' });
+    return;
+  }
+
+  const safeMime = (ALLOWED_MATERIAL_MIMES as readonly string[]).includes(String(row.mime_type))
+    ? String(row.mime_type)
+    : 'application/octet-stream';
+  const safeName = sanitizeDownloadFilename(String(row.original_filename || row.title), 'study-material');
+
+  pool
+    .query(
+      `INSERT INTO storage_usage_logs (file_id, institute_id, event_type, bytes_delta)
+       VALUES ($1,$2,'download',$3)`,
+      [row.file_id, instIds[0] || null, fileBuffer.length]
+    )
+    .catch(() => {});
+
+  res.setHeader('Content-Type', safeMime);
+  res.setHeader('Content-Length', String(fileBuffer.length));
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${safeName}"`);
+  res.send(fileBuffer);
+}));
+
 apiApp.post('/api/materials', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   const { course_id, subject_id, chapter_id, title, description, material_type, external_url, institute_ids } = req.body;
@@ -1381,31 +1755,95 @@ apiApp.post('/api/materials', requireAuth, requireRole('superadmin', 'owner', 't
     return;
   }
   const requestedInsts: string[] = Array.isArray(institute_ids) ? institute_ids.filter(isValidUuid) : [];
+  if (requestedInsts.length === 0) {
+    res.status(400).json({ error: 'Select at least one institute to share this material with.' });
+    return;
+  }
   if (requestedInsts.some((id) => !canAccessInstitute(req.user!, id))) {
     res.status(403).json({ error: 'Unauthorized institute visibility target.' });
     return;
   }
   const safeUrl = external_url && /^https?:\/\//i.test(String(external_url)) ? String(external_url) : null;
+  if (!safeUrl) {
+    res.status(400).json({ error: 'Provide a valid http(s) link, or use the file uploader for PDFs and images.' });
+    return;
+  }
+  const safeType = material_type === 'youtube' ? 'youtube' : material_type === 'video' ? 'video' : 'external_link';
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const ins = await client.query(
       `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, external_url, is_published)
        VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,true) RETURNING *`,
-      [course_id || null, subject_id, chapter_id || null, String(title).trim(), description || null, material_type || 'pdf', safeUrl]
+      [isValidUuid(course_id) ? course_id : null, subject_id, isValidUuid(chapter_id) ? chapter_id : null, String(title).trim(), description || null, safeType, safeUrl]
     );
     const mat = ins.rows[0];
     for (const instId of requestedInsts) {
       await client.query('INSERT INTO material_visibility (material_id, institute_id) VALUES ($1,$2)', [mat.id, instId]);
     }
     await client.query('COMMIT');
-    res.status(201).json({ item: mat });
+    res.status(201).json({ item: { ...mat, has_file: false, size_bytes: 0, institute_ids: requestedInsts } });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
     client.release();
   }
+}));
+
+apiApp.delete('/api/materials/:id', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid material ID.' });
+    return;
+  }
+  const pool = requirePool();
+  const matRes = await pool.query(
+    `SELECT m.id, m.title, m.file_id,
+            fm.storage_bucket, fm.storage_path,
+            coalesce((SELECT array_agg(mv.institute_id) FROM material_visibility mv WHERE mv.material_id = m.id), '{}') AS institute_ids
+     FROM study_materials m
+     LEFT JOIN file_metadata fm ON fm.id = m.file_id
+     WHERE m.id = $1`,
+    [req.params.id]
+  );
+  const row = matRes.rows[0];
+  if (!row) {
+    res.status(404).json({ error: 'Study material not found.' });
+    return;
+  }
+  const instIds: string[] = Array.isArray(row.institute_ids) ? row.institute_ids : [];
+  if (req.user!.role !== 'superadmin' && !instIds.some((id) => canAccessInstitute(req.user!, id))) {
+    res.status(403).json({ error: 'You do not have permission to delete this material.' });
+    return;
+  }
+
+  let deleteStorage: { bucket: string; path: string } | null = null;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM study_materials WHERE id = $1', [row.id]);
+    if (row.file_id) {
+      const refRes = await client.query('SELECT count(*)::int AS c FROM study_materials WHERE file_id = $1', [row.file_id]);
+      if (Number(refRes.rows[0]?.c || 0) === 0) {
+        await client.query('DELETE FROM file_metadata WHERE id = $1', [row.file_id]);
+        if (row.storage_bucket && row.storage_path && row.storage_bucket !== 'postgres-storage') {
+          deleteStorage = { bucket: String(row.storage_bucket), path: String(row.storage_path) };
+        }
+      }
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  if (deleteStorage) {
+    await deleteFromSupabaseStorage(deleteStorage.bucket, deleteStorage.path);
+  }
+  await logAuditPg(pool, req.user, 'MATERIAL_DELETED', 'study_materials', row.id, instIds[0] || null, { title: row.title });
+  res.json({ ok: true });
 }));
 
 apiApp.get('/api/assignments', requireAuth, asyncHandler(async (req, res) => {

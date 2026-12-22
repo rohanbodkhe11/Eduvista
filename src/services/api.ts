@@ -60,3 +60,33 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   }
   return payload as T;
 }
+
+export async function apiFetchBlob(path: string): Promise<{ blob: Blob; contentType: string; filename: string | null }> {
+  const headers = new Headers();
+  if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
+
+  const res = await fetch(path, { method: 'GET', headers });
+  if (!res.ok) {
+    if (res.status === 401 && onUnauthorized) {
+      onUnauthorized();
+    }
+    let message = `Unable to load file (${res.status})`;
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data.error) message = data.error;
+      } catch {
+        // ignore JSON parse failure
+      }
+    }
+    throw new ApiError(message, res.status);
+  }
+
+  const contentType = res.headers.get('content-type') || 'application/octet-stream';
+  const disposition = res.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  const filename = match ? match[1] : null;
+  const blob = await res.blob();
+  return { blob, contentType, filename };
+}

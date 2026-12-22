@@ -144,6 +144,10 @@ export interface StudyMaterial {
   title: string;
   description: string;
   material_type: MaterialType;
+  file_id?: string | null;
+  original_filename?: string | null;
+  mime_type?: string | null;
+  has_file?: boolean;
   storage_path?: string | null;
   storage_bucket?: string | null;
   size_bytes: number;

@@ -101,7 +101,7 @@ function AuthenticatedWorkspace() {
       case 'payroll':
         return <PayrollPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} />;
       case 'ai-quiz':
-        return <AiQuizPage institutes={institutes} courses={courses} subjects={subjects} chapters={chapters} onNotify={notify} />;
+        return <AiQuizPage institutes={institutes} courses={courses} subjects={subjects} chapters={chapters} batches={batches} onNotify={notify} />;
       case 'exams':
         return <ExamsPage role={user.role} onNotify={notify} />;
       case 'leaderboards':

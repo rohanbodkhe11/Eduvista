@@ -16,6 +16,8 @@ import {
 } from './db-service.js';
 import { generateQuizQuestions, isGeminiConfigured } from './gemini.js';
 import { ensureStandardCourses } from './courses-seed.js';
+import { registerQuizRoutes } from './quiz-routes.js';
+import { ensureQuizEngineSchema } from './quiz-schema.js';
 import type { AppRole, AuthUser, DashboardSummary } from '../src/types/erp.js';
 
 let cachedQuestionCols: { textCol: 'question_text' | 'stem'; orderCol: 'option_order' | 'sort_order' } | null = null;
@@ -2086,32 +2088,48 @@ apiApp.delete('/api/questions/:id', requireAuth, requireRole('superadmin', 'owne
   res.json({ ok: true });
 }));
 
-apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (_req, res) => {
+apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (req, res) => {
   const pool = requirePool();
+  await ensureQuizEngineSchema(pool);
+  const studentId = req.user?.student_id || null;
   const rows = await pool.query(
     `SELECT q.*,
-            (SELECT count(*)::int FROM questions qs WHERE qs.quiz_id = q.id) AS total_questions,
-            coalesce((SELECT array_agg(qi.institute_id) FROM quiz_institutes qi WHERE qi.quiz_id = q.id), '{}') AS institute_ids
-     FROM quizzes q ORDER BY q.created_at DESC`
+            (SELECT count(*)::int FROM questions qs WHERE qs.quiz_id = q.id AND qs.approval_status != 'rejected') AS total_questions,
+            coalesce((SELECT array_agg(qi.institute_id) FROM quiz_institutes qi WHERE qi.quiz_id = q.id), '{}') AS institute_ids,
+            ${studentId ? `(SELECT count(*)::int FROM quiz_attempts qa WHERE qa.quiz_id = q.id AND qa.student_id = $1 AND qa.status IN ('submitted','evaluated','expired'))` : '0'} AS attempts_used,
+            ${studentId ? `exists(SELECT 1 FROM quiz_attempts qa WHERE qa.quiz_id = q.id AND qa.student_id = $1 AND qa.status = 'in_progress')` : 'false'} AS has_in_progress
+     FROM quizzes q ORDER BY q.created_at DESC`,
+    studentId ? [studentId] : []
   );
   res.json({
     items: rows.rows.map((q) => ({
       id: q.id,
       title: q.title,
-      instructions: q.description || '',
+      instructions: q.description || q.instructions || '',
+      exam_category: q.exam_category || 'General Practice',
       course_id: q.course_id || '',
       subject_id: q.subject_id || '',
+      target_class: q.target_class || '',
+      language: q.language || 'English',
       difficulty: q.difficulty || 'mixed',
-      duration_minutes: q.duration_minutes || 30,
-      total_questions: q.total_questions || 0,
-      marks_per_question: 1,
+      mode: q.mode || 'assessment',
+      is_timed: q.is_timed !== false,
+      duration_minutes: Number(q.duration_minutes || 30),
+      total_questions: Number(q.total_questions || 0),
+      marks_per_question: Number(q.marks_per_correct || 1),
       negative_marking: Boolean(q.negative_marking),
       negative_marks_per_wrong: Number(q.negative_marks_per_wrong || 0),
+      unanswered_marks: Number(q.unanswered_marks || 0),
       max_marks: Number(q.total_marks || 0),
+      max_attempts: Number(q.max_attempts || (q.allow_multiple_attempts ? 5 : 1)),
+      attempts_used: Number(q.attempts_used || 0),
+      has_in_progress: Boolean(q.has_in_progress),
       allow_multiple_attempts: Boolean(q.allow_multiple_attempts),
-      show_leaderboard: Boolean(q.show_leaderboard),
+      show_leaderboard: q.show_leaderboard !== false,
       anonymize_leaderboard: Boolean(q.anonymize_leaderboard),
-      status: q.is_published ? 'published' : q.status || 'draft',
+      starts_at: q.starts_at,
+      ends_at: q.ends_at,
+      status: q.is_published && q.status !== 'closed' && q.status !== 'completed' ? 'published' : q.status || 'draft',
       institute_ids: Array.isArray(q.institute_ids) ? q.institute_ids : [],
       question_ids: [],
       created_by: 'Faculty',
@@ -2216,106 +2234,15 @@ apiApp.patch('/api/quizzes/:id', requireAuth, requireRole('superadmin', 'owner',
   res.json({ item: upd.rows[0] });
 }));
 
-apiApp.post('/api/exams/:quizId/start', requireAuth, requireRole('student'), asyncHandler(async (req, res) => {
-  if (!isValidUuid(req.params.quizId)) {
-    res.status(400).json({ error: 'Invalid examination ID.' });
-    return;
-  }
-  const pool = requirePool();
-  const quizRes = await pool.query('SELECT * FROM quizzes WHERE id = $1', [req.params.quizId]);
-  const quiz = quizRes.rows[0];
-  if (!quiz) {
-    res.status(404).json({ error: 'Examination not found.' });
-    return;
-  }
-  if (!quiz.is_published && quiz.status !== 'published') {
-    res.status(403).json({ error: 'This examination is not published.' });
-    return;
-  }
-  const studentId = req.user!.student_id;
-  const studentInstId = req.user!.institute_ids[0];
-  if (!studentId || !studentInstId) {
-    res.status(400).json({ error: 'Only enrolled student accounts can start an official attempt.' });
-    return;
-  }
-  const instCheck = await pool.query('SELECT institute_id FROM quiz_institutes WHERE quiz_id = $1', [quiz.id]);
-  if (instCheck.rows.length > 0 && !instCheck.rows.some((r) => r.institute_id === studentInstId)) {
-    res.status(403).json({ error: 'This examination is not assigned to your institute.' });
-    return;
-  }
-  const startedAt = new Date();
-  const deadline = new Date(startedAt.getTime() + (quiz.duration_minutes || 30) * 60 * 1000);
-  const attRes = await pool.query(
-    `INSERT INTO quiz_attempts (quiz_id, student_id, institute_id, started_at, server_deadline_at, status)
-     VALUES ($1,$2,$3,$4,$5,'in_progress') RETURNING id`,
-    [quiz.id, studentId, studentInstId, startedAt, deadline]
-  );
-  const qRes = await pool.query('SELECT id, question_text AS stem, question_type, marks FROM questions WHERE quiz_id = $1 ORDER BY question_number', [quiz.id]);
-  const questions = [];
-  for (const q of qRes.rows) {
-    const oRes = await pool.query('SELECT id, option_label AS label, option_text AS text FROM question_options WHERE question_id = $1 ORDER BY option_order', [q.id]);
-    questions.push({ ...q, marks: Number(q.marks || 1), options: oRes.rows });
-  }
-  res.json({
-    attempt_id: attRes.rows[0].id,
-    quiz: { id: quiz.id, title: quiz.title, instructions: quiz.description || '', duration_minutes: quiz.duration_minutes || 30, max_marks: quiz.total_marks || 0 },
-    server_now: startedAt.toISOString(),
-    server_deadline_at: deadline.toISOString(),
-    questions,
-  });
-}));
-
-apiApp.post('/api/exams/attempts/:attemptId/answer', requireAuth, requireRole('student'), asyncHandler(async (req, res) => {
-  if (!isValidUuid(req.params.attemptId)) {
-    res.status(400).json({ error: 'Invalid attempt ID.' });
-    return;
-  }
-  const pool = requirePool();
-  const attRes = await pool.query('SELECT student_id, status FROM quiz_attempts WHERE id = $1', [req.params.attemptId]);
-  if (!attRes.rows[0]) {
-    res.status(404).json({ error: 'Attempt not found.' });
-    return;
-  }
-  if (attRes.rows[0].student_id !== req.user!.student_id) {
-    res.status(403).json({ error: 'Unauthorized attempt access.' });
-    return;
-  }
-  if (attRes.rows[0].status !== 'in_progress') {
-    res.status(400).json({ error: 'Attempt has already been submitted.' });
-    return;
-  }
-  const { question_id, selected_option_ids, is_marked_for_review } = req.body;
-  if (!isValidUuid(question_id)) {
-    res.status(400).json({ error: 'Invalid question ID.' });
-    return;
-  }
-  await pool.query(
-    `INSERT INTO quiz_answers (attempt_id, question_id, selected_option_ids, is_marked_for_review, saved_at)
-     VALUES ($1,$2,$3::uuid[],$4,now())
-     ON CONFLICT (attempt_id, question_id) DO UPDATE SET selected_option_ids = excluded.selected_option_ids, is_marked_for_review = excluded.is_marked_for_review, saved_at = now()`,
-    [req.params.attemptId, question_id, Array.isArray(selected_option_ids) ? selected_option_ids.filter(isValidUuid) : [], Boolean(is_marked_for_review)]
-  );
-  res.json({ saved: true });
-}));
-
-apiApp.post('/api/exams/attempts/:attemptId/submit', requireAuth, requireRole('student'), asyncHandler(async (req, res) => {
-  if (!isValidUuid(req.params.attemptId)) {
-    res.status(400).json({ error: 'Invalid attempt ID.' });
-    return;
-  }
-  const pool = requirePool();
-  const attRes = await pool.query('SELECT student_id FROM quiz_attempts WHERE id = $1', [req.params.attemptId]);
-  if (!attRes.rows[0]) {
-    res.status(404).json({ error: 'Attempt not found.' });
-    return;
-  }
-  if (attRes.rows[0].student_id !== req.user!.student_id) {
-    res.status(403).json({ error: 'Unauthorized attempt access.' });
-    return;
-  }
-  const result = await pool.query('SELECT public.submit_quiz_attempt($1::uuid) AS out', [req.params.attemptId]);
-  res.json({ result: result.rows[0]?.out, review: [] });
-}));
+// Register upgraded AI Quiz Generator v2 & transactional Exam Engine routes
+registerQuizRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+});
 
 apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (req, res) => {
   if (!isValidUuid(req.params.quizId)) {

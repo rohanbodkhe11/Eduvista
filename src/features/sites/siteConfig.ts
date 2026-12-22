@@ -9,6 +9,7 @@ export interface InstituteThemeConfig {
   defaultLocation: string;
   subdomain: string;
   heroImage: string;
+  aboutImage: string;
   heroHeadline: string;
   heroSubtitle: string;
   navBg: string;
@@ -32,7 +33,8 @@ export const INSTITUTE_SITE_CONFIGS: Record<InstituteSlug, InstituteThemeConfig>
     displayName: 'Excellence Coaching Classes',
     defaultLocation: 'Galle Borgaon',
     subdomain: 'excellence.eduvista-bice.vercel.app',
-    heroImage: '/src/assets/images/excellence_campus_hero_1797920085868.jpg',
+    heroImage: '/assets/aistudio/excellence_hero_banner_1920x1080_754768c0.jpg',
+    aboutImage: '/src/assets/images/excellence_campus_hero_1797920085868.jpg',
     heroHeadline: 'Welcome to Excellence Coaching Classes — Learn & Achieve',
     heroSubtitle:
       'Focused classroom coaching for MHT-CET (PCMB), HSC Board, NEET, and JEE with structured test series and digital student tracking.',
@@ -55,7 +57,8 @@ export const INSTITUTE_SITE_CONFIGS: Record<InstituteSlug, InstituteThemeConfig>
     displayName: 'Saraswati Coaching Classes',
     defaultLocation: 'Devgaon',
     subdomain: 'saraswati.eduvista-bice.vercel.app',
-    heroImage: '/src/assets/images/saraswati_campus_hero_1797920085881.jpg',
+    heroImage: '/assets/aistudio/saraswati_hero_banner_1920x1080_13bf6cd0.jpg',
+    aboutImage: '/src/assets/images/saraswati_campus_hero_1797920085881.jpg',
     heroHeadline: 'Welcome to Saraswati Coaching Classes — Knowledge & Discipline',
     heroSubtitle:
       'Structured science and competitive exam coaching for MHT-CET (PCMB), HSC Board, NEET, and JEE backed by EduVista digital learning tools.',
@@ -78,7 +81,8 @@ export const INSTITUTE_SITE_CONFIGS: Record<InstituteSlug, InstituteThemeConfig>
     displayName: 'DSP Coaching Classes',
     defaultLocation: 'Khultabad',
     subdomain: 'dsp.eduvista-bice.vercel.app',
-    heroImage: '/src/assets/images/dsp_campus_hero_1797920084009.jpg',
+    heroImage: '/assets/aistudio/dsp_hero_banner_1920x1080_6e8b37f7.jpg',
+    aboutImage: '/src/assets/images/dsp_campus_hero_1797920084009.jpg',
     heroHeadline: 'Welcome to DSP Coaching Classes — Precision & Excellence',
     heroSubtitle:
       'Dedicated preparation for MHT-CET (PCMB), HSC Board, NEET, and JEE with expert guidance, systematic notes, and live performance analytics.',

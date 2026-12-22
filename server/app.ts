@@ -215,7 +215,19 @@ apiApp.get('/api/health', asyncHandler(async (_req, res) => {
   });
 }));
 
+let cachedSystemInfo: { data: Record<string, unknown>; expiresAt: number } | null = null;
+const publicSiteCache = new Map<string, { data: Record<string, unknown>; expiresAt: number }>();
+
+function clearPublicSiteCache() {
+  publicSiteCache.clear();
+  cachedSystemInfo = null;
+}
+
 apiApp.get('/api/system/info', asyncHandler(async (_req, res) => {
+  if (cachedSystemInfo && Date.now() < cachedSystemInfo.expiresAt) {
+    res.json(cachedSystemInfo.data);
+    return;
+  }
   const pgConfigured = isPgConfigured();
   const pgStatus = pgConfigured
     ? await testPgConnection()
@@ -240,7 +252,7 @@ apiApp.get('/api/system/info', asyncHandler(async (_req, res) => {
     }
   }
 
-  res.json({
+  const payload = {
     mode: pgStatus.ok ? 'supabase' : 'unconfigured',
     supabase_configured: isSupabaseAuthConfiguredServer(),
     pg_configured: pgStatus.ok,
@@ -252,7 +264,11 @@ apiApp.get('/api/system/info', asyncHandler(async (_req, res) => {
     app_name: appName,
     brand_tagline: brandTagline,
     institutes_count: institutesCount,
-  });
+  };
+  if (pgStatus.ok) {
+    cachedSystemInfo = { data: payload, expiresAt: Date.now() + 30_000 };
+  }
+  res.json(payload);
 }));
 
 // ---------------------------------------------------------------------------
@@ -263,6 +279,12 @@ apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
   const slug = String(req.params.slug || '').trim().toLowerCase();
   if (!/^[a-z0-9-]{2,40}$/.test(slug)) {
     res.status(400).json({ error: 'Invalid institute site identifier.' });
+    return;
+  }
+  const hit = publicSiteCache.get(slug);
+  if (hit && Date.now() < hit.expiresAt) {
+    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+    res.json(hit.data);
     return;
   }
   const pool = requirePool();
@@ -285,33 +307,27 @@ apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
     return;
   }
 
-  // Only fetch public non-PII batch schedule and faculty profiles for this institute
-  let batches: Array<Record<string, unknown>> = [];
-  let faculty: Array<Record<string, unknown>> = [];
-  try {
-    const bRes = await pool.query(
-      'SELECT id, course_id, name, schedule_summary, capacity FROM batches WHERE institute_id = $1 AND is_active = true ORDER BY name ASC',
-      [institute.id]
-    );
-    batches = bRes.rows;
-  } catch {
-    batches = [];
-  }
-  try {
-    const tRes = await pool.query(
-      `SELECT DISTINCT t.id, t.full_name, t.qualification, t.specialization, t.experience_years
-       FROM teachers t
-       JOIN teacher_assignments ta ON ta.teacher_id = t.id
-       WHERE ta.institute_id = $1 AND t.employment_status = 'active'
-       ORDER BY t.full_name ASC`,
-      [institute.id]
-    );
-    faculty = tRes.rows;
-  } catch {
-    faculty = [];
-  }
+  // Run public non-PII batch & faculty queries in parallel
+  const [batchesRes, facultyRes] = await Promise.all([
+    pool
+      .query(
+        'SELECT id, course_id, name, schedule_summary, capacity FROM batches WHERE institute_id = $1 AND is_active = true ORDER BY name ASC',
+        [institute.id]
+      )
+      .catch(() => ({ rows: [] })),
+    pool
+      .query(
+        `SELECT DISTINCT t.id, t.full_name, t.qualification, t.specialization, t.experience_years
+         FROM teachers t
+         JOIN teacher_assignments ta ON ta.teacher_id = t.id
+         WHERE ta.institute_id = $1 AND t.employment_status = 'active'
+         ORDER BY t.full_name ASC`,
+        [institute.id]
+      )
+      .catch(() => ({ rows: [] })),
+  ]);
 
-  res.json({
+  const payload = {
     institute: { ...institute, slug: matchInstituteSlug(institute) },
     sister_institutes: instRes.rows.map((i) => ({
       id: i.id,
@@ -323,9 +339,12 @@ apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
     courses: coursesRes.rows,
     subjects: subjectsRes.rows,
     chapters: chaptersRes.rows,
-    batches,
-    faculty,
-  });
+    batches: batchesRes.rows,
+    faculty: facultyRes.rows,
+  };
+  publicSiteCache.set(slug, { data: payload, expiresAt: Date.now() + 60_000 });
+  res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+  res.json(payload);
 }));
 
 apiApp.post('/api/public/enquiry', asyncHandler(async (req, res) => {
@@ -456,6 +475,7 @@ apiApp.post('/api/auth/bootstrap', asyncHandler(async (req, res) => {
     'INSERT INTO app_sessions (token_hash, account_id, expires_at) VALUES ($1, $2, $3)',
     [hashToken(rawToken), acc.id, expiresAt]
   );
+  clearPublicSiteCache();
   await logAuditPg(pool, { id: acc.id, role: acc.role }, 'SUPERADMIN_INITIALIZED', 'app_accounts', acc.id, null, { email: acc.email });
   res.status(201).json({ token: rawToken, expiresAt: expiresAt.toISOString(), user: acc });
 }));
@@ -751,6 +771,7 @@ apiApp.post('/api/institutes', requireAuth, requireRole('superadmin', 'owner'), 
   if (req.user) {
     await pool.query(`UPDATE app_accounts SET institute_ids = array_append(institute_ids, $1::uuid) WHERE id = $2 AND NOT ($1::uuid = ANY(institute_ids))`, [inst.id, req.user.id]);
   }
+  clearPublicSiteCache();
   await logAuditPg(pool, req.user, 'INSTITUTE_CREATED', 'institutes', inst.id, inst.id, { name: inst.name });
   res.status(201).json({ item: inst });
 }));
@@ -781,6 +802,7 @@ apiApp.patch('/api/institutes/:id', requireAuth, requireRole('superadmin', 'owne
     res.status(404).json({ error: 'Institute not found.' });
     return;
   }
+  clearPublicSiteCache();
   await logAuditPg(pool, req.user, 'INSTITUTE_UPDATED', 'institutes', req.params.id, req.params.id);
   res.json({ item: upd.rows[0] });
 }));
@@ -829,6 +851,7 @@ apiApp.post('/api/academics/courses', requireAuth, requireRole('superadmin', 'ow
      VALUES ($1,$2,$3,$4,$5) RETURNING *`,
     [String(code).trim().toUpperCase(), String(name).trim(), exam_target || code, description || null, Number(default_fee || 0)]
   );
+  clearPublicSiteCache();
   await logAuditPg(pool, req.user, 'COURSE_CREATED', 'courses', ins.rows[0].id, null, { code: ins.rows[0].code, name: ins.rows[0].name });
   res.status(201).json({ item: ins.rows[0] });
 }));
@@ -836,6 +859,7 @@ apiApp.post('/api/academics/courses', requireAuth, requireRole('superadmin', 'ow
 apiApp.post('/api/academics/courses/seed-defaults', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   const result = await ensureStandardCourses(pool, { onlyIfEmpty: false });
+  clearPublicSiteCache();
   await logAuditPg(pool, req.user, 'STANDARD_COURSES_SYNCED', 'courses', null, null, result);
   res.json({ ok: true, ...result });
 }));
@@ -871,6 +895,7 @@ apiApp.patch('/api/academics/courses/:id', requireAuth, requireRole('superadmin'
     res.status(404).json({ error: 'Course not found.' });
     return;
   }
+  clearPublicSiteCache();
   await logAuditPg(pool, req.user, 'COURSE_UPDATED', 'courses', req.params.id);
   res.json({ item: upd.rows[0] });
 }));
@@ -887,6 +912,7 @@ apiApp.delete('/api/academics/courses/:id', requireAuth, requireRole('superadmin
       res.status(404).json({ error: 'Course not found.' });
       return;
     }
+    clearPublicSiteCache();
     await logAuditPg(pool, req.user, 'COURSE_DELETED', 'courses', req.params.id, null, { code: del.rows[0].code });
     res.json({ ok: true, deleted: del.rows[0] });
   } catch (err) {
@@ -911,6 +937,7 @@ apiApp.post('/api/academics/subjects', requireAuth, requireRole('superadmin', 'o
      VALUES ($1,$2,$3,true) RETURNING *`,
     [isValidUuid(course_id) ? course_id : null, String(code).trim().toUpperCase(), String(name).trim()]
   );
+  clearPublicSiteCache();
   res.status(201).json({ item: ins.rows[0] });
 }));
 
@@ -925,6 +952,7 @@ apiApp.delete('/api/academics/subjects/:id', requireAuth, requireRole('superadmi
     res.status(404).json({ error: 'Subject not found.' });
     return;
   }
+  clearPublicSiteCache();
   res.json({ ok: true });
 }));
 
@@ -945,6 +973,7 @@ apiApp.post('/api/academics/chapters', requireAuth, requireRole('superadmin', 'o
      VALUES ($1,$2,$3,$4) RETURNING *`,
     [subject_id, num, String(name).trim(), weightage_marks ? Number(weightage_marks) : null]
   );
+  clearPublicSiteCache();
   res.status(201).json({ item: ins.rows[0] });
 }));
 
@@ -965,6 +994,7 @@ apiApp.post('/api/academics/batches', requireAuth, requireRole('superadmin', 'ow
      VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
     [institute_id, course_id, ayId, String(name).trim(), schedule_summary || 'Mon–Sat · Morning', Number(capacity || 60)]
   );
+  clearPublicSiteCache();
   await logAuditPg(pool, req.user, 'BATCH_CREATED', 'batches', ins.rows[0].id, institute_id, { name });
   res.status(201).json({ item: ins.rows[0] });
 }));
@@ -1291,6 +1321,7 @@ apiApp.post('/api/teachers', requireAuth, requireRole('superadmin', 'owner'), as
       );
     }
     await client.query('COMMIT');
+    clearPublicSiteCache();
     await logAuditPg(pool, req.user, 'TEACHER_CREATED', 'teachers', teacher.id, null, { name: teacher.full_name });
     res.status(201).json({ item: teacher });
   } catch (err) {

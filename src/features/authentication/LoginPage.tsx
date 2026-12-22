@@ -536,15 +536,8 @@ export function LoginPage({ onOpenInstituteSite }: { onOpenInstituteSite?: (slug
           </AnimatePresence>
 
           <div className="mt-6 flex items-center justify-between gap-2 border-t border-white/10 pt-4 text-[11px] text-slate-400">
-            <span className="flex items-center gap-1.5 min-w-0 truncate">
-              <Database className="h-3.5 w-3.5 text-[#F5B942] shrink-0" />
-              <span className="truncate">
-                {systemInfo?.pg_configured
-                  ? `Supabase PostgreSQL (${systemInfo.pg_table_count ?? 0} tables)`
-                  : systemInfo?.supabase_configured
-                  ? 'Supabase Auth Ready'
-                  : 'Awaiting Database Secret'}
-              </span>
+            <span className="truncate font-medium text-slate-300">
+              {EDUVISTA_BRAND.name} · {EDUVISTA_BRAND.tagline}
             </span>
             <span className="shrink-0">Secure RBAC</span>
           </div>

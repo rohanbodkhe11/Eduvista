@@ -105,6 +105,9 @@ const NAV_ITEMS: Array<{ key: SitePage; label: string }> = [
   { key: 'contact', label: 'Contact' },
 ];
 
+// Client-side cache for instant campus switching and zero-flicker navigation
+const siteDataCache = new Map<InstituteSlug, PublicSiteData>();
+
 export function InstituteWebsite({
   slug,
   initialPage = 'home',
@@ -119,10 +122,12 @@ export function InstituteWebsite({
   const [expandedCourseId, setExpandedCourseId] = useState<string | null>(null);
   const [selectedEnquiryCourse, setSelectedEnquiryCourse] = useState<string>('');
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const [aboutImgFailed, setAboutImgFailed] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
 
-  const [siteData, setSiteData] = useState<PublicSiteData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const cachedInitial = siteDataCache.get(slug) || null;
+  const [siteData, setSiteData] = useState<PublicSiteData | null>(cachedInitial);
+  const [loading, setLoading] = useState(!cachedInitial);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const useLocalLinks = !isOnVercelSubdomain();
@@ -133,8 +138,16 @@ export function InstituteWebsite({
 
   useEffect(() => {
     setHeroImgFailed(false);
+    setAboutImgFailed(false);
     let cancelled = false;
-    setLoading(true);
+    const cached = siteDataCache.get(slug);
+    if (cached) {
+      setSiteData(cached);
+      setLoading(false);
+      document.title = `${cached.institute.name} | ${cached.institute.location} — EduVista`;
+    } else {
+      setLoading(true);
+    }
     setLoadError(null);
     fetch(`/api/public/site/${encodeURIComponent(slug)}`)
       .then(async (res) => {
@@ -143,13 +156,14 @@ export function InstituteWebsite({
         return json as PublicSiteData;
       })
       .then((data) => {
+        siteDataCache.set(slug, data);
         if (!cancelled) {
           setSiteData(data);
           document.title = `${data.institute.name} | ${data.institute.location} — EduVista`;
         }
       })
       .catch((err) => {
-        if (!cancelled) setLoadError(err instanceof Error ? err.message : 'Unable to reach server.');
+        if (!cancelled && !cached) setLoadError(err instanceof Error ? err.message : 'Unable to reach server.');
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -175,7 +189,7 @@ export function InstituteWebsite({
         ? page === 'home' ? '/' : `/${page}`
         : page === 'home' ? `/${slug}` : `/${slug}/${page}`;
       window.history.pushState({}, '', target);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      window.scrollTo(0, 0);
     }
   };
 
@@ -446,81 +460,26 @@ export function InstituteWebsite({
         {/* ========================= PAGE 1: HOME ========================= */}
         {activePage === 'home' && (
           <>
-            {/* Full-bleed Campus Hero Section matching attached screenshot */}
-            <section className="relative w-full min-h-[460px] sm:min-h-[540px] lg:min-h-[600px] flex items-center overflow-hidden bg-slate-900">
+            {/* Official Full-Width Hero Banner (unobstructed artwork, zero cropping) */}
+            <section className="relative w-full overflow-hidden" style={{ backgroundColor: config.utilityBg }}>
               {!heroImgFailed ? (
-                <img
-                  src={config.heroImage}
-                  alt={`${instName} campus building in ${instLocation}`}
-                  referrerPolicy="no-referrer"
-                  onError={() => setHeroImgFailed(true)}
-                  className="absolute inset-0 h-full w-full object-cover object-center"
-                />
-              ) : (
-                <div
-                  className="absolute inset-0"
-                  style={{ background: `linear-gradient(135deg, ${config.utilityBg}, ${config.navBg})` }}
-                />
-              )}
-
-              {/* Measured readability scrim */}
-              <div className="absolute inset-0 bg-gradient-to-r from-slate-950/85 via-slate-950/55 to-slate-950/25" />
-              <div className="absolute inset-0 bg-gradient-to-t from-slate-950/60 via-transparent to-transparent" />
-
-              {/* Hero Foreground Content */}
-              <div className="relative z-10 max-w-[1440px] mx-auto w-full px-4 sm:px-8 lg:px-14 py-14 sm:py-20">
-                <div className="max-w-2xl">
-                  {/* Dual rounded white CTAs matching screenshot placement */}
-                  <div className="flex flex-wrap items-center gap-3 mb-6">
-                    <button
-                      type="button"
-                      onClick={() => navigatePage('admissions')}
-                      className="min-h-[42px] inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-xs sm:text-sm font-semibold shadow-lg transition hover:bg-slate-100"
-                      style={{ color: config.navBg }}
-                    >
-                      <span>Admissions Enquiry {academicYear}</span>
-                      <ArrowRight className="h-4 w-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigatePage('courses')}
-                      className="min-h-[42px] inline-flex items-center gap-2 rounded-full bg-white/95 px-5 py-2.5 text-xs sm:text-sm font-semibold shadow-lg transition hover:bg-white"
-                      style={{ color: config.navBg }}
-                    >
-                      <span>Course Brochure</span>
-                      <ArrowRight className="h-4 w-4" />
-                    </button>
-                  </div>
-
-                  <h1
-                    className="font-extrabold text-white tracking-tight leading-[1.12]"
-                    style={{
-                      fontSize: 'clamp(2rem, 4.2vw, 3.5rem)',
-                      fontFamily: '"Plus Jakarta Sans", "Inter", sans-serif',
-                    }}
-                  >
-                    {config.heroHeadline.replace(config.displayName, instName)}
-                  </h1>
-                  <p className="mt-4 text-sm sm:text-lg text-slate-100/90 leading-relaxed max-w-xl">
-                    {config.heroSubtitle}
-                  </p>
-
-                  <div className="mt-7 flex flex-wrap items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={handlePortalLogin}
-                      className="min-h-[44px] inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold text-white shadow-lg transition hover:opacity-95"
-                      style={{ backgroundColor: config.activeTabBg }}
-                    >
-                      <LogIn className="h-4 w-4" />
-                      <span>Student & Teacher Portal</span>
-                    </button>
-                    <span className="text-xs text-slate-200">
-                      Campus: {instLocation} <span aria-hidden="true">·</span> Powered by EduVista
-                    </span>
-                  </div>
+                <div className="relative w-full max-w-[1440px] mx-auto">
+                  <img
+                    src={config.heroImage}
+                    alt={`${instName} — ${instLocation} official admission banner`}
+                    loading="eager"
+                    fetchPriority="high"
+                    decoding="async"
+                    onError={() => setHeroImgFailed(true)}
+                    className="block w-full h-auto max-h-[680px] object-contain mx-auto select-none"
+                  />
                 </div>
-              </div>
+              ) : (
+                <div className="max-w-[1440px] mx-auto px-6 py-20 text-center text-white">
+                  <h1 className="text-3xl sm:text-5xl font-extrabold">{instName}</h1>
+                  <p className="mt-3 text-base text-slate-200">{config.heroSubtitle}</p>
+                </div>
+              )}
 
               {/* Right-edge floating quick-action rail matching screenshot */}
               <div className="hidden md:flex flex-col absolute right-0 top-1/2 -translate-y-1/2 z-20 overflow-hidden rounded-l-lg shadow-lg" style={{ backgroundColor: config.navBg }}>
@@ -556,6 +515,50 @@ export function InstituteWebsite({
                 >
                   <LogIn className="h-4 w-4" />
                 </button>
+              </div>
+            </section>
+
+            {/* Primary Action Strip directly below the banner */}
+            <section className="text-white border-t border-white/10" style={{ backgroundColor: config.navBg }}>
+              <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <h1
+                    className="text-lg sm:text-xl font-bold text-white leading-snug"
+                    style={{ fontFamily: '"Plus Jakarta Sans", "Inter", sans-serif' }}
+                  >
+                    {instName} — {instLocation}
+                  </h1>
+                  <p className="text-xs sm:text-sm text-slate-200 mt-0.5">
+                    Admissions Open {academicYear} <span aria-hidden="true">·</span> MHT-CET (PCMB) <span aria-hidden="true">·</span> HSC <span aria-hidden="true">·</span> NEET <span aria-hidden="true">·</span> JEE
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => navigatePage('admissions')}
+                    className="min-h-[42px] inline-flex items-center gap-2 rounded-full bg-white px-4 sm:px-5 py-2 text-xs sm:text-sm font-semibold shadow transition hover:bg-slate-100 whitespace-nowrap"
+                    style={{ color: config.navBg }}
+                  >
+                    <span>Admissions Enquiry</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigatePage('courses')}
+                    className="min-h-[42px] inline-flex items-center gap-2 rounded-full border border-white/35 bg-white/10 px-4 py-2 text-xs sm:text-sm font-semibold text-white transition hover:bg-white/20 whitespace-nowrap"
+                  >
+                    <span>Course Brochure</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePortalLogin}
+                    className="min-h-[42px] inline-flex items-center gap-2 rounded-full px-4 sm:px-5 py-2 text-xs sm:text-sm font-semibold text-white shadow transition hover:opacity-95 whitespace-nowrap"
+                    style={{ backgroundColor: config.activeTabBg }}
+                  >
+                    <LogIn className="h-4 w-4" />
+                    <span>Student / Teacher Login</span>
+                  </button>
+                </div>
               </div>
             </section>
 
@@ -762,12 +765,12 @@ export function InstituteWebsite({
                 </div>
               </div>
               <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-100 min-h-[260px]">
-                {!heroImgFailed ? (
+                {!aboutImgFailed ? (
                   <img
-                    src={config.heroImage}
-                    alt={`${instName} building`}
+                    src={config.aboutImage}
+                    alt={`${instName} campus building`}
                     referrerPolicy="no-referrer"
-                    onError={() => setHeroImgFailed(true)}
+                    onError={() => setAboutImgFailed(true)}
                     className="w-full h-full object-cover"
                   />
                 ) : (

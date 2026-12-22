@@ -15,7 +15,58 @@ import {
   logAuditPg,
 } from './db-service.js';
 import { generateQuizQuestions, isGeminiConfigured } from './gemini.js';
+import { ensureStandardCourses } from './courses-seed.js';
 import type { AppRole, AuthUser, DashboardSummary } from '../src/types/erp.js';
+
+let cachedQuestionCols: { textCol: 'question_text' | 'stem'; orderCol: 'option_order' | 'sort_order' } | null = null;
+let publicEnquiriesReady = false;
+
+async function getQuestionSchema(pool: ReturnType<typeof requirePool>) {
+  if (cachedQuestionCols) return cachedQuestionCols;
+  const res = await pool.query(
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name IN ('questions', 'question_options')
+       AND column_name IN ('question_text', 'stem', 'option_order', 'sort_order')`
+  );
+  const hasQuestionText = res.rows.some((r) => r.table_name === 'questions' && r.column_name === 'question_text');
+  const hasOptionOrder = res.rows.some((r) => r.table_name === 'question_options' && r.column_name === 'option_order');
+  cachedQuestionCols = {
+    textCol: hasQuestionText ? 'question_text' : 'stem',
+    orderCol: hasOptionOrder ? 'option_order' : 'sort_order',
+  };
+  return cachedQuestionCols;
+}
+
+async function ensurePublicEnquiriesTable(pool: ReturnType<typeof requirePool>) {
+  if (publicEnquiriesReady) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public_enquiries (
+      id uuid primary key default gen_random_uuid(),
+      institute_id uuid references institutes(id) on delete set null,
+      institute_slug text not null,
+      full_name text not null,
+      phone text not null,
+      email text,
+      course_interest text,
+      student_class text,
+      message text,
+      source_page text not null default 'admissions',
+      status text not null default 'new' check (status in ('new', 'contacted', 'admitted', 'closed')),
+      created_at timestamptz not null default now()
+    )
+  `);
+  publicEnquiriesReady = true;
+}
+
+function matchInstituteSlug(inst: { code?: string; name?: string }): string {
+  const hay = `${inst.code || ''} ${inst.name || ''}`.toLowerCase();
+  if (hay.includes('excellence') || hay.includes('ecc')) return 'excellence';
+  if (hay.includes('saraswati') || hay.includes('scc')) return 'saraswati';
+  if (hay.includes('dsp')) return 'dsp';
+  return (inst.code || 'campus').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+}
 
 export const apiApp = express();
 
@@ -202,6 +253,170 @@ apiApp.get('/api/system/info', asyncHandler(async (_req, res) => {
     brand_tagline: brandTagline,
     institutes_count: institutesCount,
   });
+}));
+
+// ---------------------------------------------------------------------------
+// PUBLIC INSTITUTE SITES (Read-only campus, courses, syllabus, faculty & enquiry)
+// Exposes ONLY intentionally public catalog data — zero private student/fee data
+// ---------------------------------------------------------------------------
+apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
+  const slug = String(req.params.slug || '').trim().toLowerCase();
+  if (!/^[a-z0-9-]{2,40}$/.test(slug)) {
+    res.status(400).json({ error: 'Invalid institute site identifier.' });
+    return;
+  }
+  const pool = requirePool();
+  const [instRes, coursesRes, subjectsRes, chaptersRes] = await Promise.all([
+    pool.query(
+      'SELECT id, code, name, location, address, contact_phone, email, website, academic_year, is_active FROM institutes WHERE is_active = true ORDER BY created_at ASC'
+    ),
+    pool.query(
+      'SELECT id, code, name, exam_target, description, default_fee, is_active FROM courses WHERE is_active = true ORDER BY created_at ASC, code ASC'
+    ),
+    pool.query(
+      'SELECT id, course_id, code, name, sort_order FROM subjects WHERE coalesce(is_active, true) = true ORDER BY sort_order ASC, name ASC'
+    ),
+    pool.query('SELECT id, subject_id, chapter_number, name FROM chapters ORDER BY chapter_number ASC, name ASC'),
+  ]);
+
+  const institute = instRes.rows.find((i) => matchInstituteSlug(i) === slug) || null;
+  if (!institute) {
+    res.status(404).json({ error: 'Institute website not found.' });
+    return;
+  }
+
+  // Only fetch public non-PII batch schedule and faculty profiles for this institute
+  let batches: Array<Record<string, unknown>> = [];
+  let faculty: Array<Record<string, unknown>> = [];
+  try {
+    const bRes = await pool.query(
+      'SELECT id, course_id, name, schedule_summary, capacity FROM batches WHERE institute_id = $1 AND is_active = true ORDER BY name ASC',
+      [institute.id]
+    );
+    batches = bRes.rows;
+  } catch {
+    batches = [];
+  }
+  try {
+    const tRes = await pool.query(
+      `SELECT DISTINCT t.id, t.full_name, t.qualification, t.specialization, t.experience_years
+       FROM teachers t
+       JOIN teacher_assignments ta ON ta.teacher_id = t.id
+       WHERE ta.institute_id = $1 AND t.employment_status = 'active'
+       ORDER BY t.full_name ASC`,
+      [institute.id]
+    );
+    faculty = tRes.rows;
+  } catch {
+    faculty = [];
+  }
+
+  res.json({
+    institute: { ...institute, slug: matchInstituteSlug(institute) },
+    sister_institutes: instRes.rows.map((i) => ({
+      id: i.id,
+      code: i.code,
+      name: i.name,
+      location: i.location,
+      slug: matchInstituteSlug(i),
+    })),
+    courses: coursesRes.rows,
+    subjects: subjectsRes.rows,
+    chapters: chaptersRes.rows,
+    batches,
+    faculty,
+  });
+}));
+
+apiApp.post('/api/public/enquiry', asyncHandler(async (req, res) => {
+  const schema = z.object({
+    institute_slug: z.string().min(2).max(40),
+    full_name: z.string().trim().min(2).max(120),
+    phone: z.string().trim().min(8).max(20),
+    email: z.string().trim().email().optional().or(z.literal('')),
+    course_interest: z.string().trim().max(120).optional(),
+    student_class: z.string().trim().max(40).optional(),
+    message: z.string().trim().max(1000).optional(),
+    source_page: z.enum(['admissions', 'contact', 'home']).default('admissions'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please enter a valid name and mobile number (at least 8 digits).' });
+    return;
+  }
+  const d = parsed.data;
+  const pool = requirePool();
+  await ensurePublicEnquiriesTable(pool);
+
+  const instRes = await pool.query('SELECT id, code, name FROM institutes WHERE is_active = true');
+  const inst = instRes.rows.find((i) => matchInstituteSlug(i) === d.institute_slug.toLowerCase());
+
+  const ins = await pool.query(
+    `INSERT INTO public_enquiries (institute_id, institute_slug, full_name, phone, email, course_interest, student_class, message, source_page)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     RETURNING id, institute_slug, full_name, course_interest, created_at`,
+    [
+      inst?.id || null,
+      d.institute_slug.toLowerCase(),
+      d.full_name,
+      d.phone,
+      d.email || null,
+      d.course_interest || null,
+      d.student_class || null,
+      d.message || null,
+      d.source_page,
+    ]
+  );
+
+  await logAuditPg(pool, undefined, 'PUBLIC_ENQUIRY_SUBMITTED', 'public_enquiries', ins.rows[0].id, inst?.id || null, {
+    institute_slug: d.institute_slug.toLowerCase(),
+    course_interest: d.course_interest || null,
+  });
+
+  res.status(201).json({
+    ok: true,
+    reference_id: ins.rows[0].id.slice(0, 8).toUpperCase(),
+    enquiry: ins.rows[0],
+  });
+}));
+
+apiApp.get('/api/admin/enquiries', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  const pool = requirePool();
+  await ensurePublicEnquiriesTable(pool);
+  const user = req.user!;
+  const rows =
+    user.role === 'superadmin'
+      ? await pool.query('SELECT * FROM public_enquiries ORDER BY created_at DESC LIMIT 200')
+      : await pool.query(
+          'SELECT * FROM public_enquiries WHERE institute_id = ANY($1::uuid[]) OR institute_id IS NULL ORDER BY created_at DESC LIMIT 200',
+          [user.institute_ids]
+        );
+  res.json({ items: rows.rows });
+}));
+
+apiApp.patch('/api/admin/enquiries/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid enquiry ID.' });
+    return;
+  }
+  const status = String(req.body?.status || '');
+  if (!['new', 'contacted', 'admitted', 'closed'].includes(status)) {
+    res.status(400).json({ error: 'Invalid status value.' });
+    return;
+  }
+  const pool = requirePool();
+  await ensurePublicEnquiriesTable(pool);
+  const existing = await pool.query('SELECT institute_id FROM public_enquiries WHERE id = $1', [req.params.id]);
+  if (!existing.rows[0]) {
+    res.status(404).json({ error: 'Enquiry not found.' });
+    return;
+  }
+  if (existing.rows[0].institute_id && !canAccessInstitute(req.user!, existing.rows[0].institute_id)) {
+    res.status(403).json({ error: 'Unauthorized institute access.' });
+    return;
+  }
+  const upd = await pool.query('UPDATE public_enquiries SET status = $1 WHERE id = $2 RETURNING *', [status, req.params.id]);
+  res.json({ item: upd.rows[0] });
 }));
 
 // ---------------------------------------------------------------------------
@@ -612,22 +827,123 @@ apiApp.post('/api/academics/courses', requireAuth, requireRole('superadmin', 'ow
   const ins = await pool.query(
     `INSERT INTO courses (code, name, exam_target, description, default_fee)
      VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-    [String(code).toUpperCase(), String(name).trim(), exam_target || code, description || null, Number(default_fee || 0)]
+    [String(code).trim().toUpperCase(), String(name).trim(), exam_target || code, description || null, Number(default_fee || 0)]
   );
+  await logAuditPg(pool, req.user, 'COURSE_CREATED', 'courses', ins.rows[0].id, null, { code: ins.rows[0].code, name: ins.rows[0].name });
   res.status(201).json({ item: ins.rows[0] });
+}));
+
+apiApp.post('/api/academics/courses/seed-defaults', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  const pool = requirePool();
+  const result = await ensureStandardCourses(pool, { onlyIfEmpty: false });
+  await logAuditPg(pool, req.user, 'STANDARD_COURSES_SYNCED', 'courses', null, null, result);
+  res.json({ ok: true, ...result });
+}));
+
+apiApp.patch('/api/academics/courses/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid course ID.' });
+    return;
+  }
+  const pool = requirePool();
+  const { code, name, exam_target, description, default_fee, is_active } = req.body;
+  const upd = await pool.query(
+    `UPDATE courses
+     SET code = coalesce($1, code),
+         name = coalesce($2, name),
+         exam_target = coalesce($3, exam_target),
+         description = coalesce($4, description),
+         default_fee = coalesce($5, default_fee),
+         is_active = coalesce($6, is_active),
+         updated_at = now()
+     WHERE id = $7 RETURNING *`,
+    [
+      code ? String(code).trim().toUpperCase() : null,
+      name ? String(name).trim() : null,
+      exam_target ?? null,
+      description ?? null,
+      default_fee !== undefined && default_fee !== '' ? Number(default_fee) : null,
+      typeof is_active === 'boolean' ? is_active : null,
+      req.params.id,
+    ]
+  );
+  if (!upd.rows[0]) {
+    res.status(404).json({ error: 'Course not found.' });
+    return;
+  }
+  await logAuditPg(pool, req.user, 'COURSE_UPDATED', 'courses', req.params.id);
+  res.json({ item: upd.rows[0] });
+}));
+
+apiApp.delete('/api/academics/courses/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid course ID.' });
+    return;
+  }
+  const pool = requirePool();
+  try {
+    const del = await pool.query('DELETE FROM courses WHERE id = $1 RETURNING id, code, name', [req.params.id]);
+    if (!del.rows[0]) {
+      res.status(404).json({ error: 'Course not found.' });
+      return;
+    }
+    await logAuditPg(pool, req.user, 'COURSE_DELETED', 'courses', req.params.id, null, { code: del.rows[0].code });
+    res.json({ ok: true, deleted: del.rows[0] });
+  } catch (err) {
+    const pgCode = (err as { code?: string })?.code;
+    if (pgCode === '23503') {
+      res.status(409).json({ error: 'This course has active batches or student admissions linked to it. Remove those first or deactivate the course.' });
+      return;
+    }
+    throw err;
+  }
 }));
 
 apiApp.post('/api/academics/subjects', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
-  const { course_id, code, name, description } = req.body;
+  const { course_id, code, name } = req.body;
   if (!code || !name) {
     res.status(400).json({ error: 'Subject code and name are required.' });
     return;
   }
   const ins = await pool.query(
-    `INSERT INTO subjects (course_id, code, name, description, is_published)
-     VALUES ($1,$2,$3,$4,true) RETURNING *`,
-    [course_id || null, String(code).toUpperCase(), String(name).trim(), description || null]
+    `INSERT INTO subjects (course_id, code, name, is_active)
+     VALUES ($1,$2,$3,true) RETURNING *`,
+    [isValidUuid(course_id) ? course_id : null, String(code).trim().toUpperCase(), String(name).trim()]
+  );
+  res.status(201).json({ item: ins.rows[0] });
+}));
+
+apiApp.delete('/api/academics/subjects/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid subject ID.' });
+    return;
+  }
+  const pool = requirePool();
+  const del = await pool.query('DELETE FROM subjects WHERE id = $1 RETURNING id', [req.params.id]);
+  if (!del.rows[0]) {
+    res.status(404).json({ error: 'Subject not found.' });
+    return;
+  }
+  res.json({ ok: true });
+}));
+
+apiApp.post('/api/academics/chapters', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+  const pool = requirePool();
+  const { subject_id, chapter_number, name, weightage_marks } = req.body;
+  if (!isValidUuid(subject_id) || !name || !String(name).trim()) {
+    res.status(400).json({ error: 'Valid subject and chapter name are required.' });
+    return;
+  }
+  const nextNumRes = await pool.query(
+    'SELECT coalesce(max(chapter_number), 0)::int + 1 AS next_num FROM chapters WHERE subject_id = $1',
+    [subject_id]
+  );
+  const num = Number(chapter_number) > 0 ? Number(chapter_number) : nextNumRes.rows[0].next_num;
+  const ins = await pool.query(
+    `INSERT INTO chapters (subject_id, chapter_number, name, weightage_marks)
+     VALUES ($1,$2,$3,$4) RETURNING *`,
+    [subject_id, num, String(name).trim(), weightage_marks ? Number(weightage_marks) : null]
   );
   res.status(201).json({ item: ins.rows[0] });
 }));
@@ -1446,6 +1762,10 @@ apiApp.post('/api/ai/extract-pdf', requireAuth, requireRole('superadmin', 'owner
     res.status(400).json({ error: 'Please upload a PDF file.' });
     return;
   }
+  if (req.file.mimetype !== 'application/pdf' && !req.file.originalname.toLowerCase().endsWith('.pdf')) {
+    res.status(400).json({ error: 'Only PDF documents are supported.' });
+    return;
+  }
   const pdf = await getDocumentProxy(new Uint8Array(req.file.buffer));
   const result = await extractText(pdf, { mergePages: false });
   const pages = Array.isArray(result.text) ? result.text : [String(result.text || '')];
@@ -1463,72 +1783,142 @@ apiApp.post('/api/ai/generate-quiz', requireAuth, requireRole('superadmin', 'own
     res.status(503).json({ error: 'GEMINI_API_KEY is not configured in server environment variables.' });
     return;
   }
-  const { sourceMethod, courseId, subjectId, chapterId, topic, sourceText, pdfBase64, count = 5, difficulty = 'mixed', questionType = 'single_mcq', marksPerQuestion = 1 } = req.body;
-  if (!isValidUuid(subjectId)) {
-    res.status(400).json({ error: 'Please select a valid subject (create one under Courses & Batches first if none exist).' });
-    return;
-  }
-  const subRes = await pool.query('SELECT name FROM subjects WHERE id = $1', [subjectId]);
-  if (!subRes.rows[0]) {
-    res.status(400).json({ error: 'Selected subject was not found.' });
-    return;
-  }
-  const crsRes = isValidUuid(courseId) ? await pool.query('SELECT name FROM courses WHERE id = $1', [courseId]) : { rows: [] };
-  const chRes = isValidUuid(chapterId) ? await pool.query('SELECT name FROM chapters WHERE id = $1', [chapterId]) : { rows: [] };
 
-  const out = await generateQuizQuestions({
-    sourceMethod: sourceMethod || 'topic',
-    courseName: crsRes.rows[0]?.name || 'General',
-    subjectName: subRes.rows[0]?.name || 'Subject',
-    chapterName: chRes.rows[0]?.name,
-    topic,
-    sourceText,
-    pdfBase64,
-    count: Number(count),
-    difficulty,
-    questionType,
-    marksPerQuestion: Number(marksPerQuestion),
+  const schema = z.object({
+    sourceMethod: z.enum(['topic', 'text', 'pdf']).default('topic'),
+    courseId: z.string().optional().nullable(),
+    subjectId: z.string().optional().nullable(),
+    chapterId: z.string().optional().nullable(),
+    topic: z.string().max(400).optional().default(''),
+    sourceText: z.string().max(50000).optional().default(''),
+    pdfBase64: z.string().optional(),
+    count: z.coerce.number().int().min(1).max(30).default(5),
+    difficulty: z.enum(['easy', 'medium', 'hard', 'mixed']).default('mixed'),
+    questionType: z.enum(['single_mcq', 'multi_mcq', 'numerical', 'assertion_reason', 'descriptive']).default('single_mcq'),
+    marksPerQuestion: z.coerce.number().min(0.5).max(20).default(1),
   });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please check your quiz generator settings (question count 1–30, marks 0.5–20).' });
+    return;
+  }
+  const d = parsed.data;
+
+  const validCourseId = isValidUuid(d.courseId) ? d.courseId : null;
+  const validSubjectId = isValidUuid(d.subjectId) ? d.subjectId : null;
+  const validChapterId = isValidUuid(d.chapterId) ? d.chapterId : null;
+
+  if (d.sourceMethod === 'topic' && !d.topic.trim() && !validChapterId && !validSubjectId) {
+    res.status(400).json({ error: 'Please select a subject/chapter or enter a topic focus to generate questions.' });
+    return;
+  }
+  if (d.sourceMethod === 'text' && d.sourceText.trim().length < 20) {
+    res.status(400).json({ error: 'Please paste at least a short paragraph of study notes (20+ characters).' });
+    return;
+  }
+  if (d.sourceMethod === 'pdf' && !d.pdfBase64 && d.sourceText.trim().length < 20) {
+    res.status(400).json({ error: 'Please upload a PDF file first so its content can be analyzed.' });
+    return;
+  }
+
+  const [subRes, crsRes, chRes, qCols] = await Promise.all([
+    validSubjectId ? pool.query('SELECT name FROM subjects WHERE id = $1', [validSubjectId]) : Promise.resolve({ rows: [] }),
+    validCourseId ? pool.query('SELECT name FROM courses WHERE id = $1', [validCourseId]) : Promise.resolve({ rows: [] }),
+    validChapterId ? pool.query('SELECT name FROM chapters WHERE id = $1', [validChapterId]) : Promise.resolve({ rows: [] }),
+    getQuestionSchema(pool),
+  ]);
+
+  let jobId: string | null = null;
+  try {
+    const jobRes = await pool.query(
+      `INSERT INTO quiz_generation_jobs (source_method, course_id, subject_id, chapter_id, topic_prompt, difficulty, requested_count, generated_count, status, provider)
+       VALUES ($1,$2,$3,$4,$5,$6::difficulty_level,$7,0,'processing','gemini') RETURNING id`,
+      [d.sourceMethod, validCourseId, validSubjectId, validChapterId, d.topic.trim() || null, d.difficulty, d.count]
+    );
+    jobId = jobRes.rows[0]?.id || null;
+  } catch {
+    // Allow generation even if optional job-tracking row fails due to enum mismatch
+  }
+
+  let out: Awaited<ReturnType<typeof generateQuizQuestions>>;
+  try {
+    out = await generateQuizQuestions({
+      sourceMethod: d.sourceMethod,
+      courseName: crsRes.rows[0]?.name || 'MHT-CET / NEET / JEE',
+      subjectName: subRes.rows[0]?.name || 'General Science',
+      chapterName: chRes.rows[0]?.name,
+      topic: d.topic.trim(),
+      sourceText: d.sourceText,
+      pdfBase64: d.sourceMethod === 'pdf' ? d.pdfBase64 : undefined,
+      count: d.count,
+      difficulty: d.difficulty,
+      questionType: d.questionType,
+      marksPerQuestion: d.marksPerQuestion,
+    });
+  } catch (err) {
+    if (jobId) {
+      await pool.query(
+        `UPDATE quiz_generation_jobs SET status = 'failed', error_message = $1, updated_at = now() WHERE id = $2`,
+        [sanitizePgError(err), jobId]
+      ).catch(() => {});
+    }
+    throw err;
+  }
 
   const client = await pool.connect();
   const saved: unknown[] = [];
   try {
     await client.query('BEGIN');
-    const jobRes = await client.query(
-      `INSERT INTO quiz_generation_jobs (source_method, course_id, subject_id, chapter_id, topic_prompt, difficulty, requested_count, generated_count, status, provider, model_name)
-       VALUES ($1,$2,$3,$4,$5,$6::difficulty_level,$7,$8,'review_required','gemini',$9) RETURNING id`,
-      [sourceMethod || 'topic', courseId || null, subjectId || null, chapterId || null, topic || null, difficulty, Number(count), out.questions.length, out.model]
-    );
+    if (jobId) {
+      await client.query(
+        `UPDATE quiz_generation_jobs SET generated_count = $1, status = 'review_required', model_name = $2, updated_at = now() WHERE id = $3`,
+        [out.questions.length, out.model, jobId]
+      );
+    }
+
     for (let i = 0; i < out.questions.length; i++) {
       const q = out.questions[i];
-      const qRes = await client.query(
-        `INSERT INTO questions (question_text, explanation, marks, negative_marks, question_number, question_type, is_published, chapter_id, difficulty, source_method, approval_status, generation_job_id)
-         VALUES ($1,$2,$3,0,$4,$5,false,$6,$7::difficulty_level,$8,'pending_review',$9) RETURNING *`,
-        [q.stem, q.explanation, q.marks || 1, i + 1, q.question_type, chapterId || null, q.difficulty, `ai_${sourceMethod}`, jobRes.rows[0].id]
-      );
+      const explanationWithAnswer =
+        q.correct_answer_text && q.options.length === 0
+          ? `Answer: ${q.correct_answer_text}\n\n${q.explanation}`
+          : q.explanation;
+
+      const qRes =
+        qCols.textCol === 'question_text'
+          ? await client.query(
+              `INSERT INTO questions (question_text, explanation, marks, negative_marks, question_number, question_type, is_published, chapter_id, subject_id, difficulty, source_method, approval_status, generation_job_id)
+               VALUES ($1,$2,$3,0,$4,$5,false,$6,$7,$8::difficulty_level,$9,'pending_review',$10) RETURNING *`,
+              [q.stem, explanationWithAnswer, q.marks || d.marksPerQuestion, i + 1, q.question_type, validChapterId, validSubjectId, q.difficulty, `ai_${d.sourceMethod}`, jobId]
+            )
+          : await client.query(
+              `INSERT INTO questions (stem, explanation, marks, question_type, chapter_id, subject_id, difficulty, source_method, approval_status, generation_job_id)
+               VALUES ($1,$2,$3,$4,$5,$6,$7::difficulty_level,$8,'pending_review',$9) RETURNING *`,
+              [q.stem, explanationWithAnswer, q.marks || d.marksPerQuestion, q.question_type, validChapterId, validSubjectId, q.difficulty, `ai_${d.sourceMethod}`, jobId]
+            );
       const qRow = qRes.rows[0];
       const opts = [];
       for (let oi = 0; oi < q.options.length; oi++) {
         const o = q.options[oi];
         const oRes = await client.query(
-          `INSERT INTO question_options (question_id, option_label, option_text, option_order)
+          `INSERT INTO question_options (question_id, option_label, option_text, "${qCols.orderCol}")
            VALUES ($1,$2,$3,$4) RETURNING id, option_label, option_text`,
           [qRow.id, o.label, o.text, oi + 1]
         );
         const oRow = oRes.rows[0];
         if (o.is_correct) {
-          await client.query('INSERT INTO answer_keys (question_id, option_id) VALUES ($1,$2)', [qRow.id, oRow.id]);
+          await client.query('INSERT INTO answer_keys (question_id, option_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [qRow.id, oRow.id]);
         }
         opts.push({ id: oRow.id, label: oRow.option_label, text: oRow.option_text, is_correct: Boolean(o.is_correct) });
       }
       saved.push({
         id: qRow.id,
-        course_id: courseId || '',
-        subject_id: subjectId || '',
+        course_id: validCourseId || '',
+        subject_id: validSubjectId || '',
         chapter_id: qRow.chapter_id,
         question_type: qRow.question_type,
         difficulty: qRow.difficulty,
-        stem: qRow.question_text,
+        stem: qRow[qCols.textCol] || q.stem,
         options: opts,
         explanation: qRow.explanation || '',
         marks: Number(qRow.marks),
@@ -1542,7 +1932,7 @@ apiApp.post('/api/ai/generate-quiz', requireAuth, requireRole('superadmin', 'own
     await client.query(
       `INSERT INTO ai_usage_logs (provider, model_name, operation, status) VALUES ('gemini', $1, 'quiz_generation', 'success')`,
       [out.model]
-    );
+    ).catch(() => {});
     await client.query('COMMIT');
     res.json({ questions: saved, model: out.model });
   } catch (err) {
@@ -1558,37 +1948,62 @@ apiApp.post('/api/ai/generate-quiz', requireAuth, requireRole('superadmin', 'own
 // ---------------------------------------------------------------------------
 apiApp.get('/api/questions', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
   const pool = requirePool();
+  const qCols = await getQuestionSchema(pool);
   const status = typeof req.query.status === 'string' && req.query.status !== 'all' ? req.query.status : null;
-  const qRes = status
-    ? await pool.query('SELECT * FROM questions WHERE approval_status = $1 ORDER BY created_at DESC LIMIT 100', [status])
-    : await pool.query('SELECT * FROM questions ORDER BY created_at DESC LIMIT 100');
 
-  const items = [];
-  for (const q of qRes.rows) {
-    const oRes = await pool.query(
-      `SELECT o.id, o.option_label AS label, o.option_text AS text,
-              exists(select 1 from answer_keys ak where ak.question_id = o.question_id and ak.option_id = o.id) AS is_correct
-       FROM question_options o WHERE o.question_id = $1 ORDER BY o.option_order`,
-      [q.id]
-    );
-    items.push({
-      id: q.id,
-      course_id: '',
-      subject_id: '',
-      chapter_id: q.chapter_id,
-      question_type: q.question_type || 'single_mcq',
-      difficulty: q.difficulty || 'medium',
-      stem: q.question_text,
-      options: oRes.rows,
-      explanation: q.explanation || '',
-      marks: Number(q.marks || 1),
-      negative_marks: Number(q.negative_marks || 0),
-      source_method: q.source_method || 'manual',
-      approval_status: q.approval_status || 'pending_review',
-      created_by: 'Faculty',
-      created_at: q.created_at,
-    });
-  }
+  const qRes = status
+    ? await pool.query(
+        `SELECT q.*,
+                coalesce(
+                  (SELECT json_agg(json_build_object(
+                     'id', o.id,
+                     'label', o.option_label,
+                     'text', o.option_text,
+                     'is_correct', exists(SELECT 1 FROM answer_keys ak WHERE ak.question_id = o.question_id AND ak.option_id = o.id)
+                   ) ORDER BY o."${qCols.orderCol}")
+                   FROM question_options o WHERE o.question_id = q.id),
+                  '[]'::json
+                ) AS options_json
+         FROM questions q
+         WHERE q.approval_status = $1
+         ORDER BY q.created_at DESC
+         LIMIT 150`,
+        [status]
+      )
+    : await pool.query(
+        `SELECT q.*,
+                coalesce(
+                  (SELECT json_agg(json_build_object(
+                     'id', o.id,
+                     'label', o.option_label,
+                     'text', o.option_text,
+                     'is_correct', exists(SELECT 1 FROM answer_keys ak WHERE ak.question_id = o.question_id AND ak.option_id = o.id)
+                   ) ORDER BY o."${qCols.orderCol}")
+                   FROM question_options o WHERE o.question_id = q.id),
+                  '[]'::json
+                ) AS options_json
+         FROM questions q
+         ORDER BY q.created_at DESC
+         LIMIT 150`
+      );
+
+  const items = qRes.rows.map((q) => ({
+    id: q.id,
+    course_id: '',
+    subject_id: q.subject_id || '',
+    chapter_id: q.chapter_id,
+    question_type: q.question_type || 'single_mcq',
+    difficulty: q.difficulty || 'medium',
+    stem: q[qCols.textCol] || q.question_text || q.stem || '',
+    options: Array.isArray(q.options_json) ? q.options_json : [],
+    explanation: q.explanation || '',
+    marks: Number(q.marks || 1),
+    negative_marks: Number(q.negative_marks || 0),
+    source_method: q.source_method || 'manual',
+    approval_status: q.approval_status || 'pending_review',
+    created_by: 'Faculty',
+    created_at: q.created_at,
+  }));
   res.json({ items });
 }));
 
@@ -1598,16 +2013,31 @@ apiApp.patch('/api/questions/:id', requireAuth, requireRole('superadmin', 'owner
     return;
   }
   const pool = requirePool();
-  const { approval_status, stem, explanation } = req.body;
-  const upd = await pool.query(
-    `UPDATE questions
-     SET approval_status = coalesce($1, approval_status),
-         is_published = case when $1 = 'approved' then true else is_published end,
-         question_text = coalesce($2, question_text),
-         explanation = coalesce($3, explanation)
-     WHERE id = $4 RETURNING *`,
-    [approval_status ?? null, stem ?? null, explanation ?? null, req.params.id]
-  );
+  const qCols = await getQuestionSchema(pool);
+  const { approval_status, stem, explanation, difficulty, marks } = req.body;
+  const upd =
+    qCols.textCol === 'question_text'
+      ? await pool.query(
+          `UPDATE questions
+           SET approval_status = coalesce($1, approval_status),
+               is_published = case when $1 = 'approved' then true else is_published end,
+               question_text = coalesce($2, question_text),
+               explanation = coalesce($3, explanation),
+               difficulty = coalesce($4::difficulty_level, difficulty),
+               marks = coalesce($5, marks)
+           WHERE id = $6 RETURNING *`,
+          [approval_status ?? null, stem ?? null, explanation ?? null, difficulty ?? null, marks ? Number(marks) : null, req.params.id]
+        )
+      : await pool.query(
+          `UPDATE questions
+           SET approval_status = coalesce($1, approval_status),
+               stem = coalesce($2, stem),
+               explanation = coalesce($3, explanation),
+               difficulty = coalesce($4::difficulty_level, difficulty),
+               marks = coalesce($5, marks)
+           WHERE id = $6 RETURNING *`,
+          [approval_status ?? null, stem ?? null, explanation ?? null, difficulty ?? null, marks ? Number(marks) : null, req.params.id]
+        );
   if (!upd.rows[0]) {
     res.status(404).json({ error: 'Question not found.' });
     return;

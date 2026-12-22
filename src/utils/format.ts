@@ -1,9 +1,10 @@
-export function formatINR(amount: number): string {
+export function formatINR(amount: number | string | null | undefined): string {
+  const num = Number(amount);
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
     currency: 'INR',
     maximumFractionDigits: 0,
-  }).format(Number.isFinite(amount) ? amount : 0);
+  }).format(Number.isFinite(num) ? num : 0);
 }
 
 export function formatBytes(bytes: number): string {

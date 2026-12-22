@@ -5,6 +5,7 @@ import fs from 'fs';
 import { apiApp } from './server/app.js';
 import { isPgConfigured } from './server/pg.js';
 import { requirePool } from './server/db-service.js';
+import { ensureStandardCourses } from './server/courses-seed.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const app = express();
@@ -26,8 +27,9 @@ async function startServer() {
              updated_at = now()
          WHERE app_name IN ('Coaching ERP + LMS', '') OR brand_tagline LIKE 'Centralized Multi-Institute%'`
       );
+      await ensureStandardCourses(pool, { onlyIfEmpty: true });
     } catch {
-      // ignore if settings table is not yet created
+      // ignore if tables are not yet initialized
     }
   }
 

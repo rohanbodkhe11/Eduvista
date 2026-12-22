@@ -20,6 +20,12 @@ import { LeaderboardsPage } from './features/examinations/LeaderboardsPage';
 import { NotificationsPage } from './features/notifications/NotificationsPage';
 import { ReportsPage } from './features/reports/ReportsPage';
 import { AdminAndBackupsPage } from './features/superadmin/AdminAndBackupsPage';
+import { InstituteWebsite } from './features/sites/InstituteWebsite';
+import {
+  detectInitialRoute,
+  type InstituteSlug,
+  type SitePage,
+} from './features/sites/siteConfig';
 import { apiRequest } from './services/api';
 import type { Batch, Chapter, Course, DashboardSummary, Institute, NotificationItem, Subject } from './types/erp';
 
@@ -95,7 +101,7 @@ function AuthenticatedWorkspace() {
       case 'payroll':
         return <PayrollPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} />;
       case 'ai-quiz':
-        return <AiQuizPage courses={courses} subjects={subjects} chapters={chapters} onNotify={notify} />;
+        return <AiQuizPage institutes={institutes} courses={courses} subjects={subjects} chapters={chapters} onNotify={notify} />;
       case 'exams':
         return <ExamsPage role={user.role} onNotify={notify} />;
       case 'leaderboards':
@@ -153,10 +159,49 @@ function AuthenticatedWorkspace() {
 
 function RootRouter() {
   const { user, loading } = useAuth();
+  const [routeState, setRouteState] = useState<{ mode: 'erp' | 'site'; slug: InstituteSlug | null; page: SitePage }>(
+    () => detectInitialRoute()
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRouteState(detectInitialRoute());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const openErpLogin = useCallback(() => {
+    setRouteState({ mode: 'erp', slug: null, page: 'home' });
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/');
+      document.title = 'EduVista | Coaching ERP + LMS';
+    }
+  }, []);
+
+  const openInstituteSite = useCallback((slug: InstituteSlug) => {
+    setRouteState({ mode: 'site', slug, page: 'home' });
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', `/${slug}`);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  if (routeState.mode === 'site' && routeState.slug) {
+    return (
+      <InstituteWebsite
+        slug={routeState.slug}
+        initialPage={routeState.page}
+        onOpenErpLogin={openErpLogin}
+        onSwitchSite={openInstituteSite}
+      />
+    );
+  }
+
   if (loading) {
     return <EduVistaLoadingScreen message="EduVista is loading..." subtext="Preparing your dashboard securely..." />;
   }
-  return user ? <AuthenticatedWorkspace /> : <LoginPage />;
+  return user ? <AuthenticatedWorkspace /> : <LoginPage onOpenInstituteSite={openInstituteSite} />;
 }
 
 export default function App() {

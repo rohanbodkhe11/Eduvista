@@ -23,11 +23,13 @@ import { apiRequest } from '../../services/api';
 import { EduVistaLogo } from '../../components/brand/EduVistaBrand';
 import { EDUVISTA_BRAND } from '../../brand/tokens';
 
+import { INSTITUTE_SITE_CONFIGS, INSTITUTE_SLUGS, type InstituteSlug } from '../sites/siteConfig';
+
 type AuthView = 'login' | 'forgot' | 'bootstrap';
 
 const LOGIN_VISUAL = '/src/assets/images/academy_login_visual_1797870077479.jpg';
 
-export function LoginPage() {
+export function LoginPage({ onOpenInstituteSite }: { onOpenInstituteSite?: (slug: InstituteSlug) => void }) {
   const { signIn, bootstrapAdmin, systemInfo, sessionExpired, clearSessionExpired } = useAuth();
   const [view, setView] = useState<AuthView>(systemInfo?.needs_bootstrap ? 'bootstrap' : 'login');
   const [viewTouched, setViewTouched] = useState(false);
@@ -547,6 +549,24 @@ export function LoginPage() {
             <span className="shrink-0">Secure RBAC</span>
           </div>
         </motion.div>
+
+        {onOpenInstituteSite && (
+          <div className="mt-6 w-full max-w-[440px] text-center">
+            <div className="text-[11px] text-slate-400 mb-2">Visit Coaching Institute Websites</div>
+            <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs">
+              {INSTITUTE_SLUGS.map((slug) => (
+                <button
+                  key={slug}
+                  type="button"
+                  onClick={() => onOpenInstituteSite(slug)}
+                  className="text-slate-300 hover:text-[#F5B942] transition underline-offset-4 hover:underline"
+                >
+                  {INSTITUTE_SITE_CONFIGS[slug].shortName} Classes
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

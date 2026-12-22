@@ -139,3 +139,66 @@ export async function deleteFromSupabaseStorage(
     // Non-fatal cleanup error
   }
 }
+
+export async function uploadPrivateReceiptPdf(params: {
+  storagePath: string;
+  buffer: Buffer;
+  bucket?: string;
+}): Promise<StorageUploadResult> {
+  const bucket = params.bucket || process.env.SUPABASE_RECEIPTS_BUCKET || 'eduvista-receipts';
+  const client = getStorageClient();
+  if (!client) {
+    return {
+      uploaded: false,
+      bucket: null,
+      path: null,
+      error: 'Supabase Storage server credentials are not configured.',
+    };
+  }
+  try {
+    const { data: buckets } = await client.storage.listBuckets();
+    if (!buckets?.some((b) => b.name === bucket)) {
+      await client.storage
+        .createBucket(bucket, {
+          public: false,
+          fileSizeLimit: 10 * 1024 * 1024,
+          allowedMimeTypes: ['application/pdf'],
+        })
+        .catch(() => {});
+    }
+    const { error } = await client.storage.from(bucket).upload(params.storagePath, params.buffer, {
+      contentType: 'application/pdf',
+      upsert: true,
+    });
+    if (error) {
+      return { uploaded: false, bucket: null, path: null, error: error.message };
+    }
+    return { uploaded: true, bucket, path: params.storagePath };
+  } catch (err) {
+    return {
+      uploaded: false,
+      bucket: null,
+      path: null,
+      error: err instanceof Error ? err.message : 'Receipt storage upload failed',
+    };
+  }
+}
+
+export async function createPrivateSignedUrl(
+  bucket: string,
+  storagePath: string,
+  expiresInSeconds = 300
+): Promise<string | null> {
+  const client = getStorageClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client.storage.from(bucket).createSignedUrl(storagePath, expiresInSeconds, {
+      download: true,
+    });
+    if (error || !data?.signedUrl) return null;
+    return data.signedUrl;
+  } catch {
+    return null;
+  }
+}
+

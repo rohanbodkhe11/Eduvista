@@ -269,7 +269,7 @@ async function insertBankQuestionWithOptions(
     q.difficulty_label,
     q.explanation || '',
     1,
-    'pdf_import',
+    'imported',
     'pending_review',
     q.exam_name,
     q.subject_name,
@@ -419,7 +419,27 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
       // Check if this exact PDF was already registered (idempotent duplicate protection)
       const existing = await pool.query(`SELECT * FROM question_bank_sources WHERE content_hash = $1 LIMIT 1`, [contentHash]);
       if (existing.rows[0]) {
-        const detail = await fetchImportDetail(pool, String(existing.rows[0].id));
+        const existingId = String(existing.rows[0].id);
+        const failedCheck = await pool.query(
+          `SELECT COUNT(*)::int AS cnt FROM question_bank_import_batches WHERE source_pdf_id = $1 AND status = 'failed'`,
+          [existingId]
+        );
+        if (Number(failedCheck.rows[0]?.cnt || 0) > 0) {
+          await pool.query(
+            `UPDATE question_bank_import_batches SET status = 'pending', error_message = NULL WHERE source_pdf_id = $1 AND status = 'failed'`,
+            [existingId]
+          );
+          await recalculateSourceStats(pool, existingId);
+          const detail = await fetchImportDetail(pool, existingId);
+          res.status(202).json({
+            accepted: true,
+            already_imported: false,
+            retrying_failed: true,
+            ...detail,
+          });
+          return;
+        }
+        const detail = await fetchImportDetail(pool, existingId);
         res.status(200).json({
           accepted: true,
           already_imported: true,
@@ -1345,7 +1365,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
             srcQ.difficulty_label || 'unclassified',
             srcQ.explanation || '',
             d.marksPerCorrect,
-            'question_bank',
+            'imported',
             'approved',
             srcQ.exam_name,
             srcQ.subject_name,

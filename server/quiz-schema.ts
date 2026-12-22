@@ -291,6 +291,46 @@ export function ensureQuestionBankImportSchema(pool: Pool): Promise<void> {
           created_at timestamptz NOT NULL DEFAULT now()
         )
       `);
+      // Allow standalone Question Bank rows (not yet tied to a specific quiz/course/subject)
+      await pool.query(`
+        DO $$
+        BEGIN
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'questions' AND column_name = 'quiz_id' AND is_nullable = 'NO') THEN
+            ALTER TABLE public.questions ALTER COLUMN quiz_id DROP NOT NULL;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'questions' AND column_name = 'course_id' AND is_nullable = 'NO') THEN
+            ALTER TABLE public.questions ALTER COLUMN course_id DROP NOT NULL;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'questions' AND column_name = 'subject_id' AND is_nullable = 'NO') THEN
+            ALTER TABLE public.questions ALTER COLUMN subject_id DROP NOT NULL;
+          END IF;
+        END $$;
+      `).catch((err) => {
+        console.warn('[EduVista QB Import Schema] Could not relax NOT NULL on questions:', err?.message || err);
+      });
+
+      await pool.query(`
+        DO $$
+        DECLARE
+          c_name text;
+        BEGIN
+          FOR c_name IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'public.questions'::regclass
+              AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%source_method%'
+          LOOP
+            EXECUTE format('ALTER TABLE public.questions DROP CONSTRAINT %I', c_name);
+          END LOOP;
+          ALTER TABLE public.questions
+            ADD CONSTRAINT questions_source_method_check
+            CHECK (source_method IN ('manual', 'ai_pdf', 'ai_text', 'ai_topic', 'imported', 'pdf_import', 'question_bank'));
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END $$;
+      `).catch((err) => {
+        console.warn('[EduVista QB Import Schema] Could not update source_method check:', err?.message || err);
+      });
+
       const alters = [
         `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS exam_name text`,
         `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS subject_name text`,

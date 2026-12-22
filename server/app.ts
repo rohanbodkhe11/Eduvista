@@ -18,6 +18,8 @@ import { generateQuizQuestions, isGeminiConfigured } from './gemini.js';
 import { ensureStandardCourses } from './courses-seed.js';
 import { registerQuizRoutes } from './quiz-routes.js';
 import { registerQuestionBankRoutes } from './question-bank-routes.js';
+import { issueFeePaymentAndReceipt, registerReceiptRoutes } from './receipt-routes.js';
+import { ensureStaffPayrollSchema, registerPayrollRoutes } from './payroll-routes.js';
 import { ensureQuizEngineSchema } from './quiz-schema.js';
 import {
   ALLOWED_MATERIAL_MIMES,
@@ -81,7 +83,14 @@ function matchInstituteSlug(inst: { code?: string; name?: string }): string {
 export const apiApp = express();
 
 apiApp.set('trust proxy', 1);
-apiApp.use(express.json({ limit: '5mb' }));
+apiApp.use(
+  express.json({
+    limit: '5mb',
+    verify: (req, _res, buf) => {
+      (req as AuthedRequest).rawBody = buf;
+    },
+  })
+);
 
 // Security headers on all API responses (no wildcard CORS on authenticated endpoints)
 apiApp.use((_req, res, next) => {
@@ -103,6 +112,7 @@ function isValidUuid(val: unknown): val is string {
 interface AuthedRequest extends Request {
   user?: AuthUser;
   tokenHash?: string;
+  rawBody?: Buffer;
 }
 
 function sendError(res: Response, err: unknown, fallback = 'Database operation failed.') {
@@ -2237,8 +2247,9 @@ apiApp.post('/api/fees/payments', requireAuth, requireRole('superadmin', 'owner'
   const schema = z.object({
     idempotency_key: z.string().min(6),
     fee_account_id: z.string().uuid(),
-    amount: z.number().positive(),
+    amount: z.coerce.number().positive(),
     payment_method: z.enum(['cash', 'upi', 'bank_transfer', 'cheque', 'other']),
+    installment_label: z.string().max(120).optional(),
     reference_number: z.string().optional(),
     notes: z.string().optional(),
   });
@@ -2248,51 +2259,50 @@ apiApp.post('/api/fees/payments', requireAuth, requireRole('superadmin', 'owner'
     return;
   }
   const d = parsed.data;
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const dup = await client.query('SELECT * FROM fee_transactions WHERE idempotency_key = $1', [d.idempotency_key]);
-    if (dup.rows[0]) {
-      await client.query('COMMIT');
-      res.json({ duplicate: true, transaction: dup.rows[0] });
-      return;
-    }
-    const accRes = await client.query('SELECT * FROM student_fee_accounts WHERE id = $1 FOR UPDATE', [d.fee_account_id]);
-    const acc = accRes.rows[0];
-    if (!acc) throw Object.assign(new Error('Fee account not found.'), { status: 404 });
-    if (!canAccessInstitute(req.user!, acc.institute_id)) throw Object.assign(new Error('Unauthorized institute access.'), { status: 403 });
-    if (d.amount > Number(acc.balance_due)) throw Object.assign(new Error(`Amount exceeds balance due of ₹${acc.balance_due}.`), { status: 400 });
-
-    const instRes = await client.query('SELECT receipt_prefix FROM institutes WHERE id = $1', [acc.institute_id]);
-    const prefix = instRes.rows[0]?.receipt_prefix || 'RCP';
-    const receiptNo = `${prefix}-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-
-    const txRes = await client.query(
-      `INSERT INTO fee_transactions (idempotency_key, fee_account_id, institute_id, student_id, amount, payment_method, reference_number, notes)
-       VALUES ($1,$2,$3,$4,$5,$6::payment_method,$7,$8) RETURNING *`,
-      [d.idempotency_key, acc.id, acc.institute_id, acc.student_id, d.amount, d.payment_method, d.reference_number || null, d.notes || null]
-    );
-    await client.query('UPDATE student_fee_accounts SET total_paid = total_paid + $1 WHERE id = $2', [d.amount, acc.id]);
-    await client.query(
-      `INSERT INTO receipts (receipt_number, transaction_id, institute_id, student_id, amount) VALUES ($1,$2,$3,$4,$5)`,
-      [receiptNo, txRes.rows[0].id, acc.institute_id, acc.student_id, d.amount]
-    );
-    await client.query('COMMIT');
-    await logAuditPg(pool, req.user, 'FEE_PAYMENT_RECORDED', 'fee_transactions', txRes.rows[0].id, acc.institute_id, { amount: d.amount, receipt_number: receiptNo });
-    res.status(201).json({ duplicate: false, transaction: { ...txRes.rows[0], amount: Number(txRes.rows[0].amount), receipt_number: receiptNo, recorded_by: req.user!.full_name } });
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw err;
-  } finally {
-    client.release();
+  const acc = (await pool.query('SELECT institute_id FROM student_fee_accounts WHERE id = $1', [d.fee_account_id])).rows[0];
+  if (!acc) {
+    res.status(404).json({ error: 'Fee account not found.' });
+    return;
   }
+  if (!canAccessInstitute(req.user!, String(acc.institute_id))) {
+    res.status(403).json({ error: 'Unauthorized institute access.' });
+    return;
+  }
+  const result = await issueFeePaymentAndReceipt(pool, {
+    idempotencyKey: d.idempotency_key,
+    feeAccountId: d.fee_account_id,
+    amount: d.amount,
+    paymentMethod: d.payment_method,
+    installmentLabel: d.installment_label || null,
+    referenceNumber: d.reference_number || null,
+    notes: d.notes || null,
+    collectedByAccountId: req.user!.id,
+    collectedByName: req.user!.full_name,
+  });
+  if (!result.duplicate) {
+    await logAuditPg(pool, req.user, 'FEE_PAYMENT_RECORDED', 'fee_transactions', String(result.transaction.id), String(acc.institute_id), {
+      amount: d.amount,
+      receipt_number: result.receipt.receipt_number,
+    });
+  }
+  res.status(result.duplicate ? 200 : 201).json(result);
 }));
+
+registerReceiptRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+});
 
 // ---------------------------------------------------------------------------
 // STAFF PAYROLL (Isolated by institute; teachers see own records only)
 // ---------------------------------------------------------------------------
 apiApp.get('/api/payroll', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
   const pool = requirePool();
+  await ensureStaffPayrollSchema(pool);
   const user = req.user!;
   const instFilter = typeof req.query.instituteId === 'string' && req.query.instituteId !== 'all' ? req.query.instituteId : null;
   if (instFilter) {
@@ -2342,12 +2352,21 @@ apiApp.post('/api/payroll', requireAuth, requireRole('superadmin', 'owner'), asy
   const status = paid >= base && base > 0 ? 'paid' : paid > 0 ? 'partial' : 'pending';
   const ins = await pool.query(
     `INSERT INTO staff_payment_records (teacher_id, institute_id, period_label, model, units_count, base_amount, amount_paid, status, payment_date)
-     VALUES ($1,$2,$3,$4::salary_model,$5,$6,$7,$8,case when $7 > 0 then current_date else null end)
+     VALUES ($1,$2,$3,$4::salary_model,$5::numeric,$6::numeric,$7::numeric,$8,case when $7::numeric > 0 then current_date else null end)
      RETURNING *`,
     [teacher_id, institute_id, String(period_label), model || 'monthly_fixed', Number(units_count || 1), base, paid, status]
   );
   res.status(201).json({ item: ins.rows[0] });
 }));
+
+registerPayrollRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+});
 
 // ---------------------------------------------------------------------------
 // AI QUIZ GENERATOR (Real Gemini API + Real PostgreSQL persistence)

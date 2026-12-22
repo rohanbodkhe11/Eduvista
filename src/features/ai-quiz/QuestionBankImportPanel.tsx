@@ -280,13 +280,15 @@ export function QuestionBankImportPanel({ onNotify, onOpenChapterQuiz }: Questio
       form.append('examName', uploadExam);
       form.append('subjectName', uploadSubject);
       form.append('standard', uploadStandard);
-      const res = await apiRequest<{ already_imported?: boolean; source: ImportSourceRow }>('/api/question-bank/imports', {
+      const res = await apiRequest<{ already_imported?: boolean; retrying_failed?: boolean; source: ImportSourceRow }>('/api/question-bank/imports', {
         method: 'POST',
         body: form,
       });
       setSelectedFile(null);
       if (res.already_imported) {
         onNotify(`This exact PDF (${res.source.filename}) is already imported. Duplicate import prevented.`);
+      } else if (res.retrying_failed) {
+        onNotify(`Retrying import batches for ${res.source.filename}...`);
       } else {
         onNotify(`Extracted ${res.source.total_detected} MCQs across ${res.source.total_chapters} chapters. Saving to Question Bank...`);
       }
@@ -306,7 +308,7 @@ export function QuestionBankImportPanel({ onNotify, onOpenChapterQuiz }: Questio
   const startWorkspaceImport = async (pdf: WorkspacePdf) => {
     setUploading(true);
     try {
-      const res = await apiRequest<{ already_imported?: boolean; source: ImportSourceRow }>('/api/question-bank/imports', {
+      const res = await apiRequest<{ already_imported?: boolean; retrying_failed?: boolean; source: ImportSourceRow }>('/api/question-bank/imports', {
         method: 'POST',
         body: JSON.stringify({
           workspaceFileKey: pdf.key,
@@ -317,6 +319,8 @@ export function QuestionBankImportPanel({ onNotify, onOpenChapterQuiz }: Questio
       });
       if (res.already_imported) {
         onNotify(`${pdf.filename} is already imported in the Question Bank (duplicates prevented).`);
+      } else if (res.retrying_failed) {
+        onNotify(`Retrying failed batches for ${pdf.filename}...`);
       } else {
         onNotify(`Extracted ${res.source.total_detected} MCQs across ${res.source.total_chapters} chapters from ${pdf.filename}. Importing now...`);
       }

@@ -214,7 +214,13 @@ export async function isStudentEligibleForQuiz(
     return { ok: true };
   }
 
-  const stRes = await pool.query('SELECT batch_id FROM public.students WHERE id = $1 LIMIT 1', [studentId]);
+  const stRes = await pool.query(
+    `SELECT batch_id FROM public.enrollments
+     WHERE student_id = $1
+     ORDER BY (status = 'active') DESC, enrolled_at DESC
+     LIMIT 1`,
+    [studentId]
+  );
   const studentBatchId = stRes.rows[0]?.batch_id ? String(stRes.rows[0].batch_id) : null;
 
   const matched = assignRes.rows.some((r) => {

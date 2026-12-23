@@ -334,7 +334,16 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         let allowed = Boolean(allowedRes.rows[0]);
         if (!allowed && req.user!.student_id) {
           const stRes = await pool.query(
-            `SELECT institute_id, course_id, batch_id, class_standard FROM public.students WHERE id = $1 LIMIT 1`,
+            `SELECT s.institute_id, e.course_id, e.batch_id, s.class_standard
+             FROM public.students s
+             LEFT JOIN LATERAL (
+               SELECT course_id, batch_id
+               FROM public.enrollments
+               WHERE student_id = s.id
+               ORDER BY (status = 'active') DESC, enrolled_at DESC
+               LIMIT 1
+             ) e ON true
+             WHERE s.id = $1 LIMIT 1`,
             [req.user!.student_id]
           );
           const st = stRes.rows[0];

@@ -2784,30 +2784,29 @@ apiApp.get('/api/fees', requireAuth, requireRole('superadmin', 'owner', 'student
 
   const t0 = Date.now();
   // Run fee accounts & transactions queries in parallel with explicit columns
+  const accSelect = `SELECT fa.id, fa.student_id, fa.institute_id, fa.total_fee, fa.discount_amount, fa.scholarship_amount,
+                            fa.net_payable, fa.total_paid, fa.balance_due,
+                            (SELECT min(fi.due_date)
+                             FROM public.fee_installments fi
+                             WHERE fi.fee_account_id = fa.id AND fi.status IN ('pending', 'partial', 'overdue')) AS next_due_date,
+                            fa.created_at
+                     FROM student_fee_accounts fa`;
   const accPromise = user.role === 'student'
     ? pool.query(
-        `SELECT id, student_id, institute_id, total_fee, discount_amount, scholarship_amount,
-                net_payable, total_paid, balance_due, next_due_date, created_at
-         FROM student_fee_accounts WHERE student_id = $1 ORDER BY created_at DESC LIMIT 200`,
+        `${accSelect} WHERE fa.student_id = $1 ORDER BY fa.created_at DESC LIMIT 200`,
         [user.student_id || '00000000-0000-0000-0000-000000000000']
       )
     : instFilter
     ? pool.query(
-        `SELECT id, student_id, institute_id, total_fee, discount_amount, scholarship_amount,
-                net_payable, total_paid, balance_due, next_due_date, created_at
-         FROM student_fee_accounts WHERE institute_id = $1 ORDER BY created_at DESC LIMIT 500`,
+        `${accSelect} WHERE fa.institute_id = $1 ORDER BY fa.created_at DESC LIMIT 500`,
         [instFilter]
       )
     : user.role === 'superadmin'
     ? pool.query(
-        `SELECT id, student_id, institute_id, total_fee, discount_amount, scholarship_amount,
-                net_payable, total_paid, balance_due, next_due_date, created_at
-         FROM student_fee_accounts ORDER BY created_at DESC LIMIT 500`
+        `${accSelect} ORDER BY fa.created_at DESC LIMIT 500`
       )
     : pool.query(
-        `SELECT id, student_id, institute_id, total_fee, discount_amount, scholarship_amount,
-                net_payable, total_paid, balance_due, next_due_date, created_at
-         FROM student_fee_accounts WHERE institute_id = ANY($1::uuid[]) ORDER BY created_at DESC LIMIT 500`,
+        `${accSelect} WHERE fa.institute_id = ANY($1::uuid[]) ORDER BY fa.created_at DESC LIMIT 500`,
         [user.institute_ids]
       );
 

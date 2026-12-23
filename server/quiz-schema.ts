@@ -374,6 +374,7 @@ async function runIdempotentMigrations(pool: Pool): Promise<void> {
   `);
 
   const quizAlters = [
+    `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS course_id uuid REFERENCES public.courses(id) ON DELETE SET NULL`,
     `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS exam_category text NOT NULL DEFAULT 'General Practice'`,
     `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS target_class text`,
     `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS chapter_name text`,

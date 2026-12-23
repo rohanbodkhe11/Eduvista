@@ -72,8 +72,16 @@ async function resolveStudentScope(pool: Pool, user: AuthUser): Promise<StudentS
   const studentId = user.student_id;
   if (!studentId) return null;
   const r = await pool.query(
-    `SELECT id, institute_id, course_id, batch_id, class_standard, exam_preferences, custom_exam_preferences
-     FROM public.students WHERE id = $1 LIMIT 1`,
+    `SELECT s.id, s.institute_id, e.course_id, e.batch_id, s.class_standard, s.exam_preferences, s.custom_exam_preferences
+     FROM public.students s
+     LEFT JOIN LATERAL (
+       SELECT course_id, batch_id
+       FROM public.enrollments
+       WHERE student_id = s.id
+       ORDER BY (status = 'active') DESC, enrolled_at DESC
+       LIMIT 1
+     ) e ON true
+     WHERE s.id = $1 LIMIT 1`,
     [studentId]
   );
   const s = r.rows[0];

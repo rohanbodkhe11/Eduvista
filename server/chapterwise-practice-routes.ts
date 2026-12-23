@@ -429,9 +429,26 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
             })),
         }));
 
+      let unpublishedAvailableCount = 0;
+      if (exams.length === 0) {
+        const unpubRes = await pool.query(
+          `SELECT count(*)::int AS cnt
+           FROM public.questions q
+           WHERE q.source_bank_question_id IS NULL
+             AND COALESCE(q.is_archived, false) = false
+             AND q.approval_status = 'approved'
+             AND COALESCE(q.practice_published, false) = false
+             AND q.question_type = ANY($1::text[])
+             AND (q.institute_id IS NULL OR ($2::uuid IS NOT NULL AND q.institute_id = $2::uuid))`,
+          [PRACTICE_ALLOWED_TYPES, scope.instituteId || null]
+        );
+        unpublishedAvailableCount = Number(unpubRes.rows[0]?.cnt || 0);
+      }
+
       res.json({
         exams,
         total_available_questions: exams.reduce((acc, e) => acc + e.total_questions, 0),
+        unpublished_available_count: unpublishedAvailableCount,
         student_class_standard: scope.classStandard,
         exam_preferences: scope.examPreferences,
       });
@@ -1507,12 +1524,14 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         : `COALESCE(NULLIF(q.chapter_name, ''), 'General')`;
 
       const approvalCond = d.approve_pending && d.publish ? `q.approval_status IN ('approved','pending_review','draft')` : `q.approval_status = 'approved'`;
+      params.push(PRACTICE_ALLOWED_TYPES);
       const upd = await pool.query(
         `UPDATE public.questions q
          SET ${sets.join(', ')}
          WHERE q.source_bank_question_id IS NULL
            AND COALESCE(q.is_archived, false) = false
            AND ${approvalCond}
+           AND q.question_type = ANY($${params.length}::text[])
            AND lower(trim(COALESCE(NULLIF(q.exam_name, ''), NULLIF(q.exam_category, ''), 'General'))) = lower(trim($1))
            AND lower(trim(${subjWhereExpr})) = lower(trim($2))
            AND lower(trim(${chapWhereExpr})) = lower(trim($3))`,
@@ -1525,6 +1544,88 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
           subject_name: d.subject_name,
           chapter_name: d.chapter_name,
           updated: upd.rowCount || 0,
+        });
+      }
+
+      res.json({ ok: true, updated: upd.rowCount || 0 });
+    })
+  );
+
+  apiApp.post(
+    '/api/practice/admin/publish-all',
+    requireAuth,
+    requireRole('superadmin', 'owner', 'teacher'),
+    asyncHandler(async (req, res) => {
+      const schema = z.object({
+        approve_pending: z.boolean().optional().default(false),
+        institute_ids: z.array(z.string().uuid()).optional(),
+        course_ids: z.array(z.string().uuid()).optional(),
+        batch_ids: z.array(z.string().uuid()).optional(),
+        class_standards: z.array(z.string().max(40)).optional(),
+      });
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid publish scope settings.' });
+        return;
+      }
+      const d = parsed.data;
+      if (d.institute_ids && d.institute_ids.some((id) => !canAccessInstitute(req.user!, id))) {
+        res.status(403).json({ error: 'Unauthorized institute visibility scope.' });
+        return;
+      }
+
+      const pool = requirePool();
+      await ensureExamsTestsSchema(pool);
+
+      const sets: string[] = [
+        `practice_published = true`,
+        `practice_published_at = COALESCE(practice_published_at, now())`,
+        `updated_at = now()`,
+      ];
+      const params: unknown[] = [PRACTICE_ALLOWED_TYPES];
+      const conds: string[] = [
+        `q.source_bank_question_id IS NULL`,
+        `COALESCE(q.is_archived, false) = false`,
+        `q.question_type = ANY($1::text[])`,
+        d.approve_pending ? `q.approval_status IN ('approved','pending_review','draft')` : `q.approval_status = 'approved'`,
+      ];
+
+      if (d.approve_pending) {
+        sets.push(
+          `approval_status = 'approved'`,
+          `verification_status = 'verified'`
+        );
+      }
+      if (req.user!.role !== 'superadmin' && req.user!.institute_ids.length > 0) {
+        params.push(req.user!.institute_ids);
+        conds.push(`(q.institute_id IS NULL OR q.institute_id = ANY($${params.length}::uuid[]))`);
+      }
+      if (d.institute_ids !== undefined) {
+        params.push(d.institute_ids);
+        sets.push(`practice_institute_ids = $${params.length}::uuid[]`);
+      }
+      if (d.course_ids !== undefined) {
+        params.push(d.course_ids);
+        sets.push(`practice_course_ids = $${params.length}::uuid[]`);
+      }
+      if (d.batch_ids !== undefined) {
+        params.push(d.batch_ids);
+        sets.push(`practice_batch_ids = $${params.length}::uuid[]`);
+      }
+      if (d.class_standards !== undefined) {
+        params.push(d.class_standards);
+        sets.push(`practice_class_standards = $${params.length}::text[]`);
+      }
+
+      const upd = await pool.query(
+        `UPDATE public.questions q SET ${sets.join(', ')} WHERE ${conds.join(' AND ')}`,
+        params
+      );
+
+      if (deps.writeAudit) {
+        await deps.writeAudit(pool, req, 'practice_publish_all', 'questions', null, {
+          updated: upd.rowCount || 0,
+          approve_pending: d.approve_pending,
         });
       }
 

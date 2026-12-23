@@ -87,6 +87,7 @@ export function PracticeAdminPanel({ institutes, courses, batches, onNotify }: P
   const [scopeClass, setScopeClass] = useState('');
   const [approvePending, setApprovePending] = useState(true);
   const [busyChapterKey, setBusyChapterKey] = useState<string | null>(null);
+  const [publishingAll, setPublishingAll] = useState(false);
 
   // Rule form
   const [ruleExam, setRuleExam] = useState('MHT-CET');
@@ -158,6 +159,31 @@ export function PracticeAdminPanel({ institutes, courses, batches, onNotify }: P
       onNotify(err instanceof Error ? err.message : 'Failed to update chapter publishing.');
     } finally {
       setBusyChapterKey(null);
+    }
+  };
+
+  const handlePublishAll = async () => {
+    setPublishingAll(true);
+    try {
+      const body: Record<string, unknown> = { approve_pending: approvePending };
+      if (scopeInstId) body.institute_ids = [scopeInstId];
+      if (scopeCourseId) body.course_ids = [scopeCourseId];
+      if (scopeBatchId) body.batch_ids = [scopeBatchId];
+      if (scopeClass.trim()) body.class_standards = [scopeClass.trim()];
+      const res = await apiRequest<{ updated: number }>('/api/practice/admin/publish-all', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      onNotify(
+        res.updated > 0
+          ? `Published ${res.updated} Question Bank question(s) for student Chapterwise Practice.`
+          : 'No matching unpublished questions found. Check approval status or add questions in Question Bank.'
+      );
+      void loadOverview();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to publish chapters.');
+    } finally {
+      setPublishingAll(false);
     }
   };
 
@@ -258,14 +284,27 @@ export function PracticeAdminPanel({ institutes, courses, batches, onNotify }: P
               <div className="text-xs font-bold text-[#101B3D] dark:text-white">
                 Target Scope for Publishing (leave blank for all authorized students)
               </div>
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={approvePending}
-                  onChange={(e) => setApprovePending(e.target.checked)}
-                />
-                Auto-approve pending questions on publish
-              </label>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={approvePending}
+                    onChange={(e) => setApprovePending(e.target.checked)}
+                  />
+                  Auto-approve pending questions on publish
+                </label>
+                {chapters.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={publishingAll}
+                    onClick={() => void handlePublishAll()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {publishingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                    {publishingAll ? 'Publishing...' : 'Publish All Chapters'}
+                  </button>
+                )}
+              </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
               <select

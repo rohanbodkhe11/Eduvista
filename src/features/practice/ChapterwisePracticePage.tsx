@@ -199,6 +199,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   const [exams, setExams] = useState<CatalogExam[]>([]);
   const [selectedExam, setSelectedExam] = useState<string>('');
   const [selectedSubject, setSelectedSubject] = useState<string>('all');
+  const [unpublishedCount, setUnpublishedCount] = useState<number>(0);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
@@ -235,8 +236,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     setLoadingCatalog(true);
     setCatalogError(null);
     try {
-      const res = await apiRequest<{ exams: CatalogExam[] }>('/api/practice/catalog');
+      const res = await apiRequest<{ exams: CatalogExam[]; unpublished_available_count?: number }>('/api/practice/catalog');
       setExams(res.exams || []);
+      setUnpublishedCount(Number(res.unpublished_available_count || 0));
       setSelectedExam((cur) => {
         if (cur && res.exams.some((e) => e.exam_name === cur)) return cur;
         return res.exams[0]?.exam_name || '';
@@ -1146,8 +1148,18 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1733]">
               <EmptyState
                 icon={BookOpenCheck}
-                title="No chapterwise practice questions published yet"
-                description="Once your teachers approve and publish Question Bank chapters for your course and batch, they will appear here organized by exam type, subject, and chapter."
+                title={
+                  unpublishedCount > 0
+                    ? `${unpublishedCount} Question Bank question(s) are waiting to be published`
+                    : 'No chapterwise practice questions published yet'
+                }
+                description={
+                  unpublishedCount > 0
+                    ? 'Your institute has approved questions ready in the Question Bank. Ask your teacher or owner to open Exams & Tests → Chapterwise Practice and click Publish (or Publish All Chapters).'
+                    : 'Once your teachers approve and publish Question Bank chapters for your course and batch, they will appear here organized by exam type, subject, and chapter.'
+                }
+                actionLabel="Refresh Chapters"
+                onAction={() => void loadCatalog()}
               />
             </div>
           ) : (

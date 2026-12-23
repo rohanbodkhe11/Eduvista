@@ -47,6 +47,7 @@ export interface CentralBankQuestion {
   correct_answer_text: string | null;
   correct_option_label: string | null;
   exam_name: string | null;
+  subject_id?: string | null;
   subject_name: string | null;
   standard: string | null;
   chapter_name: string | null;

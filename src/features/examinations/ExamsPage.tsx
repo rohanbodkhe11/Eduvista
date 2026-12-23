@@ -4,14 +4,16 @@ import {
   Clock,
   FileCheck2,
   Flag,
+  Loader2,
   Play,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   Save,
   X,
 } from 'lucide-react';
-import type { AppRole, QuestionItem, Quiz, QuizResult } from '../../types/erp';
+import type { AppRole, Course, QuestionItem, Quiz, QuizResult, Subject } from '../../types/erp';
 import { apiRequest } from '../../services/api';
 import { formatDuration } from '../../utils/format';
 import { EmptyState } from '../../components/ui/EmptyState';
@@ -94,6 +96,14 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
 
   const [showCreate, setShowCreate] = useState(false);
   const [approvedQuestions, setApprovedQuestions] = useState<QuestionItem[]>([]);
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [loadingAcademics, setLoadingAcademics] = useState(false);
+  const [academicsError, setAcademicsError] = useState<string | null>(null);
+  const [selectedCourseId, setSelectedCourseId] = useState('');
+  const [selectedSubjectId, setSelectedSubjectId] = useState('');
+  const [creatingExam, setCreatingExam] = useState(false);
+  const createLockRef = useRef(false);
   const [title, setTitle] = useState('');
   const [instructions, setInstructions] = useState('');
   const [duration, setDuration] = useState(30);
@@ -116,9 +126,26 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     loadQuizzes();
   }, []);
 
+  const loadModalAcademics = async () => {
+    setLoadingAcademics(true);
+    setAcademicsError(null);
+    try {
+      const res = await apiRequest<{ courses?: Course[]; subjects?: Subject[] }>('/api/academics');
+      setCourses(Array.isArray(res.courses) ? res.courses.filter((c) => c.is_active !== false) : []);
+      setSubjects(Array.isArray(res.subjects) ? res.subjects.filter((s) => s.is_active !== false) : []);
+    } catch (err) {
+      setAcademicsError(err instanceof Error ? err.message : 'Unable to load subjects from the database.');
+    } finally {
+      setLoadingAcademics(false);
+    }
+  };
+
   const openCreateModal = async () => {
     setCreateError(null);
+    setSelectedCourseId('');
+    setSelectedSubjectId('');
     setShowCreate(true);
+    loadModalAcademics();
     try {
       const r = await apiRequest<{ items: QuestionItem[] }>('/api/questions?status=approved');
       setApprovedQuestions(r.items);
@@ -128,19 +155,34 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     }
   };
 
+  const filteredModalSubjects = selectedCourseId
+    ? subjects.filter((s) => s.course_id === selectedCourseId)
+    : subjects;
+
+  const selectedModalSubject = subjects.find((s) => s.id === selectedSubjectId) || null;
+
   const handleCreateExam = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (createLockRef.current || creatingExam) return;
     setCreateError(null);
+    if (!selectedSubjectId || !selectedModalSubject) {
+      setCreateError('Please select a subject before creating the examination.');
+      return;
+    }
     if (selectedQIds.length === 0) {
       setCreateError('Select at least one approved question from the Question Bank.');
       return;
     }
+    createLockRef.current = true;
+    setCreatingExam(true);
     try {
       await apiRequest('/api/quizzes', {
         method: 'POST',
         body: JSON.stringify({
           title,
           instructions: instructions || undefined,
+          course_id: selectedCourseId || selectedModalSubject.course_id || undefined,
+          subject_id: selectedModalSubject.id,
           duration_minutes: Number(duration || 30),
           status: 'published',
           question_ids: selectedQIds,
@@ -149,11 +191,16 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
       setShowCreate(false);
       setTitle('');
       setInstructions('');
+      setSelectedCourseId('');
+      setSelectedSubjectId('');
       setSelectedQIds([]);
       onNotify('Examination published to PostgreSQL.');
       loadQuizzes();
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : 'Unable to create examination.');
+    } finally {
+      createLockRef.current = false;
+      setCreatingExam(false);
     }
   };
 
@@ -566,7 +613,11 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
               <div key={q.id} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1733] p-5 flex flex-col justify-between gap-4">
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-[#7C3AED]">{q.exam_category || 'General Practice'} · {q.mode === 'practice' ? 'Practice' : 'Assessment'}</span>
+                    <span className="font-semibold text-[#7C3AED]">
+                      {q.exam_category || 'General Practice'}
+                      {q.subject_name ? ` · ${q.subject_name}` : ''}
+                      {` · ${q.mode === 'practice' ? 'Practice' : 'Assessment'}`}
+                    </span>
                     <span className={`font-semibold capitalize ${q.status === 'published' ? 'text-emerald-600' : 'text-amber-600'}`}>{q.status}</span>
                   </div>
                   <h2 className="mt-2 font-display text-lg font-bold text-[#101B3D] dark:text-white">{q.title}</h2>
@@ -612,6 +663,62 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
             </div>
             {createError && <div className="text-xs text-rose-600">{createError}</div>}
             <input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Examination title" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm" />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium mb-1">Course Filter (optional)</label>
+                <select
+                  value={selectedCourseId}
+                  onChange={(e) => {
+                    const nextCourse = e.target.value;
+                    setSelectedCourseId(nextCourse);
+                    if (nextCourse && selectedSubjectId && !subjects.some((s) => s.id === selectedSubjectId && s.course_id === nextCourse)) {
+                      setSelectedSubjectId('');
+                    }
+                  }}
+                  disabled={loadingAcademics}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-3 py-2 text-sm disabled:opacity-60"
+                >
+                  <option value="">All Courses</option>
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Subject <span className="text-rose-500">*</span></label>
+                {loadingAcademics ? (
+                  <div className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs text-slate-500">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading subjects...
+                  </div>
+                ) : academicsError ? (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 dark:bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                    <span className="truncate">{academicsError}</span>
+                    <button type="button" onClick={loadModalAcademics} className="inline-flex items-center gap-1 font-semibold shrink-0">
+                      <RefreshCw className="h-3 w-3" /> Retry
+                    </button>
+                  </div>
+                ) : filteredModalSubjects.length === 0 ? (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                    No active subjects available. Add a subject in Courses &amp; Batches first.
+                  </div>
+                ) : (
+                  <select
+                    required
+                    value={selectedSubjectId}
+                    onChange={(e) => {
+                      setSelectedSubjectId(e.target.value);
+                      if (createError?.toLowerCase().includes('subject')) setCreateError(null);
+                    }}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-3 py-2 text-sm"
+                  >
+                    <option value="">-- Select a Subject --</option>
+                    {filteredModalSubjects.map((s) => (
+                      <option key={s.id} value={s.id}>{s.name}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            </div>
             <textarea rows={2} value={instructions} onChange={(e) => setInstructions(e.target.value)} placeholder="Instructions (optional)" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm" />
             <div>
               <label className="block text-xs font-medium mb-1">Duration (minutes)</label>
@@ -645,7 +752,10 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
             </div>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setShowCreate(false)} className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold">Cancel</button>
-              <button type="submit" disabled={approvedQuestions.length === 0} className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40">Publish Examination</button>
+              <button type="submit" disabled={approvedQuestions.length === 0 || !selectedModalSubject || creatingExam} className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40">
+                {creatingExam && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Publish Examination
+              </button>
             </div>
           </form>
         </div>

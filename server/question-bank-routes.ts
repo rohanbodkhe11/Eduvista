@@ -5,7 +5,14 @@ import type { Express, Request, Response, RequestHandler } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import multer from 'multer';
 import { z } from 'zod';
-import { ensureQuestionBankImportSchema, getQuizSchemaInfo, type QuestionSchemaInfo } from './quiz-schema.js';
+import {
+  ensureQuestionBankImportSchema,
+  getQuizSchemaInfo,
+  mapQuizPgError,
+  resolveValidSubjectAndCourse,
+  SUBJECT_INVALID_MSG,
+  type QuestionSchemaInfo,
+} from './quiz-schema.js';
 import { parseQuestionBankPdf, type ParsedBankQuestion, type ParsedChapterSummary } from './pdf-question-parser.js';
 import { uploadPdfToSupabaseStorage } from './storage.js';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
@@ -1131,6 +1138,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         publishImmediately: z.boolean().default(true),
         instituteIds: z.array(z.string().uuid()).default([]),
         courseId: z.string().uuid().optional().nullable(),
+        subjectId: z.string().uuid().optional().nullable(),
         batchIds: z.array(z.string().uuid()).default([]),
         startsAt: z.string().optional().nullable(),
         endsAt: z.string().optional().nullable(),
@@ -1232,6 +1240,28 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
       const status = d.publishImmediately ? 'published' : 'draft';
       const descCol = qCols.hasQuizDescription ? 'description' : 'instructions';
 
+      // Resolve authoritative subject_id & course_id from public.subjects so quizzes.subject_id is never NULL
+      let candidateSubjectId = d.subjectId || '';
+      if (!candidateSubjectId) {
+        const lookupRes = await pool.query(
+          `SELECT id FROM public.subjects
+           WHERE lower(name) = lower($1) AND COALESCE(is_active, true) = true
+           ORDER BY ($2::uuid IS NOT NULL AND course_id = $2::uuid) DESC, sort_order ASC
+           LIMIT 1`,
+          [d.subjectName, d.courseId || null]
+        );
+        candidateSubjectId = lookupRes.rows[0]?.id ? String(lookupRes.rows[0].id) : '';
+      }
+      if (!candidateSubjectId) {
+        res.status(400).json({ error: SUBJECT_INVALID_MSG });
+        return;
+      }
+      const resolvedSubj = await resolveValidSubjectAndCourse(pool, candidateSubjectId, d.courseId || undefined);
+      if (resolvedSubj.ok === false) {
+        res.status(resolvedSubj.status).json({ error: resolvedSubj.error });
+        return;
+      }
+
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -1239,6 +1269,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
           'title',
           descCol,
           'course_id',
+          'subject_id',
           'exam_category',
           'exam_name',
           'subject_name',
@@ -1249,7 +1280,6 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
           'difficulty',
           'duration_minutes',
           'is_timed',
-          'total_marks',
           'marks_per_correct',
           'negative_marking',
           'negative_marks_per_wrong',
@@ -1268,11 +1298,12 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         ];
         const qzVals: unknown[] = [
           d.title.trim(),
-          `Built from ${picked.length} approved Question Bank MCQs (${d.subjectName}${d.chapters.length ? ` · ${d.chapters.length} chapter${d.chapters.length === 1 ? '' : 's'}` : ' · Full Subject'}).`,
-          d.courseId || null,
+          `Built from ${picked.length} approved Question Bank MCQs (${resolvedSubj.subjectName}${d.chapters.length ? ` · ${d.chapters.length} chapter${d.chapters.length === 1 ? '' : 's'}` : ' · Full Subject'}).`,
+          resolvedSubj.courseId,
+          resolvedSubj.subjectId,
           d.examName,
           d.examName,
-          d.subjectName,
+          resolvedSubj.subjectName,
           d.standard || null,
           JSON.stringify(d.chapters),
           d.standard ? `Class ${d.standard}` : null,
@@ -1280,7 +1311,6 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
           d.difficulty === 'easy' || d.difficulty === 'medium' || d.difficulty === 'hard' ? d.difficulty : 'mixed',
           d.durationMinutes,
           true,
-          totalMarks,
           d.marksPerCorrect,
           d.negativeMarking,
           d.negativeMarking ? d.negativeMarks : 0,
@@ -1297,6 +1327,22 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
           status,
           req.user!.id,
         ];
+        if (qCols.hasQuizTotalQuestions) {
+          qzCols.push('total_questions');
+          qzVals.push(picked.length);
+        }
+        if (qCols.hasQuizTotalMarks) {
+          qzCols.push('total_marks');
+          qzVals.push(totalMarks);
+        }
+        if (qCols.hasQuizMaxMarks) {
+          qzCols.push('max_marks');
+          qzVals.push(totalMarks);
+        }
+        if (qCols.hasQuizMarksPerQuestion) {
+          qzCols.push('marks_per_question');
+          qzVals.push(d.marksPerCorrect);
+        }
         if (qCols.hasQuizIsPublished) {
           qzCols.push('is_published');
           qzVals.push(status === 'published');
@@ -1424,6 +1470,18 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         });
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
+        const pgErr = err as { code?: string; column?: string; constraint?: string; message?: string };
+        console.error('[EduVista QuestionBank] Failed to create chapter quiz:', {
+          code: pgErr?.code,
+          column: pgErr?.column,
+          constraint: pgErr?.constraint,
+          message: pgErr?.message,
+        });
+        const mapped = mapQuizPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ error: mapped.error });
+          return;
+        }
         throw err;
       } finally {
         client.release();

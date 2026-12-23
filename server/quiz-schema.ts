@@ -7,9 +7,121 @@ export interface QuestionSchemaInfo {
   hasQuizInstructions: boolean;
   hasQuizIsPublished: boolean;
   hasQuizNegativeMarksCol: boolean;
+  hasQuizTotalQuestions: boolean;
+  hasQuizMaxMarks: boolean;
+  hasQuizTotalMarks: boolean;
+  hasQuizMarksPerQuestion: boolean;
+  hasQuizMarksPerCorrect: boolean;
+  hasQuizPassingMarks: boolean;
+  hasQuizSubjectId: boolean;
+  hasQuizCourseId: boolean;
+  hasQuizSubjectName: boolean;
+  hasQuizExamName: boolean;
+  hasQuizStandard: boolean;
+  hasQuizTargetClass: boolean;
   hasQuestionNumber: boolean;
   hasQuestionNegativeMarks: boolean;
   hasQuestionIsPublished: boolean;
+}
+
+export const SUBJECT_REQUIRED_MSG = 'Please select a subject before creating the examination.';
+export const SUBJECT_INVALID_MSG = 'Selected subject is invalid. Please select a valid subject.';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface ResolvedSubjectCourse {
+  ok: true;
+  subjectId: string;
+  subjectName: string;
+  courseId: string;
+}
+
+export interface ResolvedSubjectCourseError {
+  ok: false;
+  status: number;
+  error: string;
+}
+
+export async function resolveValidSubjectAndCourse(
+  pool: Pool,
+  rawSubjectId: unknown,
+  rawCourseId?: unknown
+): Promise<ResolvedSubjectCourse | ResolvedSubjectCourseError> {
+  const subjectIdStr = typeof rawSubjectId === 'string' ? rawSubjectId.trim() : '';
+  if (!subjectIdStr) {
+    return { ok: false, status: 400, error: SUBJECT_REQUIRED_MSG };
+  }
+  if (!UUID_REGEX.test(subjectIdStr)) {
+    return { ok: false, status: 400, error: SUBJECT_INVALID_MSG };
+  }
+
+  const subjRes = await pool.query(
+    `SELECT id, name, course_id, COALESCE(is_active, true) AS is_active
+     FROM public.subjects
+     WHERE id = $1
+     LIMIT 1`,
+    [subjectIdStr]
+  );
+  const subject = subjRes.rows[0];
+  if (!subject || subject.is_active === false) {
+    return { ok: false, status: 400, error: SUBJECT_INVALID_MSG };
+  }
+
+  const courseIdStr = typeof rawCourseId === 'string' ? rawCourseId.trim() : '';
+  let resolvedCourseId = subject.course_id ? String(subject.course_id) : '';
+  if (courseIdStr) {
+    if (!UUID_REGEX.test(courseIdStr)) {
+      return { ok: false, status: 400, error: 'Selected course is invalid. Please select a valid course.' };
+    }
+    const cRes = await pool.query(`SELECT id FROM public.courses WHERE id = $1 LIMIT 1`, [courseIdStr]);
+    if (!cRes.rows[0]) {
+      return { ok: false, status: 400, error: 'Selected course is invalid. Please select a valid course.' };
+    }
+    resolvedCourseId = String(cRes.rows[0].id);
+  }
+
+  if (!resolvedCourseId) {
+    return { ok: false, status: 400, error: SUBJECT_INVALID_MSG };
+  }
+
+  return {
+    ok: true,
+    subjectId: String(subject.id),
+    subjectName: String(subject.name),
+    courseId: resolvedCourseId,
+  };
+}
+
+export function mapQuizPgError(err: unknown): { status: number; error: string } | null {
+  const e = err as { code?: string; column?: string; constraint?: string; message?: string };
+  const code = e?.code;
+  if (!code) return null;
+  if (code === '23502') {
+    if (e.column === 'subject_id' || String(e.message || '').includes('"subject_id"')) {
+      return { status: 400, error: SUBJECT_REQUIRED_MSG };
+    }
+    if (e.column === 'course_id' || String(e.message || '').includes('"course_id"')) {
+      return { status: 400, error: 'Please select a valid subject linked to a course before creating the examination.' };
+    }
+    return { status: 400, error: 'Required examination details are missing. Please check all required fields.' };
+  }
+  if (code === '23503') {
+    const detail = `${e.constraint || ''} ${e.message || ''}`.toLowerCase();
+    if (detail.includes('subject')) {
+      return { status: 400, error: SUBJECT_INVALID_MSG };
+    }
+    if (detail.includes('course')) {
+      return { status: 400, error: 'Selected course is invalid. Please select a valid course.' };
+    }
+    return { status: 400, error: 'One of the selected references no longer exists in the database.' };
+  }
+  if (code === '22P02') {
+    return { status: 400, error: 'Invalid selection identifier provided. Please refresh and try again.' };
+  }
+  if (code === '23514') {
+    return { status: 400, error: 'One or more examination settings are out of allowed range.' };
+  }
+  return null;
 }
 
 let schemaReadyPromise: Promise<void> | null = null;
@@ -31,6 +143,18 @@ export async function getQuizSchemaInfo(pool: Pool): Promise<QuestionSchemaInfo>
     hasQuizInstructions: has('quizzes', 'instructions'),
     hasQuizIsPublished: has('quizzes', 'is_published'),
     hasQuizNegativeMarksCol: has('quizzes', 'negative_marks_per_wrong'),
+    hasQuizTotalQuestions: has('quizzes', 'total_questions'),
+    hasQuizMaxMarks: has('quizzes', 'max_marks'),
+    hasQuizTotalMarks: has('quizzes', 'total_marks'),
+    hasQuizMarksPerQuestion: has('quizzes', 'marks_per_question'),
+    hasQuizMarksPerCorrect: has('quizzes', 'marks_per_correct'),
+    hasQuizPassingMarks: has('quizzes', 'passing_marks'),
+    hasQuizSubjectId: has('quizzes', 'subject_id'),
+    hasQuizCourseId: has('quizzes', 'course_id'),
+    hasQuizSubjectName: has('quizzes', 'subject_name'),
+    hasQuizExamName: has('quizzes', 'exam_name'),
+    hasQuizStandard: has('quizzes', 'standard'),
+    hasQuizTargetClass: has('quizzes', 'target_class'),
     hasQuestionNumber: has('questions', 'question_number'),
     hasQuestionNegativeMarks: has('questions', 'negative_marks'),
     hasQuestionIsPublished: has('questions', 'is_published'),

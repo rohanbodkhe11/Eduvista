@@ -6,7 +6,13 @@ import ExcelJS from 'exceljs';
 import PDFDocument from 'pdfkit';
 import { z } from 'zod';
 import { ensureExamsTestsSchema } from './exams-schema.js';
-import { getQuizSchemaInfo } from './quiz-schema.js';
+import {
+  getQuizSchemaInfo,
+  mapQuizPgError,
+  resolveValidSubjectAndCourse,
+  SUBJECT_INVALID_MSG,
+  SUBJECT_REQUIRED_MSG,
+} from './quiz-schema.js';
 import {
   uploadMaterialToSupabaseStorage,
   downloadFromSupabaseStorage,
@@ -485,10 +491,24 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         params.push(examName);
         conds.push(`(q.exam_name = $${params.length} OR q.exam_category = $${params.length})`);
       }
+      const subjectId = strParam('subjectId');
       const subjectName = strParam('subjectName');
-      if (subjectName) {
+      if (subjectId && isValidUuid(subjectId)) {
+        const subjRow = await pool.query(`SELECT name FROM public.subjects WHERE id = $1 LIMIT 1`, [subjectId]);
+        const resolvedName = subjRow.rows[0]?.name ? String(subjRow.rows[0].name) : null;
+        if (resolvedName) {
+          params.push(subjectId);
+          const idParamIdx = params.length;
+          params.push(resolvedName);
+          const nameParamIdx = params.length;
+          conds.push(`(q.subject_id = $${idParamIdx} OR lower(COALESCE(q.subject_name, '')) = lower($${nameParamIdx}))`);
+        } else {
+          params.push(subjectId);
+          conds.push(`q.subject_id = $${params.length}`);
+        }
+      } else if (subjectName) {
         params.push(subjectName);
-        conds.push(`q.subject_name = $${params.length}`);
+        conds.push(`lower(COALESCE(q.subject_name, '')) = lower($${params.length})`);
       }
       const standard = strParam('standard');
       if (standard) {
@@ -569,7 +589,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       const rowsRes = await pool.query(
         `SELECT q.id, q.question_code, q.${qCols.textCol} AS stem, q.question_type, q.difficulty, q.difficulty_label,
                 q.marks, q.negative_marks, q.explanation, q.correct_answer_text, q.correct_option_label,
-                q.exam_name, q.exam_category, q.subject_name, q.standard, q.chapter_name, q.chapter_number, q.topic,
+                q.exam_name, q.exam_category, q.subject_id, q.subject_name, q.standard, q.chapter_name, q.chapter_number, q.topic,
                 q.language, q.source_method, q.source_pdf_id, q.source_page_number, q.original_question_number,
                 q.has_diagram, q.diagram_count, q.is_flagged, q.flag_reason, q.approval_status, q.verification_status,
                 q.is_archived, q.archived_at, q.created_by_account_id, q.created_at, q.updated_at,
@@ -1342,6 +1362,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
 
       const rowsRes = await pool.query(`
         SELECT qz.*,
+               s.name AS joined_subject_name,
                GREATEST(
                  (SELECT count(*)::int FROM public.exam_questions eq WHERE eq.exam_id = qz.id),
                  (SELECT count(*)::int FROM public.questions qs WHERE qs.quiz_id = qz.id AND qs.approval_status != 'rejected')
@@ -1351,6 +1372,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
                coalesce((SELECT array_agg(DISTINCT qi.institute_id) FROM public.quiz_institutes qi WHERE qi.quiz_id = qz.id), '{}') AS institute_ids,
                (SELECT count(*)::int FROM public.quiz_assignments qas WHERE qas.quiz_id = qz.id) AS assignment_count
         FROM public.quizzes qz
+        LEFT JOIN public.subjects s ON s.id = qz.subject_id
         ORDER BY qz.created_at DESC
       `);
 
@@ -1373,7 +1395,9 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
             title: r.title,
             description: r.description || r.instructions || '',
             exam_category: r.exam_category || r.exam_name || 'General Practice',
-            subject_name: r.subject_name || '',
+            subject_id: r.subject_id || '',
+            subject_name: r.joined_subject_name || r.subject_name || '',
+            course_id: r.course_id || '',
             standard: r.standard || r.target_class || '',
             mode: r.mode || 'assessment',
             is_timed: r.is_timed !== false,
@@ -1437,10 +1461,22 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
     requireAuth,
     requireRole('superadmin', 'owner', 'teacher'),
     asyncHandler(async (req, res) => {
+      // Validate subject_id explicitly before schema parsing so users get exact actionable errors
+      const rawSubjectId = req.body?.subject_id;
+      if (rawSubjectId === undefined || rawSubjectId === null || (typeof rawSubjectId === 'string' && !rawSubjectId.trim())) {
+        res.status(400).json({ error: SUBJECT_REQUIRED_MSG });
+        return;
+      }
+      if (typeof rawSubjectId !== 'string' || !isValidUuid(rawSubjectId.trim())) {
+        res.status(400).json({ error: SUBJECT_INVALID_MSG });
+        return;
+      }
+
       const schema = z.object({
         title: z.string().min(2).max(180),
         description: z.string().max(2000).optional().default(''),
         exam_category: z.string().min(1).max(80).default('MHT-CET'),
+        subject_id: z.string().uuid(),
         subject_name: z.string().max(80).optional().default(''),
         standard: z.string().max(30).optional().default(''),
         mode: z.enum(['practice', 'assessment']).default('assessment'),
@@ -1465,6 +1501,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         auto_select: z
           .object({
             exam_name: z.string().optional(),
+            subject_id: z.string().uuid().optional(),
             subject_name: z.string().optional(),
             chapter_names: z.array(z.string()).default([]),
             difficulty: z.enum(['all', 'easy', 'medium', 'hard']).default('all'),
@@ -1479,6 +1516,11 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
 
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
+        const subjectIssue = parsed.error.issues.find((i) => i.path[0] === 'subject_id');
+        if (subjectIssue) {
+          res.status(400).json({ error: SUBJECT_INVALID_MSG });
+          return;
+        }
         res.status(400).json({ error: 'Please verify exam title, timing, and question selection.' });
         return;
       }
@@ -1496,8 +1538,15 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       await ensureExamsTestsSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
 
+      const resolved = await resolveValidSubjectAndCourse(pool, d.subject_id, d.course_id || undefined);
+      if (resolved.ok === false) {
+        res.status(resolved.status).json({ error: resolved.error });
+        return;
+      }
+      const { subjectId, subjectName: authoritativeSubjectName, courseId: resolvedCourseId } = resolved;
+
       let selectedIds: string[] = Array.from(new Set(d.question_ids));
-      let autoWarning: string | null = null;
+      const warnings: string[] = [];
 
       if (selectedIds.length === 0 && d.auto_select) {
         const a = d.auto_select;
@@ -1511,10 +1560,12 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           params.push(a.exam_name);
           conds.push(`(exam_name = $${params.length} OR exam_category = $${params.length})`);
         }
-        if (a.subject_name && a.subject_name !== 'all') {
-          params.push(a.subject_name);
-          conds.push(`subject_name = $${params.length}`);
-        }
+        const effectiveAutoSubjName = (a.subject_name && a.subject_name !== 'all') ? a.subject_name : authoritativeSubjectName;
+        params.push(subjectId);
+        const subjIdIdx = params.length;
+        params.push(effectiveAutoSubjName);
+        const subjNameIdx = params.length;
+        conds.push(`(subject_id = $${subjIdIdx} OR lower(COALESCE(subject_name, '')) = lower($${subjNameIdx}))`);
         if (a.chapter_names.length > 0) {
           params.push(a.chapter_names);
           conds.push(`chapter_name = ANY($${params.length}::text[])`);
@@ -1529,12 +1580,12 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         );
         if (matchRes.rows.length === 0) {
           res.status(409).json({
-            error: 'No verified/approved questions match your criteria in the Central Question Bank.',
+            error: `No verified/approved ${authoritativeSubjectName} questions match your criteria in the Central Question Bank.`,
           });
           return;
         }
         if (matchRes.rows.length < a.count) {
-          autoWarning = `Only ${matchRes.rows.length} verified question(s) matched (requested ${a.count}). Added all ${matchRes.rows.length}.`;
+          warnings.push(`Only ${matchRes.rows.length} verified question(s) matched (requested ${a.count}). Added all ${matchRes.rows.length}.`);
         }
         selectedIds = shuffle(matchRes.rows.map((r) => String(r.id))).slice(0, a.count);
       }
@@ -1546,7 +1597,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
 
       // Verify every referenced ID exists in Central Question Bank & is not archived
       const validQRes = await pool.query(
-        `SELECT id, marks FROM public.questions
+        `SELECT id, marks, subject_id, subject_name FROM public.questions
          WHERE id = ANY($1::uuid[]) AND source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false`,
         [selectedIds]
       );
@@ -1554,6 +1605,15 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         res.status(400).json({ error: 'Selected question IDs were not found in the active Central Question Bank.' });
         return;
       }
+      const mismatchedCount = validQRes.rows.filter((r) => {
+        if (r.subject_id && String(r.subject_id) === subjectId) return false;
+        if (r.subject_name && String(r.subject_name).trim().toLowerCase() === authoritativeSubjectName.trim().toLowerCase()) return false;
+        return Boolean(r.subject_id || r.subject_name);
+      }).length;
+      if (mismatchedCount > 0) {
+        warnings.push(`${mismatchedCount} selected question(s) belong to a different subject than ${authoritativeSubjectName}.`);
+      }
+
       const marksMap = new Map(validQRes.rows.map((r) => [String(r.id), Number(r.marks || d.marks_per_correct)]));
       const finalOrder = selectedIds.filter((id) => marksMap.has(id));
       const totalMarks = Math.round(
@@ -1564,31 +1624,79 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const cols = [
-          'title', descCol, 'course_id', 'exam_category', 'exam_name', 'subject_name', 'standard', 'target_class',
-          'mode', 'is_timed', 'duration_minutes', 'total_marks', 'marks_per_correct',
-          'negative_marking', 'negative_marks_per_wrong', 'passing_marks', 'max_attempts',
-          'randomize_questions', 'randomize_options', 'show_answers_after_submit', 'show_explanations_after_submit',
-          'show_leaderboard', 'anonymize_leaderboard', 'results_release_mode',
-          'starts_at', 'ends_at', 'status', 'uses_question_bank_refs', 'created_by_account_id',
-        ];
-        const vals: unknown[] = [
-          d.title.trim(),
-          d.description || '',
-          d.course_id || null,
-          d.exam_category,
-          d.exam_category,
-          d.subject_name || null,
-          d.standard || null,
-          d.standard || null,
-          d.mode,
-          d.is_timed,
-          d.duration_minutes,
-          totalMarks,
-          d.marks_per_correct,
-          d.negative_marking,
-          d.negative_marking ? d.negative_marks_per_wrong : 0,
-          d.passing_marks ?? null,
+        const cols: string[] = ['title', descCol];
+        const vals: unknown[] = [d.title.trim(), d.description || ''];
+
+        if (qCols.hasQuizCourseId) {
+          cols.push('course_id');
+          vals.push(resolvedCourseId);
+        }
+        if (qCols.hasQuizSubjectId) {
+          cols.push('subject_id');
+          vals.push(subjectId);
+        }
+        cols.push('exam_category');
+        vals.push(d.exam_category);
+        if (qCols.hasQuizExamName) {
+          cols.push('exam_name');
+          vals.push(d.exam_category);
+        }
+        if (qCols.hasQuizSubjectName) {
+          cols.push('subject_name');
+          vals.push(authoritativeSubjectName);
+        }
+        if (qCols.hasQuizStandard) {
+          cols.push('standard');
+          vals.push(d.standard || null);
+        }
+        if (qCols.hasQuizTargetClass) {
+          cols.push('target_class');
+          vals.push(d.standard || null);
+        }
+        cols.push('mode', 'is_timed', 'duration_minutes');
+        vals.push(d.mode, d.is_timed, d.duration_minutes);
+        if (qCols.hasQuizTotalQuestions) {
+          cols.push('total_questions');
+          vals.push(finalOrder.length);
+        }
+        if (qCols.hasQuizTotalMarks) {
+          cols.push('total_marks');
+          vals.push(totalMarks);
+        }
+        if (qCols.hasQuizMaxMarks) {
+          cols.push('max_marks');
+          vals.push(totalMarks);
+        }
+        if (qCols.hasQuizMarksPerCorrect) {
+          cols.push('marks_per_correct');
+          vals.push(d.marks_per_correct);
+        }
+        if (qCols.hasQuizMarksPerQuestion) {
+          cols.push('marks_per_question');
+          vals.push(d.marks_per_correct);
+        }
+        cols.push('negative_marking', 'negative_marks_per_wrong');
+        vals.push(d.negative_marking, d.negative_marking ? d.negative_marks_per_wrong : 0);
+        if (qCols.hasQuizPassingMarks) {
+          cols.push('passing_marks');
+          vals.push(d.passing_marks ?? null);
+        }
+        cols.push(
+          'max_attempts',
+          'randomize_questions',
+          'randomize_options',
+          'show_answers_after_submit',
+          'show_explanations_after_submit',
+          'show_leaderboard',
+          'anonymize_leaderboard',
+          'results_release_mode',
+          'starts_at',
+          'ends_at',
+          'status',
+          'uses_question_bank_refs',
+          'created_by_account_id'
+        );
+        vals.push(
           d.max_attempts,
           d.randomize_questions,
           d.randomize_options,
@@ -1601,8 +1709,8 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           d.ends_at || null,
           d.status,
           true,
-          req.user!.id,
-        ];
+          req.user!.id
+        );
         if (qCols.hasQuizIsPublished) {
           cols.push('is_published');
           vals.push(d.status === 'published');
@@ -1640,7 +1748,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
                  VALUES ($1,$2,$3,$4,$5,$5,$6::uuid[],$7,$8,$9)
                  ON CONFLICT DO NOTHING`,
                 [
-                  examId, instId, d.course_id || null, bId, d.standard || null,
+                  examId, instId, resolvedCourseId, bId, d.standard || null,
                   d.student_ids, d.starts_at || null, d.ends_at || null, req.user!.id,
                 ]
               );
@@ -1651,7 +1759,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
                VALUES ($1,$2,$3,$4,$4,$5::uuid[],$6,$7,$8)
                ON CONFLICT DO NOTHING`,
               [
-                examId, instId, d.course_id || null, d.standard || null,
+                examId, instId, resolvedCourseId, d.standard || null,
                 d.student_ids, d.starts_at || null, d.ends_at || null, req.user!.id,
               ]
             );
@@ -1661,6 +1769,8 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         await client.query('COMMIT');
         await safeAudit(deps, pool, req, 'exam_created', 'quizzes', examId, {
           title: d.title.trim(),
+          subject_id: subjectId,
+          course_id: resolvedCourseId,
           status: d.status,
           linked_question_count: finalOrder.length,
           uses_question_bank_refs: true,
@@ -1669,13 +1779,28 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         res.status(201).json({
           id: examId,
           title: d.title.trim(),
+          subject_id: subjectId,
+          subject_name: authoritativeSubjectName,
+          course_id: resolvedCourseId,
           status: d.status,
           question_count: finalOrder.length,
           total_marks: totalMarks,
-          warning: autoWarning,
+          warning: warnings.length > 0 ? warnings.join(' ') : null,
         });
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
+        const pgErr = err as { code?: string; column?: string; constraint?: string; message?: string };
+        console.error('[EduVista Exams] Failed to create exam:', {
+          code: pgErr?.code,
+          column: pgErr?.column,
+          constraint: pgErr?.constraint,
+          message: pgErr?.message,
+        });
+        const mapped = mapQuizPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ error: mapped.error });
+          return;
+        }
         throw err;
       } finally {
         client.release();

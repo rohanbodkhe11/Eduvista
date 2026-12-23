@@ -69,6 +69,7 @@ export interface Subject {
   sort_order: number;
   streams?: string[];
   subject_group?: string | null;
+  is_active?: boolean;
 }
 
 export interface Chapter {

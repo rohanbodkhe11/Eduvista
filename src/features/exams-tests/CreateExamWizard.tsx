@@ -1,25 +1,67 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowLeft, ArrowRight, CheckCircle2, Image as ImageIcon, Loader2, Search, Sparkles } from 'lucide-react';
-import type { Batch, Institute } from '../../types/erp';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
+  Image as ImageIcon,
+  Loader2,
+  RefreshCw,
+  Search,
+  Sparkles,
+} from 'lucide-react';
+import type { Batch, Course, Institute, Subject } from '../../types/erp';
 import { apiRequest } from '../../services/api';
 import type { CentralBankQuestion } from './QuestionBankManager';
 import { SecureAssetImage } from './SecureAssetImage';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SUBJECT_REQUIRED_MSG = 'Please select a subject before creating the examination.';
+
 interface Props {
   institutes: Institute[];
+  courses?: Course[];
+  subjects?: Subject[];
   batches: Batch[];
   onCreated: (examId: string) => void;
   onNotify: (msg: string) => void;
 }
 
-export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: Props) {
+export function CreateExamWizard({ institutes, courses: propCourses, subjects: propSubjects, batches, onCreated, onNotify }: Props) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
+
+  // Live Courses & Subjects from PostgreSQL (/api/academics)
+  const [courses, setCourses] = useState<Course[]>(propCourses || []);
+  const [subjects, setSubjects] = useState<Subject[]>(propSubjects || []);
+  const [loadingAcademics, setLoadingAcademics] = useState(true);
+  const [academicsError, setAcademicsError] = useState<string | null>(null);
+
+  const loadAcademics = useCallback(async () => {
+    setLoadingAcademics(true);
+    setAcademicsError(null);
+    try {
+      const res = await apiRequest<{ courses?: Course[]; subjects?: Subject[] }>('/api/academics');
+      const liveCourses = Array.isArray(res.courses) ? res.courses.filter((c) => c.is_active !== false) : [];
+      const liveSubjects = Array.isArray(res.subjects) ? res.subjects.filter((s) => s.is_active !== false) : [];
+      setCourses(liveCourses);
+      setSubjects(liveSubjects);
+    } catch (err) {
+      setAcademicsError(err instanceof Error ? err.message : 'Unable to load subjects from the database.');
+    } finally {
+      setLoadingAcademics(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAcademics();
+  }, [loadAcademics]);
 
   // Step 1: Exam Details
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [examCategory, setExamCategory] = useState('MHT-CET');
-  const [subjectName, setSubjectName] = useState('Physics');
+  const [courseId, setCourseId] = useState('');
+  const [subjectId, setSubjectId] = useState('');
   const [standard, setStandard] = useState('12');
   const [mode, setMode] = useState<'assessment' | 'practice'>('assessment');
   const [isTimed, setIsTimed] = useState(true);
@@ -34,6 +76,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
   const [bankItems, setBankItems] = useState<CentralBankQuestion[]>([]);
   const [loadingBank, setLoadingBank] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedQuestionMeta, setSelectedQuestionMeta] = useState<Record<string, { subject_id?: string | null; subject_name?: string | null }>>({});
   const [verifiedOnly, setVerifiedOnly] = useState(true);
   const [autoDifficulty, setAutoDifficulty] = useState<'all' | 'easy' | 'medium' | 'hard'>('all');
   const [autoCount, setAutoCount] = useState(20);
@@ -49,7 +92,47 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
   const [selectedInstIds, setSelectedInstIds] = useState<string[]>(institutes[0] ? [institutes[0].id] : []);
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+
+  const courseNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of courses) map.set(c.id, c.code || c.name);
+    return map;
+  }, [courses]);
+
+  const filteredSubjects = useMemo(() => {
+    if (!courseId) return subjects;
+    return subjects.filter((s) => s.course_id === courseId);
+  }, [subjects, courseId]);
+
+  const selectedSubject = useMemo(
+    () => subjects.find((s) => s.id === subjectId) || null,
+    [subjects, subjectId]
+  );
+
+  // Clear subjectId if course filter changes and current subject no longer belongs to it
+  useEffect(() => {
+    if (courseId && subjectId && !filteredSubjects.some((s) => s.id === subjectId)) {
+      setSubjectId('');
+    }
+  }, [courseId, subjectId, filteredSubjects]);
+
+  // Clear subjectId if live subjects list refreshed and removed it
+  useEffect(() => {
+    if (!loadingAcademics && subjectId && !subjects.some((s) => s.id === subjectId)) {
+      setSubjectId('');
+    }
+  }, [loadingAcademics, subjects, subjectId]);
+
+  const duplicateNameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of filteredSubjects) {
+      const k = s.name.trim().toLowerCase();
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    return counts;
+  }, [filteredSubjects]);
 
   useEffect(() => {
     if (step !== 2 || selectionMode !== 'manual') return;
@@ -57,11 +140,22 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
     setLoadingBank(true);
     const qs = new URLSearchParams({ limit: '80' });
     if (bankSearch.trim()) qs.set('search', bankSearch.trim());
-    if (subjectName && subjectName !== 'all') qs.set('subjectName', subjectName);
+    if (selectedSubject) {
+      qs.set('subjectId', selectedSubject.id);
+      qs.set('subjectName', selectedSubject.name);
+    }
     if (verifiedOnly) qs.set('status', 'verified');
     apiRequest<{ items: CentralBankQuestion[] }>(`/api/question-bank/v2/questions?${qs.toString()}`)
       .then((res) => {
-        if (active) setBankItems(res.items);
+        if (!active) return;
+        setBankItems(res.items);
+        setSelectedQuestionMeta((prev) => {
+          const next = { ...prev };
+          for (const item of res.items) {
+            next[item.id] = { subject_id: item.subject_id, subject_name: item.subject_name };
+          }
+          return next;
+        });
       })
       .catch(() => {
         if (active) setBankItems([]);
@@ -72,22 +166,63 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
     return () => {
       active = false;
     };
-  }, [step, selectionMode, bankSearch, subjectName, verifiedOnly]);
+  }, [step, selectionMode, bankSearch, selectedSubject, verifiedOnly]);
 
-  const toggleId = (id: string) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const mismatchedSelectedCount = useMemo(() => {
+    if (!selectedSubject || selectionMode !== 'manual' || selectedIds.length === 0) return 0;
+    const subjLower = selectedSubject.name.trim().toLowerCase();
+    return selectedIds.filter((id) => {
+      const meta = selectedQuestionMeta[id];
+      if (!meta) return false;
+      if (meta.subject_id && meta.subject_id === selectedSubject.id) return false;
+      if (meta.subject_name && meta.subject_name.trim().toLowerCase() === subjLower) return false;
+      return Boolean(meta.subject_id || meta.subject_name);
+    }).length;
+  }, [selectedIds, selectedQuestionMeta, selectedSubject, selectionMode]);
+
+  const toggleId = (q: CentralBankQuestion) => {
+    setSelectedQuestionMeta((prev) => ({
+      ...prev,
+      [q.id]: { subject_id: q.subject_id, subject_name: q.subject_name },
+    }));
+    setSelectedIds((prev) => (prev.includes(q.id) ? prev.filter((x) => x !== q.id) : [...prev, q.id]));
+  };
+
+  const validateSubjectSelected = (): boolean => {
+    if (!subjectId || !UUID_REGEX.test(subjectId) || !selectedSubject) {
+      setError(SUBJECT_REQUIRED_MSG);
+      return false;
+    }
+    return true;
+  };
+
+  const goToStep = (target: 1 | 2 | 3) => {
+    setError(null);
+    if (target > 1 && !validateSubjectSelected()) {
+      setStep(1);
+      return;
+    }
+    setStep(target);
   };
 
   const handleSubmit = async () => {
+    if (submitLockRef.current || submitting) return;
     setError(null);
     if (title.trim().length < 2) {
       setError('Enter an exam title in Step 1.');
+      setStep(1);
+      return;
+    }
+    if (!validateSubjectSelected() || !selectedSubject) {
+      setStep(1);
       return;
     }
     if (selectionMode === 'manual' && selectedIds.length === 0) {
       setError('Select at least one question from the Central Question Bank.');
+      setStep(2);
       return;
     }
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       const res = await apiRequest<{ id: string; question_count: number; warning?: string | null }>('/api/exams', {
@@ -96,7 +231,9 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
           title: title.trim(),
           description: description.trim(),
           exam_category: examCategory,
-          subject_name: subjectName,
+          course_id: courseId || selectedSubject.course_id || null,
+          subject_id: selectedSubject.id,
+          subject_name: selectedSubject.name,
           standard,
           mode,
           is_timed: isTimed,
@@ -116,7 +253,8 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
             selectionMode === 'auto'
               ? {
                   exam_name: examCategory,
-                  subject_name: subjectName,
+                  subject_id: selectedSubject.id,
+                  subject_name: selectedSubject.name,
                   chapter_names: [],
                   difficulty: autoDifficulty,
                   count: Number(autoCount),
@@ -135,6 +273,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create exam.');
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -151,7 +290,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
           <button
             key={s.num}
             type="button"
-            onClick={() => setStep(s.num)}
+            onClick={() => goToStep(s.num)}
             className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
               step === s.num
                 ? 'bg-gradient-to-r from-[#2563EB] to-[#7C3AED] text-white'
@@ -177,7 +316,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
       {step === 1 && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
           <div className="sm:col-span-2">
-            <label className="block font-semibold mb-1">Exam Title</label>
+            <label className="block font-semibold mb-1">Exam Title <span className="text-rose-500">*</span></label>
             <input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. MHT-CET Physics Mock Test 01" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2.5 text-sm" />
           </div>
           <div>
@@ -189,13 +328,70 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
             </select>
           </div>
           <div>
-            <label className="block font-semibold mb-1">Subject (filter for Step 2)</label>
-            <select value={subjectName} onChange={(e) => setSubjectName(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-3 py-2">
-              <option value="all">All Subjects</option>
-              {['Physics', 'Chemistry', 'Mathematics', 'Biology', 'English'].map((s) => (
-                <option key={s} value={s}>{s}</option>
+            <label className="block font-semibold mb-1">Course Filter (optional)</label>
+            <select
+              value={courseId}
+              onChange={(e) => setCourseId(e.target.value)}
+              disabled={loadingAcademics}
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-3 py-2 disabled:opacity-60"
+            >
+              <option value="">All Courses</option>
+              {courses.map((c) => (
+                <option key={c.id} value={c.id}>{c.name}</option>
               ))}
             </select>
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block font-semibold mb-1">
+              Subject <span className="text-rose-500">*</span>
+            </label>
+            {loadingAcademics ? (
+              <div className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-slate-500">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading subjects from database...
+              </div>
+            ) : academicsError ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-rose-700 dark:text-rose-300">
+                <span>{academicsError}</span>
+                <button
+                  type="button"
+                  onClick={loadAcademics}
+                  className="inline-flex items-center gap-1 rounded border border-rose-300 bg-white dark:bg-transparent px-2 py-1 font-semibold hover:bg-rose-100"
+                >
+                  <RefreshCw className="h-3 w-3" /> Retry
+                </button>
+              </div>
+            ) : filteredSubjects.length === 0 ? (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-3 py-2.5 text-amber-800 dark:text-amber-200">
+                {courseId
+                  ? 'No active subjects are configured for this course yet. Choose "All Courses" or add a subject under Academics / Courses.'
+                  : 'No active subjects found in the database. Add subjects under Academics / Courses before creating an examination.'}
+              </div>
+            ) : (
+              <select
+                required
+                value={subjectId}
+                onChange={(e) => {
+                  setSubjectId(e.target.value);
+                  if (error === SUBJECT_REQUIRED_MSG) setError(null);
+                }}
+                className={`w-full rounded-lg border bg-white dark:bg-[#0E1733] px-3 py-2 ${
+                  error === SUBJECT_REQUIRED_MSG && !subjectId
+                    ? 'border-rose-400'
+                    : 'border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                <option value="">-- Select a Subject --</option>
+                {filteredSubjects.map((s) => {
+                  const needsCourseLabel = !courseId && (duplicateNameCounts.get(s.name.trim().toLowerCase()) || 0) > 1;
+                  const courseLabel = needsCourseLabel ? courseNameById.get(s.course_id) : null;
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {courseLabel ? `${s.name} (${courseLabel})` : s.name}
+                    </option>
+                  );
+                })}
+              </select>
+            )}
           </div>
           <div>
             <label className="block font-semibold mb-1">Standard / Class</label>
@@ -238,6 +434,15 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
 
       {step === 2 && (
         <div className="space-y-4">
+          {mismatchedSelectedCount > 0 && selectedSubject && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>
+                {mismatchedSelectedCount} selected question(s) belong to a different subject than <strong>{selectedSubject.name}</strong>. Review your selection if you intend a single-subject exam.
+              </span>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs">
               <button type="button" onClick={() => setSelectionMode('manual')} className={`rounded-md px-3 py-1.5 font-semibold ${selectionMode === 'manual' ? 'bg-white dark:bg-[#0E1733] shadow-xs' : ''}`}>
@@ -247,6 +452,11 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
                 <Sparkles className="h-3.5 w-3.5" /> Auto-Select Verified
               </button>
             </div>
+            {selectedSubject && (
+              <span className="text-[11px] font-semibold text-[#7C3AED]">
+                Filtered by subject: {selectedSubject.name}
+              </span>
+            )}
           </div>
 
           {selectionMode === 'manual' ? (
@@ -275,7 +485,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
                 </div>
               ) : bankItems.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-xs text-slate-500">
-                  No matching questions found in the Central Question Bank. Uncheck &ldquo;Verified only&rdquo; or add/import questions in the Question Bank tab first.
+                  No matching {selectedSubject?.name || ''} questions found in the Central Question Bank. Uncheck &ldquo;Verified only&rdquo; or add/import questions in the Question Bank tab first.
                 </div>
               ) : (
                 <div className="max-h-[420px] overflow-y-auto space-y-2.5 pr-1">
@@ -289,7 +499,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
                         }`}
                       >
                         <div className="flex items-start gap-3">
-                          <input type="checkbox" checked={checked} onChange={() => toggleId(q.id)} className="mt-0.5" />
+                          <input type="checkbox" checked={checked} onChange={() => toggleId(q)} className="mt-0.5" />
                           <div className="flex-1 min-w-0 space-y-1.5">
                             <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                               <span className="font-mono font-bold text-[#2563EB]">{q.question_code || 'QB'}</span>
@@ -329,7 +539,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
                 </select>
               </div>
               <p className="sm:col-span-2 text-slate-500">
-                Auto-select picks ONLY verified/approved questions from the Central Question Bank matching <strong>{examCategory}</strong> / <strong>{subjectName === 'all' ? 'All Subjects' : subjectName}</strong> and links their IDs via <code>exam_questions</code> without duplicating master records.
+                Auto-select picks ONLY verified/approved questions from the Central Question Bank matching <strong>{examCategory}</strong> / <strong>{selectedSubject?.name || 'selected subject'}</strong> and links their IDs via <code>exam_questions</code> without duplicating master records.
               </p>
             </div>
           )}
@@ -338,6 +548,14 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
 
       {step === 3 && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+          {mismatchedSelectedCount > 0 && selectedSubject && (
+            <div className="sm:col-span-2 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>
+                {mismatchedSelectedCount} selected question(s) have a different subject than <strong>{selectedSubject.name}</strong>.
+              </span>
+            </div>
+          )}
           <div>
             <label className="block font-semibold mb-1">Initial Status</label>
             <select value={publishStatus} onChange={(e) => setPublishStatus(e.target.value as 'draft' | 'scheduled' | 'published')} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-3 py-2">
@@ -424,7 +642,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
         {step < 3 ? (
           <button
             type="button"
-            onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
+            onClick={() => goToStep(step === 1 ? 2 : 3)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
           >
             Next Step <ArrowRight className="h-3.5 w-3.5" />
@@ -432,7 +650,7 @@ export function CreateExamWizard({ institutes, batches, onCreated, onNotify }: P
         ) : (
           <button
             type="button"
-            disabled={submitting}
+            disabled={submitting || !selectedSubject}
             onClick={handleSubmit}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-60"
           >

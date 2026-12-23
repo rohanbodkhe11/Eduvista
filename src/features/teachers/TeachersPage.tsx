@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, X, Users, Download, Mail, ShieldOff, RotateCcw, CheckCircle2, AlertTriangle, Eye, EyeOff, Trash2, KeyRound, Copy, Link2 } from 'lucide-react';
+import { Plus, X, Users, Download, Mail, RotateCcw, CheckCircle2, AlertTriangle, Eye, EyeOff, Trash2, KeyRound, Copy, Link2 } from 'lucide-react';
 import type { AppRole, Institute, Teacher } from '../../types/erp';
 import { apiFetchBlob, apiRequest } from '../../services/api';
 import { EmptyState } from '../../components/ui/EmptyState';
@@ -467,21 +467,10 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
                         <KeyRound className="h-3.5 w-3.5" /> Activate
                       </button>
                     )}
-                    {t.account_id && (
-                      t.account_status !== 'revoked' ? (
-                        <>
-                          <button type="button" onClick={() => handleAccountAction(t, 'resend')} className="inline-flex items-center gap-1 font-semibold text-violet-600 hover:underline">
-                            <Mail className="h-3.5 w-3.5" /> Resend Invite
-                          </button>
-                          <button type="button" onClick={() => handleAccountAction(t, 'revoke')} className="inline-flex items-center gap-1 font-semibold text-rose-600 hover:underline">
-                            <ShieldOff className="h-3.5 w-3.5" /> Revoke
-                          </button>
-                        </>
-                      ) : (
-                        <button type="button" onClick={() => handleAccountAction(t, 'restore')} className="inline-flex items-center gap-1 font-semibold text-emerald-600 hover:underline">
-                          <RotateCcw className="h-3.5 w-3.5" /> Restore Access
-                        </button>
-                      )
+                    {t.account_id && t.account_status === 'revoked' && (
+                      <button type="button" onClick={() => handleAccountAction(t, 'restore')} className="inline-flex items-center gap-1 font-semibold text-emerald-600 hover:underline">
+                        <RotateCcw className="h-3.5 w-3.5" /> Restore Access
+                      </button>
                     )}
                   </div>
                   <div className="flex items-center gap-3">

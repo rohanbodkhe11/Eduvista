@@ -20,7 +20,14 @@ import { registerQuizRoutes } from './quiz-routes.js';
 import { registerQuestionBankRoutes } from './question-bank-routes.js';
 import { issueFeePaymentAndReceipt, registerReceiptRoutes } from './receipt-routes.js';
 import { ensureStaffPayrollSchema, registerPayrollRoutes } from './payroll-routes.js';
-import { ensureQuizEngineSchema } from './quiz-schema.js';
+import {
+  ensureQuizEngineSchema,
+  getQuizSchemaInfo,
+  mapQuizPgError,
+  resolveValidSubjectAndCourse,
+  SUBJECT_INVALID_MSG,
+  SUBJECT_REQUIRED_MSG,
+} from './quiz-schema.js';
 import { ensureSyllabusSchema, syncOfficialSyllabi } from './syllabus-seed.js';
 import { registerSyllabusRoutes } from './syllabus-routes.js';
 import { ensureUpgradeSchema } from './upgrade-schema.js';
@@ -3081,6 +3088,7 @@ apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (req, res) => {
   const studentId = req.user?.student_id || null;
   const rows = await pool.query(
     `SELECT q.*,
+            s.name AS joined_subject_name,
             GREATEST(
               (SELECT count(*)::int FROM public.exam_questions eq WHERE eq.exam_id = q.id),
               (SELECT count(*)::int FROM questions qs WHERE qs.quiz_id = q.id AND qs.approval_status != 'rejected')
@@ -3088,7 +3096,9 @@ apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (req, res) => {
             coalesce((SELECT array_agg(qi.institute_id) FROM quiz_institutes qi WHERE qi.quiz_id = q.id), '{}') AS institute_ids,
             ${studentId ? `(SELECT count(*)::int FROM quiz_attempts qa WHERE qa.quiz_id = q.id AND qa.student_id = $1 AND qa.status IN ('submitted','evaluated','expired'))` : '0'} AS attempts_used,
             ${studentId ? `exists(SELECT 1 FROM quiz_attempts qa WHERE qa.quiz_id = q.id AND qa.student_id = $1 AND qa.status = 'in_progress')` : 'false'} AS has_in_progress
-     FROM quizzes q WHERE COALESCE(q.is_archived, false) = false ORDER BY q.created_at DESC`,
+     FROM quizzes q
+     LEFT JOIN public.subjects s ON s.id = q.subject_id
+     WHERE COALESCE(q.is_archived, false) = false ORDER BY q.created_at DESC`,
     studentId ? [studentId] : []
   );
   res.json({
@@ -3099,6 +3109,7 @@ apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (req, res) => {
       exam_category: q.exam_category || 'General Practice',
       course_id: q.course_id || '',
       subject_id: q.subject_id || '',
+      subject_name: q.joined_subject_name || q.subject_name || '',
       target_class: q.target_class || '',
       language: q.language || 'English',
       difficulty: q.difficulty || 'mixed',
@@ -3130,15 +3141,26 @@ apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (req, res) => {
 
 apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
   const pool = requirePool();
+
+  const rawSubjectId = req.body?.subject_id;
+  if (rawSubjectId === undefined || rawSubjectId === null || (typeof rawSubjectId === 'string' && !rawSubjectId.trim())) {
+    res.status(400).json({ error: SUBJECT_REQUIRED_MSG });
+    return;
+  }
+  if (typeof rawSubjectId !== 'string' || !isValidUuid(rawSubjectId.trim())) {
+    res.status(400).json({ error: SUBJECT_INVALID_MSG });
+    return;
+  }
+
   const schema = z.object({
     title: z.string().min(3).max(180),
     instructions: z.string().optional(),
     course_id: z.string().uuid().optional().nullable(),
-    subject_id: z.string().uuid().optional().nullable(),
+    subject_id: z.string().uuid(),
     difficulty: z.enum(['easy', 'medium', 'hard', 'mixed']).default('mixed'),
-    duration_minutes: z.number().int().min(5).max(300).default(30),
+    duration_minutes: z.coerce.number().int().min(5).max(300).default(30),
     negative_marking: z.boolean().default(false),
-    negative_marks_per_wrong: z.number().min(0).default(0),
+    negative_marks_per_wrong: z.coerce.number().min(0).default(0),
     anonymize_leaderboard: z.boolean().default(false),
     status: z.enum(['draft', 'published']).default('published'),
     institute_ids: z.array(z.string().uuid()).optional(),
@@ -3146,6 +3168,11 @@ apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'tea
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
+    const subjectIssue = parsed.error.issues.find((i) => i.path[0] === 'subject_id');
+    if (subjectIssue) {
+      res.status(400).json({ error: SUBJECT_INVALID_MSG });
+      return;
+    }
     res.status(400).json({ error: 'Provide an exam title and select at least one approved question.' });
     return;
   }
@@ -3155,6 +3182,15 @@ apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'tea
     res.status(403).json({ error: 'Unauthorized institute target.' });
     return;
   }
+
+  const resolved = await resolveValidSubjectAndCourse(pool, d.subject_id, d.course_id || undefined);
+  if (resolved.ok === false) {
+    res.status(resolved.status).json({ error: resolved.error });
+    return;
+  }
+  const { subjectId, subjectName, courseId } = resolved;
+  const qCols = await getQuizSchemaInfo(pool);
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -3165,24 +3201,49 @@ apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'tea
     );
     const totalMarks = Number(qSum.rows[0]?.total_marks || d.question_ids.length);
     const isPublished = d.status === 'published';
+    const descCol = qCols.hasQuizDescription ? 'description' : 'instructions';
+
+    const cols: string[] = ['title', descCol];
+    const vals: unknown[] = [
+      d.title.trim(),
+      d.instructions || 'Read each question carefully. Timer is enforced by the server.',
+    ];
+    if (qCols.hasQuizCourseId) {
+      cols.push('course_id');
+      vals.push(courseId);
+    }
+    if (qCols.hasQuizSubjectId) {
+      cols.push('subject_id');
+      vals.push(subjectId);
+    }
+    if (qCols.hasQuizSubjectName) {
+      cols.push('subject_name');
+      vals.push(subjectName);
+    }
+    cols.push('difficulty', 'duration_minutes');
+    vals.push(d.difficulty, d.duration_minutes);
+    if (qCols.hasQuizTotalQuestions) {
+      cols.push('total_questions');
+      vals.push(d.question_ids.length);
+    }
+    if (qCols.hasQuizTotalMarks) {
+      cols.push('total_marks');
+      vals.push(totalMarks);
+    }
+    if (qCols.hasQuizMaxMarks) {
+      cols.push('max_marks');
+      vals.push(totalMarks);
+    }
+    cols.push('negative_marking', 'negative_marks_per_wrong', 'anonymize_leaderboard', 'status');
+    vals.push(d.negative_marking, d.negative_marks_per_wrong, d.anonymize_leaderboard, d.status);
+    if (qCols.hasQuizIsPublished) {
+      cols.push('is_published');
+      vals.push(isPublished);
+    }
+    const ph = cols.map((c, i) => (c === 'difficulty' ? `$${i + 1}::difficulty_level` : `$${i + 1}`)).join(',');
     const ins = await client.query(
-      `INSERT INTO quizzes (title, description, course_id, subject_id, difficulty, duration_minutes, total_marks, negative_marking, negative_marks_per_wrong, anonymize_leaderboard, is_published, status)
-       VALUES ($1,$2,$3,$4,$5::difficulty_level,$6,$7,$8,$9,$10,$11,$12)
-       RETURNING *`,
-      [
-        d.title.trim(),
-        d.instructions || 'Read each question carefully. Timer is enforced by the server.',
-        d.course_id || null,
-        d.subject_id || null,
-        d.difficulty,
-        d.duration_minutes,
-        totalMarks,
-        d.negative_marking,
-        d.negative_marks_per_wrong,
-        d.anonymize_leaderboard,
-        isPublished,
-        d.status,
-      ]
+      `INSERT INTO quizzes (${cols.join(', ')}) VALUES (${ph}) RETURNING *`,
+      vals
     );
     const quiz = ins.rows[0];
     for (let i = 0; i < d.question_ids.length; i++) {
@@ -3192,10 +3253,27 @@ apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'tea
       await client.query('INSERT INTO quiz_institutes (quiz_id, institute_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [quiz.id, instId]);
     }
     await client.query('COMMIT');
-    await logAuditPg(pool, req.user, 'QUIZ_CREATED', 'quizzes', quiz.id, null, { title: quiz.title, questions: d.question_ids.length });
-    res.status(201).json({ item: quiz });
+    await logAuditPg(pool, req.user, 'QUIZ_CREATED', 'quizzes', quiz.id, null, {
+      title: quiz.title,
+      subject_id: subjectId,
+      course_id: courseId,
+      questions: d.question_ids.length,
+    });
+    res.status(201).json({ item: { ...quiz, subject_id: subjectId, subject_name: subjectName, course_id: courseId } });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
+    const pgErr = err as { code?: string; column?: string; constraint?: string; message?: string };
+    console.error('[EduVista Quizzes] Failed to create quiz:', {
+      code: pgErr?.code,
+      column: pgErr?.column,
+      constraint: pgErr?.constraint,
+      message: pgErr?.message,
+    });
+    const mapped = mapQuizPgError(err);
+    if (mapped) {
+      res.status(mapped.status).json({ error: mapped.error });
+      return;
+    }
     throw err;
   } finally {
     client.release();

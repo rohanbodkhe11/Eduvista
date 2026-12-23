@@ -124,7 +124,7 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
-export function ExamsTestsHub({ institutes, batches, onNotify }: Props) {
+export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify }: Props) {
   const [section, setSection] = useState<ExamsHubSection>('dashboard');
 
   // Dashboard state
@@ -530,6 +530,8 @@ export function ExamsTestsHub({ institutes, batches, onNotify }: Props) {
       {section === 'create' && (
         <CreateExamWizard
           institutes={institutes}
+          courses={courses}
+          subjects={subjects}
           batches={batches}
           onCreated={() => {
             setSection('dashboard');

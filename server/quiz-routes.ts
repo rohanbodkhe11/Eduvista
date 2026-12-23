@@ -5,6 +5,7 @@ import multer from 'multer';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
 import { ensureQuestionBankImportSchema, ensureQuizEngineSchema, getQuizSchemaInfo, type QuestionSchemaInfo } from './quiz-schema.js';
+import { ensureExamsTestsSchema } from './exams-schema.js';
 import {
   computeQuestionFingerprint,
   extractQuizQuestionsDirectlyWithGemini,
@@ -2312,7 +2313,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         return;
       }
       const pool = requirePool();
-      await ensureQuizEngineSchema(pool);
+      await ensureExamsTestsSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
 
       const quizRes = await pool.query('SELECT * FROM quizzes WHERE id = $1', [req.params.quizId]);
@@ -2321,7 +2322,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         res.status(404).json({ error: 'Quiz not found.' });
         return;
       }
-      if (!quiz.is_published && quiz.status !== 'published') {
+      if (!quiz.is_published && quiz.status !== 'published' && quiz.status !== 'live') {
         res.status(403).json({ error: 'This quiz is not currently published.' });
         return;
       }
@@ -2370,29 +2371,73 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         }
       }
 
-      const qRes = await pool.query(
-        `SELECT id, ${qCols.textCol} AS stem, question_type, marks, difficulty
-         FROM questions
-         WHERE quiz_id = $1 AND approval_status != 'rejected'
-         ORDER BY ${qCols.hasQuestionNumber ? 'question_number ASC,' : ''} created_at ASC`,
+      // Resolve linked Central Question Bank questions via exam_questions FIRST (zero duplication!)
+      const refQRes = await pool.query(
+        `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type,
+                COALESCE(eq.marks_override, q.marks) AS marks, q.difficulty, q.has_diagram
+         FROM public.exam_questions eq
+         JOIN public.questions q ON q.id = eq.question_id
+         WHERE eq.exam_id = $1 AND q.approval_status != 'rejected'
+         ORDER BY eq.question_order ASC`,
         [quiz.id]
       );
+      const qRes =
+        refQRes.rows.length > 0
+          ? refQRes
+          : await pool.query(
+              `SELECT id, ${qCols.textCol} AS stem, question_type, marks, difficulty, COALESCE(has_diagram, false) AS has_diagram
+               FROM questions
+               WHERE quiz_id = $1 AND approval_status != 'rejected'
+               ORDER BY ${qCols.hasQuestionNumber ? 'question_number ASC,' : ''} created_at ASC`,
+              [quiz.id]
+            );
       if (qRes.rows.length === 0) {
         res.status(400).json({ error: 'This quiz has no active questions yet.' });
         return;
       }
 
-      const optsRes = await pool.query(
-        `SELECT id, question_id, option_label AS label, option_text AS text
-         FROM question_options
-         WHERE question_id = ANY($1::uuid[])
-         ORDER BY "${qCols.orderCol}" ASC`,
-        [qRes.rows.map((q) => q.id)]
-      );
-      const optsByQ = new Map<string, Array<{ id: string; label: string; text: string }>>();
+      const qIds = qRes.rows.map((q) => q.id);
+      const [optsRes, assetsRes] = await Promise.all([
+        pool.query(
+          `SELECT id, question_id, option_label AS label, option_text AS text
+           FROM question_options
+           WHERE question_id = ANY($1::uuid[])
+           ORDER BY "${qCols.orderCol}" ASC`,
+          [qIds]
+        ),
+        pool.query(
+          `SELECT id, question_id, option_id, caption, asset_type, original_filename
+           FROM public.question_assets
+           WHERE question_id = ANY($1::uuid[])
+           ORDER BY display_order ASC, created_at ASC`,
+          [qIds]
+        ),
+      ]);
+
+      const assetsByQ = new Map<string, Array<{ id: string; url: string; caption?: string | null; asset_type: string }>>();
+      const assetsByOpt = new Map<string, Array<{ id: string; url: string; caption?: string | null }>>();
+      for (const a of assetsRes.rows) {
+        const entry = {
+          id: String(a.id),
+          url: `/api/question-bank/assets/${a.id}`,
+          caption: a.caption || null,
+          asset_type: String(a.asset_type || 'diagram'),
+        };
+        if (a.option_id) {
+          const list = assetsByOpt.get(String(a.option_id)) || [];
+          list.push(entry);
+          assetsByOpt.set(String(a.option_id), list);
+        } else {
+          const list = assetsByQ.get(String(a.question_id)) || [];
+          list.push(entry);
+          assetsByQ.set(String(a.question_id), list);
+        }
+      }
+
+      const optsByQ = new Map<string, Array<{ id: string; label: string; text: string; assets: Array<{ id: string; url: string; caption?: string | null }> }>>();
       for (const o of optsRes.rows) {
         const list = optsByQ.get(o.question_id) || [];
-        list.push({ id: o.id, label: o.label, text: o.text });
+        list.push({ id: o.id, label: o.label, text: o.text, assets: assetsByOpt.get(String(o.id)) || [] });
         optsByQ.set(o.question_id, list);
       }
 
@@ -2465,6 +2510,8 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
             question_type: q.question_type || 'single_mcq',
             difficulty: q.difficulty || 'medium',
             marks: Number(q.marks || 1),
+            has_diagram: Boolean(q.has_diagram || (assetsByQ.get(String(q.id)) || []).length > 0),
+            assets: assetsByQ.get(String(q.id)) || [],
             options: sortedOpts,
           };
         });
@@ -2563,7 +2610,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         return;
       }
       const pool = requirePool();
-      await ensureQuestionBankImportSchema(pool);
+      await ensureExamsTestsSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
 
       const client = await pool.connect();
@@ -2592,16 +2639,36 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
 
         const quizRes = await client.query('SELECT * FROM quizzes WHERE id = $1', [att.quiz_id]);
         const quiz = quizRes.rows[0];
-        const qsRes = await client.query(
-          `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type, q.marks, q.explanation, q.correct_answer_text,
+        // Load referenced Central Question Bank items via exam_questions FIRST (zero duplication!)
+        const refQsRes = await client.query(
+          `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type,
+                  COALESCE(eq.marks_override, q.marks) AS marks,
+                  eq.negative_marks_override,
+                  q.explanation, q.correct_answer_text,
                   q.topic, q.chapter_name,
                   qa.selected_option_ids, qa.text_answer
-           FROM questions q
+           FROM public.exam_questions eq
+           JOIN public.questions q ON q.id = eq.question_id
            LEFT JOIN quiz_answers qa ON qa.attempt_id = $1 AND qa.question_id = q.id
-           WHERE q.quiz_id = $2 AND q.approval_status != 'rejected'
-           ORDER BY ${qCols.hasQuestionNumber ? 'q.question_number ASC,' : ''} q.created_at ASC`,
+           WHERE eq.exam_id = $2 AND q.approval_status != 'rejected'
+           ORDER BY eq.question_order ASC`,
           [att.id, quiz.id]
         );
+        const qsRes =
+          refQsRes.rows.length > 0
+            ? refQsRes
+            : await client.query(
+                `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type, q.marks,
+                        NULL::numeric AS negative_marks_override,
+                        q.explanation, q.correct_answer_text,
+                        q.topic, q.chapter_name,
+                        qa.selected_option_ids, qa.text_answer
+                 FROM questions q
+                 LEFT JOIN quiz_answers qa ON qa.attempt_id = $1 AND qa.question_id = q.id
+                 WHERE q.quiz_id = $2 AND q.approval_status != 'rejected'
+                 ORDER BY ${qCols.hasQuestionNumber ? 'q.question_number ASC,' : ''} q.created_at ASC`,
+                [att.id, quiz.id]
+              );
 
         const qIds = qsRes.rows.map((q) => q.id);
         const [keysRes, optsRes] = await Promise.all([
@@ -2630,6 +2697,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
 
         for (const q of qsRes.rows) {
           const qMarks = Number(q.marks || quiz.marks_per_correct || 1);
+          const qNeg = q.negative_marks_override != null ? Number(q.negative_marks_override) : negMarks;
           maxMarks += qMarks;
           const qType = String(q.question_type || 'single_mcq');
           const selIds: string[] = Array.isArray(q.selected_option_ids) ? q.selected_option_ids.map(String) : [];
@@ -2659,7 +2727,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
                 correctCount++;
               } else {
                 status = 'incorrect';
-                awarded = -negMarks;
+                awarded = -qNeg;
                 incorrectCount++;
               }
             }
@@ -2680,7 +2748,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
                 correctCount++;
               } else {
                 status = 'incorrect';
-                awarded = -negMarks;
+                awarded = -qNeg;
                 incorrectCount++;
               }
             }

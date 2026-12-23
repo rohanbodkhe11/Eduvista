@@ -138,7 +138,7 @@ const NAV_ITEMS: NavItem[] = [
     },
   },
   {
-    id: 'ai-quiz', label: 'AI Quiz Generator', icon: Sparkles, roles: ['superadmin', 'owner', 'teacher'], group: 'Assessment',
+    id: 'ai-quiz', label: 'Exams & Tests', icon: Sparkles, roles: ['superadmin', 'owner', 'teacher'], group: 'Assessment',
     color: {
       iconBg: 'bg-purple-100 dark:bg-purple-500/20', iconText: 'text-purple-600 dark:text-purple-300',
       hover: 'hover:bg-purple-50/80 hover:text-purple-700 dark:hover:bg-purple-500/10 dark:hover:text-purple-200',

@@ -45,7 +45,9 @@ async function applyUpgradeSchema(pool: Pool): Promise<void> {
       ADD COLUMN IF NOT EXISTS profile_photo_path text,
       ADD COLUMN IF NOT EXISTS account_status text NOT NULL DEFAULT 'pending_activation',
       ADD COLUMN IF NOT EXISTS auth_user_id uuid,
-      ADD COLUMN IF NOT EXISTS idempotency_key text;
+      ADD COLUMN IF NOT EXISTS idempotency_key text,
+      ADD COLUMN IF NOT EXISTS is_hidden boolean NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS hidden_at timestamptz;
     CREATE UNIQUE INDEX IF NOT EXISTS students_student_code_uidx
       ON public.students (student_code) WHERE student_code IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS students_idempotency_key_uidx
@@ -81,7 +83,9 @@ async function applyUpgradeSchema(pool: Pool): Promise<void> {
       ADD COLUMN IF NOT EXISTS assigned_classes text[] NOT NULL DEFAULT '{}'::text[],
       ADD COLUMN IF NOT EXISTS account_status text NOT NULL DEFAULT 'pending_activation',
       ADD COLUMN IF NOT EXISTS auth_user_id uuid,
-      ADD COLUMN IF NOT EXISTS idempotency_key text;
+      ADD COLUMN IF NOT EXISTS idempotency_key text,
+      ADD COLUMN IF NOT EXISTS is_hidden boolean NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS hidden_at timestamptz;
     CREATE UNIQUE INDEX IF NOT EXISTS teachers_idempotency_key_uidx
       ON public.teachers (idempotency_key) WHERE idempotency_key IS NOT NULL;`
   );

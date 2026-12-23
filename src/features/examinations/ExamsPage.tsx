@@ -16,6 +16,13 @@ import { apiRequest } from '../../services/api';
 import { formatDuration } from '../../utils/format';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { EduVistaDocumentFooter, EduVistaDocumentHeader } from '../../components/brand/EduVistaBrand';
+import { SecureAssetImage } from '../exams-tests/SecureAssetImage';
+
+interface SafeAsset {
+  id: string;
+  url: string;
+  caption?: string | null;
+}
 
 interface ExamQuestionSafe {
   id: string;
@@ -23,7 +30,8 @@ interface ExamQuestionSafe {
   question_type: string;
   difficulty?: string;
   marks: number;
-  options: Array<{ id: string; label: string; text: string }>;
+  assets?: SafeAsset[];
+  options: Array<{ id: string; label: string; text: string; assets?: SafeAsset[] }>;
 }
 
 interface ActiveAttempt {
@@ -322,6 +330,14 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
             </div>
             <p className="text-base font-medium text-[#101B3D] dark:text-white leading-relaxed whitespace-pre-wrap">{q.stem}</p>
 
+            {q.assets && q.assets.length > 0 && (
+              <div className="flex flex-wrap gap-3">
+                {q.assets.map((a) => (
+                  <SecureAssetImage key={a.id} url={a.url} alt={a.caption || 'Question diagram'} caption={a.caption} />
+                ))}
+              </div>
+            )}
+
             {isTextType ? (
               <div className="space-y-2">
                 <label className="block text-xs font-semibold text-slate-500">
@@ -344,14 +360,28 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
                       key={o.id}
                       type="button"
                       onClick={() => selectOption(q, o.id)}
-                      className={`flex w-full items-center gap-3 rounded-lg border px-4 py-3 text-left text-sm transition ${
+                      className={`flex w-full flex-col items-start gap-2 rounded-lg border px-4 py-3 text-left text-sm transition ${
                         chosen
                           ? 'border-[#2563EB] bg-blue-50 text-blue-900 dark:bg-blue-500/15 dark:text-blue-200 font-medium'
                           : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
                       }`}
                     >
-                      <span className="font-mono text-xs font-bold">{o.label}.</span>
-                      <span>{o.text}</span>
+                      <div className="flex items-center gap-3">
+                        <span className="font-mono text-xs font-bold">{o.label}.</span>
+                        <span>{o.text}</span>
+                      </div>
+                      {o.assets && o.assets.length > 0 && (
+                        <div className="flex flex-wrap gap-2 pl-6" onClick={(e) => e.stopPropagation()}>
+                          {o.assets.map((oa) => (
+                            <SecureAssetImage
+                              key={oa.id}
+                              url={oa.url}
+                              alt={`Option ${o.label} diagram`}
+                              thumbClassName="max-h-28 w-auto object-contain rounded border border-slate-200 bg-white"
+                            />
+                          ))}
+                        </div>
+                      )}
                     </button>
                   );
                 })}

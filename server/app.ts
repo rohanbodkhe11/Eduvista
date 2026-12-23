@@ -26,6 +26,8 @@ import { registerSyllabusRoutes } from './syllabus-routes.js';
 import { ensureUpgradeSchema } from './upgrade-schema.js';
 import { registerProvisioningRoutes } from './provisioning-routes.js';
 import { registerFeeUpgradeRoutes } from './fee-upgrade-routes.js';
+import { registerExamsTestsRoutes } from './exams-tests-routes.js';
+import { ensureExamsTestsSchema } from './exams-schema.js';
 import {
   ALLOWED_MATERIAL_MIMES,
   deleteFromSupabaseStorage,
@@ -1338,6 +1340,22 @@ apiApp.get('/api/students', requireAuth, asyncHandler(async (req, res) => {
     params.push(`%${q}%`);
     conds.push(`(s.full_name ILIKE $${params.length} OR s.admission_number ILIKE $${params.length} OR coalesce(s.phone,'') ILIKE $${params.length})`);
   }
+  const showHidden = String(req.query.showHidden || '') === 'true';
+  await ensureUpgradeSchema(pool).catch(() => {});
+
+  const scopeConds = [...conds];
+  const scopeWhere = scopeConds.length ? `WHERE ${scopeConds.join(' AND ')}` : '';
+  const hiddenCountRes = await pool.query(
+    `SELECT count(distinct s.id)::int AS cnt
+     FROM students s
+     LEFT JOIN enrollments e ON e.student_id = s.id AND e.status = 'active'
+     ${scopeWhere ? `${scopeWhere} AND coalesce(s.is_hidden, false) = true` : 'WHERE coalesce(s.is_hidden, false) = true'}`,
+    params
+  );
+
+  if (!showHidden) {
+    conds.push(`coalesce(s.is_hidden, false) = false`);
+  }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
 
   const totalRes = await pool.query(
@@ -1348,11 +1366,11 @@ apiApp.get('/api/students', requireAuth, asyncHandler(async (req, res) => {
     params
   );
 
-  await ensureUpgradeSchema(pool).catch(() => {});
   params.push(limit, offset);
   const rowsRes = await pool.query(
     `SELECT s.id, s.institute_id, s.admission_number, s.student_code, s.full_name, s.date_of_birth, s.gender,
             coalesce(s.phone, '') AS phone, s.email, s.address, s.target_exam, s.status, s.created_at,
+            coalesce(s.is_hidden, false) AS is_hidden, s.hidden_at,
             s.class_standard, s.roll_number, s.exam_preferences, s.custom_exam_preferences,
             s.subject_preferences, s.account_status, s.previous_school, s.previous_academic_details,
             s.admission_remarks,
@@ -1405,11 +1423,14 @@ apiApp.get('/api/students', requireAuth, asyncHandler(async (req, res) => {
       phone: r.guardian_phone,
     },
     status: r.status,
+    is_hidden: Boolean(r.is_hidden),
+    hidden_at: r.hidden_at || null,
     created_at: r.created_at,
   }));
 
   const total = totalRes.rows[0]?.cnt ?? 0;
-  res.json({ items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
+  const hidden_count = hiddenCountRes.rows[0]?.cnt ?? 0;
+  res.json({ items, total, hidden_count, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
 }));
 
 apiApp.post('/api/students', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
@@ -1528,24 +1549,104 @@ apiApp.patch('/api/students/:id', requireAuth, requireRole('superadmin', 'owner'
   res.json({ item: upd.rows[0] });
 }));
 
+apiApp.patch('/api/students/:id/visibility', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  const parsed = z.object({ is_hidden: z.boolean() }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide is_hidden boolean.' });
+    return;
+  }
+  const pool = requirePool();
+  await ensureUpgradeSchema(pool).catch(() => {});
+  const existing = (await pool.query('SELECT id, institute_id, full_name FROM students WHERE id = $1', [req.params.id])).rows[0];
+  if (!existing) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  if (!canAccessInstitute(req.user!, existing.institute_id)) {
+    res.status(403).json({ error: 'Unauthorized institute access.' });
+    return;
+  }
+  const hidden = parsed.data.is_hidden;
+  await pool.query(
+    `UPDATE students SET is_hidden = $1, hidden_at = CASE WHEN $1 THEN now() ELSE NULL END, updated_at = now() WHERE id = $2`,
+    [hidden, req.params.id]
+  );
+  await logAuditPg(pool, req.user, hidden ? 'STUDENT_HIDDEN' : 'STUDENT_UNHIDDEN', 'students', req.params.id, existing.institute_id, {
+    full_name: existing.full_name,
+  });
+  res.json({ ok: true, is_hidden: hidden });
+}));
+
 apiApp.delete('/api/students/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   if (!isValidUuid(req.params.id)) {
     res.status(400).json({ error: 'Invalid student ID.' });
     return;
   }
+  const permanent = String(req.query.permanent || '') === 'true';
   const pool = requirePool();
-  const existing = await pool.query('SELECT id, institute_id FROM students WHERE id = $1', [req.params.id]);
-  if (!existing.rows[0]) {
+  await ensureUpgradeSchema(pool).catch(() => {});
+  const existing = (await pool.query('SELECT id, institute_id, full_name, admission_number FROM students WHERE id = $1', [req.params.id])).rows[0];
+  if (!existing) {
     res.status(404).json({ error: 'Student not found.' });
     return;
   }
-  if (!canAccessInstitute(req.user!, existing.rows[0].institute_id)) {
+  if (!canAccessInstitute(req.user!, existing.institute_id)) {
     res.status(403).json({ error: 'Unauthorized institute access.' });
     return;
   }
-  await pool.query(`UPDATE students SET status = 'inactive', updated_at = now() WHERE id = $1`, [req.params.id]);
-  await logAuditPg(pool, req.user, 'STUDENT_DEACTIVATED', 'students', req.params.id, existing.rows[0].institute_id);
-  res.json({ ok: true });
+
+  if (!permanent) {
+    await pool.query(`UPDATE students SET status = 'inactive', updated_at = now() WHERE id = $1`, [req.params.id]);
+    await logAuditPg(pool, req.user, 'STUDENT_DEACTIVATED', 'students', req.params.id, existing.institute_id);
+    res.json({ ok: true });
+    return;
+  }
+
+  // Guard financial records: do not permanently delete students with payments or receipts
+  const txCount = Number((await pool.query(`SELECT count(*)::int AS cnt FROM fee_transactions WHERE student_id = $1`, [req.params.id])).rows[0]?.cnt || 0);
+  const rcCount = Number((await pool.query(`SELECT count(*)::int AS cnt FROM receipts WHERE student_id = $1`, [req.params.id])).rows[0]?.cnt || 0);
+  if (txCount > 0 || rcCount > 0) {
+    res.status(409).json({
+      error: 'This student has recorded fee payments or receipts and cannot be permanently deleted. Use Hide to remove them from the active list while keeping financial records intact.',
+    });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const accRows = await client.query(`SELECT id FROM app_accounts WHERE student_id = $1`, [req.params.id]);
+    const accIds = accRows.rows.map((r) => r.id);
+    if (accIds.length > 0) {
+      await client.query(`DELETE FROM app_sessions WHERE account_id = ANY($1::uuid[])`, [accIds]);
+      await client.query(`DELETE FROM account_activation_tokens WHERE account_id = ANY($1::uuid[])`, [accIds]);
+      await client.query(`DELETE FROM app_accounts WHERE id = ANY($1::uuid[])`, [accIds]);
+    }
+    await client.query(`DELETE FROM students WHERE id = $1`, [req.params.id]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    const pgCode = (err as { code?: string })?.code;
+    if (pgCode === '23503') {
+      res.status(409).json({
+        error: 'This student is linked to historical academic or financial records and cannot be permanently deleted. Use Hide instead to keep history intact.',
+      });
+      return;
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await logAuditPg(pool, req.user, 'STUDENT_DELETED', 'students', req.params.id, existing.institute_id, {
+    full_name: existing.full_name,
+    admission_number: existing.admission_number,
+  });
+  res.json({ ok: true, deleted: true });
 }));
 
 // ---------------------------------------------------------------------------
@@ -1554,6 +1655,7 @@ apiApp.delete('/api/students/:id', requireAuth, requireRole('superadmin', 'owner
 apiApp.get('/api/teachers', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   const user = req.user!;
+  const showHidden = String(req.query.showHidden || '') === 'true';
   const instFilter = typeof req.query.instituteId === 'string' && req.query.instituteId !== 'all' ? req.query.instituteId : null;
   if (instFilter) {
     if (!isValidUuid(instFilter)) {
@@ -1568,16 +1670,19 @@ apiApp.get('/api/teachers', requireAuth, requireRole('superadmin', 'owner', 'tea
   await ensureUpgradeSchema(pool).catch(() => {});
   const rows = await pool.query(
     `SELECT t.*,
+            coalesce(t.is_hidden, false) AS is_hidden,
             coalesce((SELECT array_agg(distinct ta.institute_id) FROM teacher_assignments ta WHERE ta.teacher_id = t.id AND ta.is_active = true), '{}') AS institute_ids,
             coalesce((SELECT array_agg(distinct tba.batch_id) FROM teacher_batch_assignments tba WHERE tba.teacher_id = t.id), '{}') AS batch_ids,
             (SELECT id FROM app_accounts WHERE teacher_id = t.id LIMIT 1) AS account_id
      FROM teachers t
      ORDER BY t.full_name`
   );
-  let items = rows.rows.map((r) => ({
+  let scoped = rows.rows.map((r) => ({
     id: r.id,
     account_id: r.account_id || null,
     account_status: r.account_status || 'pending_activation',
+    is_hidden: Boolean(r.is_hidden),
+    hidden_at: r.hidden_at || null,
     employee_code: r.employee_code,
     full_name: r.full_name,
     email: r.email,
@@ -1601,11 +1706,135 @@ apiApp.get('/api/teachers', requireAuth, requireRole('superadmin', 'owner', 'tea
     can_publish_marks: false,
   }));
   if (instFilter) {
-    items = items.filter((t) => t.institute_ids.includes(instFilter));
+    scoped = scoped.filter((t) => t.institute_ids.includes(instFilter));
   } else if (user.role !== 'superadmin') {
-    items = items.filter((t) => t.institute_ids.some((id: string) => user.institute_ids.includes(id)));
+    scoped = scoped.filter((t) => t.institute_ids.some((id: string) => user.institute_ids.includes(id)));
   }
-  res.json({ items });
+  const hidden_count = scoped.filter((t) => t.is_hidden).length;
+  const items = showHidden ? scoped : scoped.filter((t) => !t.is_hidden);
+  res.json({ items, hidden_count });
+}));
+
+apiApp.patch('/api/teachers/:id/visibility', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid staff ID.' });
+    return;
+  }
+  const parsed = z.object({ is_hidden: z.boolean() }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide is_hidden boolean.' });
+    return;
+  }
+  const pool = requirePool();
+  await ensureUpgradeSchema(pool).catch(() => {});
+  const existing = (
+    await pool.query(
+      `SELECT t.id, t.full_name,
+              coalesce((SELECT array_agg(distinct ta.institute_id) FROM teacher_assignments ta WHERE ta.teacher_id = t.id), '{}') AS institute_ids
+       FROM teachers t WHERE t.id = $1`,
+      [req.params.id]
+    )
+  ).rows[0];
+  if (!existing) {
+    res.status(404).json({ error: 'Staff member not found.' });
+    return;
+  }
+  const instIds: string[] = Array.isArray(existing.institute_ids) ? existing.institute_ids : [];
+  if (req.user!.role !== 'superadmin' && instIds.length > 0 && !instIds.some((id) => canAccessInstitute(req.user!, id))) {
+    res.status(403).json({ error: 'Unauthorized institute access.' });
+    return;
+  }
+  const hidden = parsed.data.is_hidden;
+  await pool.query(
+    `UPDATE teachers SET is_hidden = $1, hidden_at = CASE WHEN $1 THEN now() ELSE NULL END, updated_at = now() WHERE id = $2`,
+    [hidden, req.params.id]
+  );
+  await logAuditPg(pool, req.user, hidden ? 'TEACHER_HIDDEN' : 'TEACHER_UNHIDDEN', 'teachers', req.params.id, instIds[0] || null, {
+    full_name: existing.full_name,
+  });
+  res.json({ ok: true, is_hidden: hidden });
+}));
+
+apiApp.delete('/api/teachers/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid staff ID.' });
+    return;
+  }
+  const pool = requirePool();
+  await ensureUpgradeSchema(pool).catch(() => {});
+  const existing = (
+    await pool.query(
+      `SELECT t.id, t.full_name, t.employee_code,
+              coalesce((SELECT array_agg(distinct ta.institute_id) FROM teacher_assignments ta WHERE ta.teacher_id = t.id), '{}') AS institute_ids
+       FROM teachers t WHERE t.id = $1`,
+      [req.params.id]
+    )
+  ).rows[0];
+  if (!existing) {
+    res.status(404).json({ error: 'Staff member not found.' });
+    return;
+  }
+  const instIds: string[] = Array.isArray(existing.institute_ids) ? existing.institute_ids : [];
+  if (req.user!.role !== 'superadmin' && instIds.length > 0 && !instIds.some((id) => canAccessInstitute(req.user!, id))) {
+    res.status(403).json({ error: 'Unauthorized institute access.' });
+    return;
+  }
+
+  // Guard payroll history if tables exist
+  const payrollTbl = (await pool.query(`SELECT to_regclass('public.teacher_payroll') AS tbl`)).rows[0]?.tbl;
+  if (payrollTbl) {
+    const cnt = Number((await pool.query(`SELECT count(*)::int AS cnt FROM public.teacher_payroll WHERE teacher_id = $1`, [req.params.id])).rows[0]?.cnt || 0);
+    if (cnt > 0) {
+      res.status(409).json({
+        error: 'This staff member has recorded payroll payments and cannot be permanently deleted. Use Hide to remove them from the active directory while preserving payroll records.',
+      });
+      return;
+    }
+  }
+  const chapTbl = (await pool.query(`SELECT to_regclass('public.staff_chapter_payments') AS tbl`)).rows[0]?.tbl;
+  if (chapTbl) {
+    const cnt = Number((await pool.query(`SELECT count(*)::int AS cnt FROM public.staff_chapter_payments WHERE teacher_id = $1`, [req.params.id])).rows[0]?.cnt || 0);
+    if (cnt > 0) {
+      res.status(409).json({
+        error: 'This staff member has recorded chapter payments and cannot be permanently deleted. Use Hide instead to keep payment history intact.',
+      });
+      return;
+    }
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const accRows = await client.query(`SELECT id FROM app_accounts WHERE teacher_id = $1`, [req.params.id]);
+    const accIds = accRows.rows.map((r) => r.id);
+    if (accIds.length > 0) {
+      await client.query(`DELETE FROM app_sessions WHERE account_id = ANY($1::uuid[])`, [accIds]);
+      await client.query(`DELETE FROM account_activation_tokens WHERE account_id = ANY($1::uuid[])`, [accIds]);
+      await client.query(`DELETE FROM app_accounts WHERE id = ANY($1::uuid[])`, [accIds]);
+    }
+    await client.query(`DELETE FROM teacher_batch_assignments WHERE teacher_id = $1`, [req.params.id]);
+    await client.query(`DELETE FROM teacher_assignments WHERE teacher_id = $1`, [req.params.id]);
+    await client.query(`DELETE FROM teachers WHERE id = $1`, [req.params.id]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    const pgCode = (err as { code?: string })?.code;
+    if (pgCode === '23503') {
+      res.status(409).json({
+        error: 'This staff member is linked to historical payroll, attendance, or academic records and cannot be permanently deleted. Use Hide instead.',
+      });
+      return;
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await logAuditPg(pool, req.user, 'TEACHER_DELETED', 'teachers', req.params.id, instIds[0] || null, {
+    full_name: existing.full_name,
+    employee_code: existing.employee_code,
+  });
+  res.json({ ok: true, deleted: true });
 }));
 
 apiApp.post('/api/teachers', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
@@ -2848,15 +3077,18 @@ apiApp.delete('/api/questions/:id', requireAuth, requireRole('superadmin', 'owne
 
 apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (req, res) => {
   const pool = requirePool();
-  await ensureQuizEngineSchema(pool);
+  await ensureExamsTestsSchema(pool);
   const studentId = req.user?.student_id || null;
   const rows = await pool.query(
     `SELECT q.*,
-            (SELECT count(*)::int FROM questions qs WHERE qs.quiz_id = q.id AND qs.approval_status != 'rejected') AS total_questions,
+            GREATEST(
+              (SELECT count(*)::int FROM public.exam_questions eq WHERE eq.exam_id = q.id),
+              (SELECT count(*)::int FROM questions qs WHERE qs.quiz_id = q.id AND qs.approval_status != 'rejected')
+            ) AS total_questions,
             coalesce((SELECT array_agg(qi.institute_id) FROM quiz_institutes qi WHERE qi.quiz_id = q.id), '{}') AS institute_ids,
             ${studentId ? `(SELECT count(*)::int FROM quiz_attempts qa WHERE qa.quiz_id = q.id AND qa.student_id = $1 AND qa.status IN ('submitted','evaluated','expired'))` : '0'} AS attempts_used,
             ${studentId ? `exists(SELECT 1 FROM quiz_attempts qa WHERE qa.quiz_id = q.id AND qa.student_id = $1 AND qa.status = 'in_progress')` : 'false'} AS has_in_progress
-     FROM quizzes q ORDER BY q.created_at DESC`,
+     FROM quizzes q WHERE COALESCE(q.is_archived, false) = false ORDER BY q.created_at DESC`,
     studentId ? [studentId] : []
   );
   res.json({
@@ -3011,6 +3243,17 @@ registerQuestionBankRoutes(apiApp, {
   asyncHandler,
 });
 
+registerExamsTestsRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+  writeAudit: (pool, req, action, entity, entityId, details) =>
+    logAuditPg(pool, req.user, action, entity, entityId, req.user?.institute_ids?.[0] || null, details || {}),
+});
+
 apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (req, res) => {
   if (!isValidUuid(req.params.quizId)) {
     res.status(400).json({ error: 'Invalid examination ID.' });
@@ -3034,7 +3277,8 @@ apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (re
 
   const rows = instId
     ? await pool.query(
-        `SELECT r.marks_obtained, r.max_marks, r.percentage, r.time_taken_seconds,
+        `SELECT DENSE_RANK() OVER (ORDER BY r.marks_obtained DESC, r.time_taken_seconds ASC)::int AS rank,
+                r.marks_obtained, r.max_marks, r.percentage, r.time_taken_seconds,
                 s.full_name AS display_name, i.name AS institute_name
          FROM quiz_results r
          JOIN students s ON s.id = r.student_id
@@ -3044,7 +3288,8 @@ apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (re
         [req.params.quizId, instId]
       )
     : await pool.query(
-        `SELECT r.marks_obtained, r.max_marks, r.percentage, r.time_taken_seconds,
+        `SELECT DENSE_RANK() OVER (ORDER BY r.marks_obtained DESC, r.time_taken_seconds ASC)::int AS rank,
+                r.marks_obtained, r.max_marks, r.percentage, r.time_taken_seconds,
                 s.full_name AS display_name, i.name AS institute_name
          FROM quiz_results r
          JOIN students s ON s.id = r.student_id
@@ -3055,7 +3300,7 @@ apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (re
       );
   res.json({
     items: rows.rows.map((r, i) => ({
-      rank: i + 1,
+      rank: Number(r.rank),
       display_name: anonymize ? `Student #${i + 1}` : r.display_name,
       institute_name: r.institute_name,
       marks_obtained: Number(r.marks_obtained),

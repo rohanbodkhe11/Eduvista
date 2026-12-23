@@ -130,6 +130,8 @@ export interface Teacher {
   institute_ids: string[];
   batch_ids: string[];
   employment_status: AccountStatus;
+  is_hidden?: boolean;
+  hidden_at?: string | null;
   can_upload_materials: boolean;
   can_create_quizzes: boolean;
   can_publish_marks: boolean;
@@ -147,6 +149,8 @@ export interface Student {
   user_id?: string | null;
   account_id?: string | null;
   account_status?: string;
+  is_hidden?: boolean;
+  hidden_at?: string | null;
   student_code?: string | null;
   institute_id: string;
   admission_number: string;

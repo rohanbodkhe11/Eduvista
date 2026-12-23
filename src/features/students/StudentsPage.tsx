@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Download, MessageSquare, X, Search, GraduationCap, Printer, Mail, ShieldOff, RotateCcw, CheckCircle2, AlertTriangle, KeyRound, Copy, Link2 } from 'lucide-react';
+import { Plus, Download, MessageSquare, X, Search, GraduationCap, Printer, Mail, ShieldOff, RotateCcw, CheckCircle2, AlertTriangle, KeyRound, Copy, Link2, Eye, EyeOff, Trash2 } from 'lucide-react';
 import type { AppRole, Batch, Course, Institute, Student } from '../../types/erp';
 import { apiFetchBlob, apiRequest } from '../../services/api';
 import { buildWhatsAppLink, formatDate } from '../../utils/format';
@@ -42,6 +42,11 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
   const [activating, setActivating] = useState(false);
   const [generatedLink, setGeneratedLink] = useState<string | null>(null);
   const [activateFeedback, setActivateFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showHidden, setShowHidden] = useState(false);
+  const [hiddenCount, setHiddenCount] = useState(0);
+  const [deleteTarget, setDeleteTarget] = useState<Student | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Full admission form
   const [formInst, setFormInst] = useState('');
@@ -78,11 +83,12 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
     setLoading(true);
     try {
       const q = encodeURIComponent(search || globalSearch);
-      const res = await apiRequest<{ items: Student[]; total: number }>(
-        `/api/students?instituteId=${selectedInstituteId}&courseId=${courseFilter}&search=${q}&page=${page}&limit=10`
+      const res = await apiRequest<{ items: Student[]; total: number; hidden_count?: number }>(
+        `/api/students?instituteId=${selectedInstituteId}&courseId=${courseFilter}&search=${q}&page=${page}&limit=10&showHidden=${showHidden ? 'true' : 'false'}`
       );
       setStudents(res.items);
       setTotal(res.total);
+      setHiddenCount(Number(res.hidden_count || 0));
     } finally {
       setLoading(false);
     }
@@ -90,7 +96,36 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
 
   useEffect(() => {
     load();
-  }, [selectedInstituteId, courseFilter, search, globalSearch, page]);
+  }, [selectedInstituteId, courseFilter, search, globalSearch, page, showHidden]);
+
+  const handleToggleVisibility = async (student: Student, hide: boolean) => {
+    try {
+      await apiRequest(`/api/students/${student.id}/visibility`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_hidden: hide }),
+      });
+      onNotify(hide ? `${student.full_name} hidden from the active list.` : `${student.full_name} restored to the active list.`);
+      load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to update visibility.');
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await apiRequest(`/api/students/${deleteTarget.id}?permanent=true`, { method: 'DELETE' });
+      onNotify(`Permanently deleted ${deleteTarget.full_name}.`);
+      setDeleteTarget(null);
+      load();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Unable to delete student.');
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   useEffect(() => {
     if (!formInst && institutes[0]) setFormInst(institutes[0].id);
@@ -381,6 +416,20 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
             <option key={c.id} value={c.id}>{c.name}</option>
           ))}
         </select>
+        {canManage && (
+          <button
+            type="button"
+            onClick={() => { setShowHidden((v) => !v); setPage(1); }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold whitespace-nowrap transition ${
+              showHidden
+                ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] dark:bg-blue-950/40 dark:text-blue-300'
+                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            {showHidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            {showHidden ? 'Showing Hidden' : `Show Hidden${hiddenCount > 0 ? ` (${hiddenCount})` : ''}`}
+          </button>
+        )}
       </div>
 
       {/* Table */}
@@ -414,13 +463,20 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
                 </tr>
               ) : (
                 students.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <tr key={s.id} className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${s.is_hidden ? 'opacity-65 bg-slate-50/70 dark:bg-slate-800/20' : ''}`}>
                     <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
                       <div>{s.admission_number}</div>
                       {s.student_code && <div className="text-[11px] text-slate-400">{s.student_code}</div>}
                     </td>
                     <td className="px-4 py-3">
-                      <div className="font-medium text-slate-900 dark:text-white">{s.full_name}</div>
+                      <div className="font-medium text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
+                        <span>{s.full_name}</span>
+                        {s.is_hidden && (
+                          <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-700 dark:bg-slate-700 dark:text-slate-200">
+                            Hidden
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11px] text-slate-500">{s.email || s.phone}</div>
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
@@ -472,6 +528,22 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
                       {canManage && s.account_id && s.account_status === 'revoked' && (
                         <button type="button" onClick={() => handleAccountAction(s, 'restore')} title="Restore access" className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 hover:underline">
                           <RotateCcw className="h-3.5 w-3.5" /> Restore
+                        </button>
+                      )}
+                      {canManage && (
+                        s.is_hidden ? (
+                          <button type="button" onClick={() => handleToggleVisibility(s, false)} title="Unhide student" className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline">
+                            <Eye className="h-3.5 w-3.5" /> Unhide
+                          </button>
+                        ) : (
+                          <button type="button" onClick={() => handleToggleVisibility(s, true)} title="Hide student from active list" className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:underline">
+                            <EyeOff className="h-3.5 w-3.5" /> Hide
+                          </button>
+                        )
+                      )}
+                      {canManage && (
+                        <button type="button" onClick={() => { setDeleteTarget(s); setDeleteError(null); }} title="Delete student" className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 hover:underline">
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       )}
                       <a
@@ -836,6 +908,54 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {/* Delete Student Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="font-display text-base font-bold text-rose-600 flex items-center gap-2">
+                <Trash2 className="h-4 w-4" />
+                Delete or Hide Student
+              </h3>
+              <button type="button" onClick={() => setDeleteTarget(null)} className="text-slate-400 hover:text-slate-600">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Are you sure you want to permanently delete <strong>{deleteTarget.full_name}</strong> ({deleteTarget.admission_number})? This removes their student profile and linked login account. Students with fee payments or receipts cannot be permanently deleted — choose <strong>Hide Instead</strong> to keep financial records safe.
+            </p>
+            {deleteError && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                {deleteError}
+              </div>
+            )}
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button type="button" onClick={() => setDeleteTarget(null)} className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold">
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = deleteTarget;
+                  setDeleteTarget(null);
+                  await handleToggleVisibility(target, true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-100 dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700"
+              >
+                <EyeOff className="h-3.5 w-3.5" /> Hide Instead
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> {deleting ? 'Deleting...' : 'Delete Permanently'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

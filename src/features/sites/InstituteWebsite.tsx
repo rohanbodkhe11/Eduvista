@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Phone,
   Mail,
@@ -145,8 +145,13 @@ export function InstituteWebsite({
   const [heroPaused, setHeroPaused] = useState(false);
   const [heroImgFailed, setHeroImgFailed] = useState<Record<number, boolean>>({});
   const [lightboxState, setLightboxState] = useState<{ items: SitePhotoItem[]; index: number } | null>(null);
+  const [mobileHeaderHeight, setMobileHeaderHeight] = useState<number>(0);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const savedScrollYRef = useRef<number>(0);
+  const skipScrollRestoreRef = useRef<boolean>(false);
+  const isScrollLockedRef = useRef<boolean>(false);
 
   const cachedInitial = siteDataCache.get(slug) || null;
   const [siteData, setSiteData] = useState<PublicSiteData | null>(cachedInitial);
@@ -154,20 +159,102 @@ export function InstituteWebsite({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const useLocalLinks = !isOnVercelSubdomain();
+  const isScrollLocked = mobileMenuOpen || Boolean(lightboxState) || Boolean(modalCourseId);
 
   useEffect(() => {
     setActivePage(initialPage);
   }, [initialPage, slug]);
 
-  // Prevent background scrolling when mobile menu, lightbox, or syllabus modal is open
-  useEffect(() => {
-    if (!mobileMenuOpen && !lightboxState && !modalCourseId) return;
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prev;
+  // Measure actual header height dynamically (prevents hardcoded offsets at 320px–430px)
+  useLayoutEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      const next = Math.round(el.getBoundingClientRect().height);
+      setMobileHeaderHeight((prev) => (prev === next ? prev : next));
     };
-  }, [mobileMenuOpen, lightboxState, modalCourseId]);
+    updateHeight();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', updateHeight);
+      return () => window.removeEventListener('resize', updateHeight);
+    }
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Automatically close the mobile menu when switching to desktop breakpoint
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) setMobileMenuOpen(false);
+    };
+    if (mq.matches) setMobileMenuOpen(false);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // Robust mobile & desktop body scroll lock with exact scroll-position restoration.
+  // Uses useLayoutEffect so locking/unlocking and scroll restoration happen before paint (no flicker).
+  useLayoutEffect(() => {
+    if (!isScrollLocked) return;
+
+    const body = document.body;
+    const html = document.documentElement;
+    const scrollY = window.scrollY;
+    savedScrollYRef.current = scrollY;
+    isScrollLockedRef.current = true;
+
+    const prevBodyStyle = {
+      position: body.style.position,
+      top: body.style.top,
+      left: body.style.left,
+      right: body.style.right,
+      width: body.style.width,
+      overflow: body.style.overflow,
+      paddingRight: body.style.paddingRight,
+    };
+    const prevOverscroll = html.style.overscrollBehavior;
+
+    // Compensate for classic scrollbar width on desktop to prevent layout shift
+    const scrollbarWidth = window.innerWidth - html.clientWidth;
+    if (scrollbarWidth > 0) {
+      body.style.paddingRight = `${scrollbarWidth}px`;
+    }
+
+    body.style.position = 'fixed';
+    body.style.top = `-${scrollY}px`;
+    body.style.left = '0';
+    body.style.right = '0';
+    body.style.width = '100%';
+    body.style.overflow = 'hidden';
+    html.style.overscrollBehavior = 'none';
+
+    return () => {
+      isScrollLockedRef.current = false;
+
+      body.style.position = prevBodyStyle.position;
+      body.style.top = prevBodyStyle.top;
+      body.style.left = prevBodyStyle.left;
+      body.style.right = prevBodyStyle.right;
+      body.style.width = prevBodyStyle.width;
+      body.style.overflow = prevBodyStyle.overflow;
+      body.style.paddingRight = prevBodyStyle.paddingRight;
+      html.style.overscrollBehavior = prevOverscroll;
+
+      const targetTop = skipScrollRestoreRef.current ? 0 : savedScrollYRef.current;
+      skipScrollRestoreRef.current = false;
+
+      // Override global `scroll-behavior: smooth` momentarily so restoration never animates/glitches
+      const prevScrollBehavior = html.style.scrollBehavior;
+      html.style.scrollBehavior = 'auto';
+      window.scrollTo(0, targetTop);
+      requestAnimationFrame(() => {
+        html.style.scrollBehavior = prevScrollBehavior;
+      });
+    };
+  }, [isScrollLocked]);
 
   // Keyboard Escape handling for mobile drawer, search popover, and syllabus modal
   useEffect(() => {
@@ -232,15 +319,25 @@ export function InstituteWebsite({
   }, [slug]);
 
   useEffect(() => {
-    const onScroll = () => setShowScrollTop(window.scrollY > 360);
+    const onScroll = () => {
+      if (isScrollLockedRef.current) return;
+      setShowScrollTop(window.scrollY > 360);
+    };
     window.addEventListener('scroll', onScroll, { passive: true });
+    onScroll();
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
   const navigatePage = (page: SitePage, enquiryCourse?: string) => {
+    const wasLocked = isScrollLockedRef.current;
+    if (wasLocked) {
+      skipScrollRestoreRef.current = true;
+    }
     setActivePage(page);
     setMobileMenuOpen(false);
+    setModalCourseId(null);
     setSearchOpen(false);
+    setShowScrollTop(false);
     if (enquiryCourse) setSelectedEnquiryCourse(enquiryCourse);
     if (typeof window !== 'undefined') {
       const target = isOnVercelSubdomain()
@@ -251,11 +348,16 @@ export function InstituteWebsite({
         ? `/${slug}`
         : `/${slug}/${page}`;
       window.history.pushState({}, '', target);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (!wasLocked) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
     }
   };
 
   const handlePortalLogin = () => {
+    if (isScrollLockedRef.current) {
+      skipScrollRestoreRef.current = true;
+    }
     setMobileMenuOpen(false);
     if (isOnVercelSubdomain()) {
       window.location.href = MAIN_PORTAL_URL;
@@ -383,7 +485,10 @@ export function InstituteWebsite({
       {/* 3-TIER INSTITUTIONAL HEADER (Matches Sahyadri Reference Layout)    */}
       {/* 1) Top Utility Bar -> 2) Branding Header -> 3) Navy Nav Bar        */}
       {/* ------------------------------------------------------------------ */}
-      <header className="no-print sticky top-0 lg:static z-50 w-full bg-white shadow-[0_2px_10px_rgba(16,42,107,0.06)]">
+      <header
+        ref={headerRef}
+        className="no-print fixed top-0 inset-x-0 lg:static z-50 w-full bg-white shadow-[0_2px_10px_rgba(16,42,107,0.06)]"
+      >
         {/* TIER 1: Top Utility Bar */}
         <div className="w-full bg-[#102A6B] lg:bg-white">
           <div className="max-w-[1440px] mx-auto flex items-center justify-end">
@@ -562,19 +667,34 @@ export function InstituteWebsite({
           </div>
         </div>
 
-        {/* Mobile Slide-In Navigation Panel (keeps full institute name visible above) */}
-        {mobileMenuOpen && (
-          <>
-            <div
-              className="lg:hidden fixed inset-x-0 bottom-0 top-[96px] bg-[#0B1430]/45 backdrop-blur-[2px] z-40"
-              onClick={() => setMobileMenuOpen(false)}
-              aria-hidden="true"
-            />
-            <nav
-              id="mobile-site-menu"
-              aria-label="Mobile navigation"
-              className="lg:hidden relative z-50 clay-drawer-enter bg-[#EEF3FA] border-t border-white/80 max-h-[calc(100dvh-100px)] overflow-y-auto px-4 pt-3 pb-6 shadow-2xl space-y-4"
-            >
+      </header>
+
+      {/* Dynamic spacer matching fixed mobile header height so page content never jumps or overlaps */}
+      <div
+        className="no-print lg:hidden w-full shrink-0"
+        style={mobileHeaderHeight > 0 ? { height: `${mobileHeaderHeight}px` } : undefined}
+        aria-hidden="true"
+      />
+
+      {/* Mobile Menu Backdrop & Fixed Drawer rendered OUTSIDE <header> so header height never changes */}
+      {mobileMenuOpen && (
+        <>
+          <div
+            className="no-print lg:hidden fixed inset-x-0 bottom-0 bg-[#0B1430]/45 backdrop-blur-[2px] z-[45] touch-none"
+            style={{ top: `${mobileHeaderHeight}px` }}
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <nav
+            id="mobile-site-menu"
+            aria-label="Mobile navigation"
+            className="no-print lg:hidden fixed inset-x-0 z-[48] clay-drawer-enter bg-[#EEF3FA] border-t border-white/80 overflow-y-auto overscroll-contain px-4 pt-3 pb-6 shadow-2xl space-y-4"
+            style={{
+              top: `${mobileHeaderHeight}px`,
+              maxHeight: `calc(100dvh - ${mobileHeaderHeight}px)`,
+              WebkitOverflowScrolling: 'touch',
+            }}
+          >
               {/* Mobile Search */}
               <div className="relative">
                 <Search className="h-4 w-4 text-[#465572] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -721,6 +841,7 @@ export function InstituteWebsite({
                       key={s}
                       type="button"
                       onClick={() => {
+                        skipScrollRestoreRef.current = true;
                         setMobileMenuOpen(false);
                         onSwitchSite(s);
                       }}
@@ -733,10 +854,9 @@ export function InstituteWebsite({
                   ))}
                 </div>
               </div>
-            </nav>
-          </>
-        )}
-      </header>
+          </nav>
+        </>
+      )}
 
       {/* TIER 3: Full-Width Solid Royal Navy Navigation Bar (Desktop, Sticky) */}
       <nav
@@ -1890,7 +2010,7 @@ export function InstituteWebsite({
           role="dialog"
           aria-modal="true"
           aria-label={`${modalCourse.name} Syllabus and Batches`}
-          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#0B1430]/55 backdrop-blur-xs p-2.5 sm:p-5 overflow-y-auto"
+          className="no-print fixed inset-0 z-[60] flex items-center justify-center bg-[#0B1430]/55 backdrop-blur-xs p-2.5 sm:p-5 overflow-y-auto"
           onClick={() => setModalCourseId(null)}
         >
           <div

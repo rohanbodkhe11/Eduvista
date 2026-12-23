@@ -971,11 +971,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-300">
-            {result.is_timed && (
-              <span className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 dark:bg-blue-500/15 px-3 py-1.5 font-medium text-blue-700 dark:text-blue-300">
-                <Timer className="h-3.5 w-3.5" /> Time Taken: {formatDuration(result.time_taken_seconds)}
-              </span>
-            )}
+            <span className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 dark:bg-blue-500/15 px-3 py-1.5 font-medium text-blue-700 dark:text-blue-300">
+              <Timer className="h-3.5 w-3.5" /> Time Taken: {formatDuration(result.time_taken_seconds)}
+            </span>
             {result.negative_marking_enabled && result.negative_marks_per_wrong > 0 && (
               <span className="rounded-lg bg-amber-50 dark:bg-amber-500/15 px-3 py-1.5 font-medium text-amber-700 dark:text-amber-300">
                 Negative marking applied: -{result.negative_marks_per_wrong} per wrong answer

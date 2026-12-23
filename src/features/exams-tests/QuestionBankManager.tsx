@@ -12,15 +12,19 @@ import {
   Image as ImageIcon,
   Loader2,
   Plus,
+  Rocket,
   Search,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import type { Batch, Course, Institute } from '../../types/erp';
+import { useAuth } from '../../app/AuthContext';
 import { apiRequest } from '../../services/api';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { QUESTION_TYPE_LABELS } from '../ai-quiz/types';
 import { SecureAssetImage } from './SecureAssetImage';
+import { BulkPublishChapterwiseModal } from './BulkPublishChapterwiseModal';
 
 export interface QuestionAssetDTO {
   id: string;
@@ -80,6 +84,9 @@ interface BankSummary {
 
 interface Props {
   onNotify: (msg: string) => void;
+  institutes?: Institute[];
+  courses?: Course[];
+  batches?: Batch[];
 }
 
 const QUESTION_TYPES = [
@@ -92,7 +99,11 @@ const QUESTION_TYPES = [
   'descriptive',
 ] as const;
 
-export function QuestionBankManager({ onNotify }: Props) {
+export function QuestionBankManager({ onNotify, institutes = [], courses = [], batches = [] }: Props) {
+  const { user } = useAuth();
+  const canBulkPublish = user?.role === 'superadmin' || user?.role === 'owner' || user?.role === 'teacher';
+  const [bulkPublishOpen, setBulkPublishOpen] = useState(false);
+
   const [summary, setSummary] = useState<BankSummary | null>(null);
   const [items, setItems] = useState<CentralBankQuestion[]>([]);
   const [total, setTotal] = useState(0);
@@ -453,6 +464,15 @@ export function QuestionBankManager({ onNotify }: Props) {
               <Archive className="h-3.5 w-3.5" />
               {showArchived ? 'Showing Archived' : `Show Archived (${summary?.archived_questions ?? 0})`}
             </button>
+            {canBulkPublish && (
+              <button
+                type="button"
+                onClick={() => setBulkPublishOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-95"
+              >
+                <Rocket className="h-3.5 w-3.5" /> Publish All MCQs Chapterwise
+              </button>
+            )}
             <button
               type="button"
               onClick={openCreate}
@@ -896,6 +916,32 @@ export function QuestionBankManager({ onNotify }: Props) {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Bulk Publish All Chapterwise MCQs Modal */}
+      {canBulkPublish && (
+        <BulkPublishChapterwiseModal
+          open={bulkPublishOpen}
+          onClose={() => setBulkPublishOpen(false)}
+          institutes={institutes}
+          courses={courses}
+          batches={batches}
+          onCompleted={() => {
+            void loadData();
+          }}
+          onJumpToQuestion={(code) => {
+            setShowArchived(false);
+            setExamFilter('all');
+            setSubjectFilter('all');
+            setChapterFilter('all');
+            setDifficultyFilter('all');
+            setTypeFilter('all');
+            setDiagramFilter('all');
+            setStatusFilter('all');
+            setSearch(code);
+          }}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

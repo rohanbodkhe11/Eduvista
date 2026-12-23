@@ -629,7 +629,14 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
       )}
 
       {/* 3. CENTRAL QUESTION BANK */}
-      {section === 'bank' && <QuestionBankManager onNotify={onNotify} />}
+      {section === 'bank' && (
+        <QuestionBankManager
+          institutes={institutes}
+          courses={courses}
+          batches={batches}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* 3b. CHAPTERWISE PRACTICE CONTROLS */}
       {section === 'practice' && (

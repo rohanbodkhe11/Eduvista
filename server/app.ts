@@ -42,6 +42,7 @@ import {
   resolveNewExamSecurity,
 } from './exam-security-routes.js';
 import { registerChapterwisePracticeRoutes } from './chapterwise-practice-routes.js';
+import { registerBulkPublishRoutes } from './bulk-publish-routes.js';
 import {
   ensurePerformanceIndexes,
   getServerCache,
@@ -3592,6 +3593,17 @@ registerExamSecurityRoutes(apiApp, {
 });
 
 registerChapterwisePracticeRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+  writeAudit: (pool, req, action, entity, entityId, details) =>
+    logAuditPg(pool, req.user, action, entity, entityId, req.user?.institute_ids?.[0] || null, details || {}),
+});
+
+registerBulkPublishRoutes(apiApp, {
   requirePool,
   requireAuth,
   requireRole,

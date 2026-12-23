@@ -310,6 +310,38 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     )
   `);
 
+  // Durable resumable bulk-publishing progress table (preserves Question Bank rows cleanly)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.practice_publish_jobs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      created_by_account_id uuid NOT NULL,
+      institute_id uuid REFERENCES public.institutes(id) ON DELETE SET NULL,
+      mode text NOT NULL
+        CHECK (mode IN ('all_chapters','selected_chapters','selected_subjects','only_unpublished','retry_failed')),
+      scope_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+      status text NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','running','completed','completed_with_errors','paused','failed')),
+      total_questions integer NOT NULL DEFAULT 0,
+      cursor_index integer NOT NULL DEFAULT 0,
+      processed_count integer NOT NULL DEFAULT 0,
+      published_count integer NOT NULL DEFAULT 0,
+      skipped_count integer NOT NULL DEFAULT 0,
+      failed_count integer NOT NULL DEFAULT 0,
+      current_exam text,
+      current_subject text,
+      current_chapter text,
+      target_question_ids_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+      published_ids_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+      skipped_ids_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+      failed_items_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+      error_message text,
+      started_at timestamptz,
+      completed_at timestamptz,
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      created_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
+
   // Server-authoritative exam activity monitoring log
   await pool.query(`
     CREATE TABLE IF NOT EXISTS public.exam_activity_logs (
@@ -384,6 +416,7 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['idx_spa_scope', `CREATE INDEX IF NOT EXISTS idx_practice_attempts_scope ON public.student_practice_attempts(exam_name, subject_name, chapter_name, status)`],
     ['idx_spqh_student', `CREATE INDEX IF NOT EXISTS idx_practice_qhist_student ON public.student_practice_question_history(student_id, last_attempted_at DESC)`],
     ['idx_pvr_exam', `CREATE INDEX IF NOT EXISTS idx_practice_visibility_exam ON public.practice_visibility_rules(exam_name, subject_name)`],
+    ['idx_ppj_creator_time', `CREATE INDEX IF NOT EXISTS idx_practice_publish_jobs_creator_time ON public.practice_publish_jobs(created_by_account_id, created_at DESC)`],
   ];
   for (const [label, sql] of indexes) {
     await safeQuery(pool, label, sql);
@@ -399,6 +432,7 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     `ALTER TABLE public.practice_visibility_rules ENABLE ROW LEVEL SECURITY`,
     `ALTER TABLE public.student_practice_attempts ENABLE ROW LEVEL SECURITY`,
     `ALTER TABLE public.student_practice_question_history ENABLE ROW LEVEL SECURITY`,
+    `ALTER TABLE public.practice_publish_jobs ENABLE ROW LEVEL SECURITY`,
     `DROP POLICY IF EXISTS question_assets_deny_all ON public.question_assets`,
     `CREATE POLICY question_assets_deny_all ON public.question_assets FOR ALL USING (false)`,
     `DROP POLICY IF EXISTS question_asset_blobs_deny_all ON public.question_asset_blobs`,
@@ -415,6 +449,8 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     `CREATE POLICY student_practice_attempts_deny_all ON public.student_practice_attempts FOR ALL USING (false)`,
     `DROP POLICY IF EXISTS student_practice_question_history_deny_all ON public.student_practice_question_history`,
     `CREATE POLICY student_practice_question_history_deny_all ON public.student_practice_question_history FOR ALL USING (false)`,
+    `DROP POLICY IF EXISTS practice_publish_jobs_deny_all ON public.practice_publish_jobs`,
+    `CREATE POLICY practice_publish_jobs_deny_all ON public.practice_publish_jobs FOR ALL USING (false)`,
   ];
   for (const sql of rlsStatements) {
     await safeQuery(pool, 'rls', sql);

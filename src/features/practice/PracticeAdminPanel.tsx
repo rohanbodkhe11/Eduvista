@@ -5,14 +5,17 @@ import {
   EyeOff,
   Loader2,
   Plus,
+  Rocket,
   Settings2,
   Trash2,
   Users,
 } from 'lucide-react';
 import type { Batch, Course, Institute } from '../../types/erp';
+import { useAuth } from '../../app/AuthContext';
 import { apiRequest } from '../../services/api';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { formatDuration } from '../../utils/format';
+import { BulkPublishChapterwiseModal } from '../exams-tests/BulkPublishChapterwiseModal';
 
 interface AdminStats {
   total_attempts: number;
@@ -73,6 +76,10 @@ interface PracticeAdminPanelProps {
 }
 
 export function PracticeAdminPanel({ institutes, courses, batches, onNotify }: PracticeAdminPanelProps) {
+  const { user } = useAuth();
+  const canBulkPublish = user?.role === 'superadmin' || user?.role === 'owner' || user?.role === 'teacher';
+  const [bulkPublishOpen, setBulkPublishOpen] = useState(false);
+
   const [subTab, setSubTab] = useState<'chapters' | 'rules' | 'reports'>('chapters');
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState<AdminStats | null>(null);
@@ -293,6 +300,15 @@ export function PracticeAdminPanel({ institutes, courses, batches, onNotify }: P
                   />
                   Auto-approve pending questions on publish
                 </label>
+                {canBulkPublish && (
+                  <button
+                    type="button"
+                    onClick={() => setBulkPublishOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-95"
+                  >
+                    <Rocket className="h-3.5 w-3.5" /> Publish All MCQs Chapterwise
+                  </button>
+                )}
                 {chapters.length > 0 && (
                   <button
                     type="button"
@@ -657,6 +673,20 @@ export function PracticeAdminPanel({ institutes, courses, batches, onNotify }: P
             </div>
           )}
         </div>
+      )}
+
+      {canBulkPublish && (
+        <BulkPublishChapterwiseModal
+          open={bulkPublishOpen}
+          onClose={() => setBulkPublishOpen(false)}
+          institutes={institutes}
+          courses={courses}
+          batches={batches}
+          onCompleted={() => {
+            void loadOverview();
+          }}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

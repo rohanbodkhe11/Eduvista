@@ -329,6 +329,8 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
               chapters: Map<
                 string,
                 {
+                  exam_name: string;
+                  subject_name: string;
                   chapter_name: string;
                   chapter_id: string | null;
                   chapter_number: number | null;
@@ -382,6 +384,8 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         if (!chBucket) {
           const histStats = bestMap.get(`${norm(examName)}||${norm(subjectName)}||${chKey}`);
           chBucket = {
+            exam_name: examName,
+            subject_name: subjectName,
             chapter_name: chapterName,
             chapter_id: q.chapter_id ? String(q.chapter_id) : null,
             chapter_number: q.joined_chapter_number != null ? Number(q.joined_chapter_number) : null,
@@ -462,10 +466,10 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
     requireRole('student'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
-        exam_name: z.string().min(1).max(120),
-        subject_name: z.string().min(1).max(120),
-        chapter_name: z.string().min(1).max(180),
-        question_count: z.coerce.number().int().min(1).max(100),
+        exam_name: z.string().trim().min(1).max(200),
+        subject_name: z.string().trim().min(1).max(200),
+        chapter_name: z.string().trim().min(1).max(300),
+        question_count: z.coerce.number().int().min(1).max(200),
         difficulty: z.enum(['easy', 'medium', 'hard', 'mixed']).default('mixed'),
         practice_mode: z.enum(['all', 'unanswered']).default('all'),
       });

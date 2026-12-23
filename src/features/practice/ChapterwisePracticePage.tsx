@@ -237,11 +237,22 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     setCatalogError(null);
     try {
       const res = await apiRequest<{ exams: CatalogExam[]; unpublished_available_count?: number }>('/api/practice/catalog');
-      setExams(res.exams || []);
+      const normalizedExams: CatalogExam[] = (res.exams || []).map((ex) => ({
+        ...ex,
+        subjects: (ex.subjects || []).map((sub) => ({
+          ...sub,
+          chapters: (sub.chapters || []).map((ch) => ({
+            ...ch,
+            exam_name: ch.exam_name || ex.exam_name,
+            subject_name: ch.subject_name || sub.subject_name,
+          })),
+        })),
+      }));
+      setExams(normalizedExams);
       setUnpublishedCount(Number(res.unpublished_available_count || 0));
       setSelectedExam((cur) => {
-        if (cur && res.exams.some((e) => e.exam_name === cur)) return cur;
-        return res.exams[0]?.exam_name || '';
+        if (cur && normalizedExams.some((e) => e.exam_name === cur)) return cur;
+        return normalizedExams[0]?.exam_name || '';
       });
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : 'Unable to load available practice chapters.');
@@ -1286,7 +1297,13 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                             </span>
                             <button
                               type="button"
-                              onClick={() => openConfig(ch)}
+                              onClick={() =>
+                                openConfig({
+                                  ...ch,
+                                  exam_name: ch.exam_name || activeExamObj?.exam_name || '',
+                                  subject_name: ch.subject_name || sub.subject_name,
+                                })
+                              }
                               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-3.5 py-2 text-xs font-semibold text-white hover:opacity-95"
                             >
                               <Play className="h-3.5 w-3.5" /> Start Practice

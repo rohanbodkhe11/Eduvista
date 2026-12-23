@@ -15,6 +15,7 @@ import {
 } from './quiz-schema.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
 import { parseQuestionBankPdf, type ParsedBankQuestion, type ParsedChapterSummary } from './pdf-question-parser.js';
+import { getExtraQuestionCols, insertClassifiedQuestionBatch, MHT_CET_2026_PCM_FILENAME, MHT_CET_2026_PCM_REL_PATH, ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
 import { uploadPdfToSupabaseStorage } from './storage.js';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 
@@ -33,7 +34,7 @@ interface QuestionBankDeps {
 
 const pdfUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
+  limits: { fileSize: 25 * 1024 * 1024 },
 });
 
 // Strict server-side allowlist for pre-attached workspace PDFs (zero path traversal risk)
@@ -46,6 +47,15 @@ const WORKSPACE_PDF_ALLOWLIST: Array<{
   standard: string;
   description: string;
 }> = [
+  {
+    key: 'mhtcet_2026_pcm_qb',
+    filename: MHT_CET_2026_PCM_FILENAME,
+    relPath: MHT_CET_2026_PCM_REL_PATH,
+    exam_name: 'MHT-CET',
+    subject_name: 'PCM',
+    standard: '11-12',
+    description: '72 chapters · 600 classified MHT-CET 2026 MCQs (Physics 200, Chemistry 200, Mathematics 200) with Answer Keys & question cards',
+  },
   {
     key: 'mhtcet_physics_12',
     filename: 'MHT-CET_Physics_12_MCQs.pdf',
@@ -276,7 +286,7 @@ async function insertBankQuestionWithOptions(
     difficultyLabelToEnum(q.difficulty_label),
     q.difficulty_label,
     q.explanation || '',
-    1,
+    q.marks ?? 1,
     'imported',
     'pending_review',
     q.exam_name,
@@ -516,7 +526,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         const sourceId = String(srcIns.rows[0].id);
 
         // Store binary PDF fallback in DB if Supabase Storage credentials aren't configured
-        if (!storageRes.uploaded && buffer.length <= 15 * 1024 * 1024) {
+        if (!storageRes.uploaded && buffer.length <= 25 * 1024 * 1024) {
           await client.query(
             `INSERT INTO question_bank_source_blobs (source_pdf_id, content_bytea, mime_type)
              VALUES ($1,$2,'application/pdf') ON CONFLICT (source_pdf_id) DO NOTHING`,
@@ -526,6 +536,22 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
 
         for (let i = 0; i < batches.length; i++) {
           const b = batches[i];
+          const serializableQuestions = b.questions.map((q) =>
+            q.image_asset?.buffer
+              ? {
+                  ...q,
+                  image_asset: {
+                    filename: q.image_asset.filename,
+                    mime_type: q.image_asset.mime_type,
+                    width: q.image_asset.width,
+                    height: q.image_asset.height,
+                    page_number: q.image_asset.page_number,
+                    caption: q.image_asset.caption,
+                    base64: q.image_asset.buffer.toString('base64'),
+                  },
+                }
+              : q
+          );
           await client.query(
             `INSERT INTO question_bank_import_batches (
                source_pdf_id, batch_index, chapter_number, chapter_name,
@@ -538,7 +564,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
               b.chapter_name,
               b.subject_name,
               b.standard,
-              JSON.stringify(b.questions),
+              JSON.stringify(serializableQuestions),
               b.questions.length,
             ]
           );
@@ -609,17 +635,27 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
           [sourceId]
         );
 
+        const hasClassifiedAssets = batchPayload.some((q) => Boolean(q.image_asset || q.question_code || q.marks != null));
         let inserted = 0;
         let duplicates = 0;
         let flagged = 0;
 
-        for (const q of batchPayload) {
-          const outcome = await insertBankQuestionWithOptions(client, qCols, q, sourceId, req.user!.id);
-          if (outcome === 'inserted') {
-            inserted++;
-            if (q.is_flagged) flagged++;
-          } else {
-            duplicates++;
+        if (hasClassifiedAssets) {
+          await ensureExamsTestsSchema(pool);
+          const extraCols = await getExtraQuestionCols(pool);
+          const resBatch = await insertClassifiedQuestionBatch(client, qCols, extraCols, batchPayload, sourceId, req.user!.id);
+          inserted = resBatch.inserted;
+          duplicates = resBatch.duplicates;
+          flagged = resBatch.flagged;
+        } else {
+          for (const q of batchPayload) {
+            const outcome = await insertBankQuestionWithOptions(client, qCols, q, sourceId, req.user!.id);
+            if (outcome === 'inserted') {
+              inserted++;
+              if (q.is_flagged) flagged++;
+            } else {
+              duplicates++;
+            }
           }
         }
 
@@ -744,6 +780,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureQuestionBankImportSchema(pool);
+      await ensureMhtCet2026PcmBankImported(pool).catch(() => {});
       const exam = typeof req.query.exam === 'string' && req.query.exam !== 'all' ? req.query.exam : null;
       const subject = typeof req.query.subject === 'string' && req.query.subject !== 'all' ? req.query.subject : null;
       const standard = typeof req.query.standard === 'string' && req.query.standard !== 'all' ? req.query.standard : null;

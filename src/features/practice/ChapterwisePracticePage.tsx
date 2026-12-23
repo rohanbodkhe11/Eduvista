@@ -862,6 +862,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                     url={asset.url}
                     alt={asset.caption || 'Question diagram'}
                     caption={asset.caption}
+                    thumbClassName="max-h-[28rem] max-w-full w-auto object-contain rounded-lg border border-slate-200 dark:border-slate-700 bg-white"
                   />
                 ))}
               </div>
@@ -1197,7 +1198,13 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
               {item.assets && item.assets.length > 0 && (
                 <div className="flex flex-wrap gap-3">
                   {item.assets.map((a) => (
-                    <SecureAssetImage key={a.id} url={a.url} alt={a.caption || 'Question diagram'} caption={a.caption} />
+                    <SecureAssetImage
+                      key={a.id}
+                      url={a.url}
+                      alt={a.caption || 'Question diagram'}
+                      caption={a.caption}
+                      thumbClassName="max-h-[28rem] max-w-full w-auto object-contain rounded-lg border border-slate-200 dark:border-slate-700 bg-white"
+                    />
                   ))}
                 </div>
               )}

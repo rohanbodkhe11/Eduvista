@@ -4,6 +4,7 @@ import multer from 'multer';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
 import { getConnectionMode, getPoolConfigError, isPgConfigured, sanitizePgError, testPgConnection } from './pg.js';
+import { getPcmImportRuntimeState } from './mhtcet-pcm-2026-importer.js';
 import {
   requirePool,
   hashPassword,
@@ -389,6 +390,43 @@ function canAccessInstitute(user: AuthUser, instituteId: string): boolean {
 apiApp.get('/api/health', asyncHandler(async (_req, res) => {
   const configured = isPgConfigured();
   const status = configured ? await testPgConnection() : { ok: false, tableCount: 0, poolMode: 'unconfigured', error: getPoolConfigError() };
+  let qbStats: Record<string, unknown> | undefined;
+  if (status.ok) {
+    try {
+      const pool = requirePool();
+      const qbRes = await pool.query(
+        `SELECT
+           COUNT(*) FILTER (WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false)::int AS total_questions,
+           COUNT(*) FILTER (WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false AND approval_status = 'approved')::int AS approved_questions,
+           COUNT(*) FILTER (WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false AND approval_status = 'approved' AND COALESCE(practice_published, false) = true)::int AS practice_published,
+           COUNT(*) FILTER (WHERE source_bank_question_id IS NULL AND is_flagged = true)::int AS flagged_questions
+         FROM public.questions`
+      );
+      const pcmRes = await pool.query(
+        `SELECT s.status, s.total_chapters, s.total_imported, s.total_flagged,
+                COUNT(DISTINCT q.id)::int AS db_questions,
+                COUNT(DISTINCT q.id) FILTER (WHERE q.subject_name = 'Physics')::int AS physics_count,
+                COUNT(DISTINCT q.id) FILTER (WHERE q.subject_name = 'Chemistry')::int AS chemistry_count,
+                COUNT(DISTINCT q.id) FILTER (WHERE q.subject_name = 'Mathematics')::int AS mathematics_count,
+                COUNT(DISTINCT qa.id)::int AS asset_count
+         FROM public.question_bank_sources s
+         LEFT JOIN public.questions q ON q.source_pdf_id = s.id AND q.source_bank_question_id IS NULL
+         LEFT JOIN public.question_assets qa ON qa.source_pdf_id = s.id
+         WHERE s.parser_format = 'classified_pcm_cards'
+         GROUP BY s.id
+         ORDER BY s.created_at DESC
+         LIMIT 1`
+      );
+      const runtimeState = getPcmImportRuntimeState();
+      qbStats = {
+        ...(qbRes.rows[0] || {}),
+        pcm_2026_bank: pcmRes.rows[0] || null,
+        ...(runtimeState.lastError ? { pcm_import_error: runtimeState.lastError } : {}),
+      };
+    } catch {
+      qbStats = undefined;
+    }
+  }
   res.status(status.ok ? 200 : 503).json({
     status: status.ok ? 'ok' : 'error',
     runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
@@ -404,6 +442,7 @@ apiApp.get('/api/health', asyncHandler(async (_req, res) => {
       supabase_auth_configured: isSupabaseAuthConfiguredServer(),
       pg_session_auth_enabled: status.ok,
     },
+    ...(qbStats ? { question_bank: qbStats } : {}),
     timestamp: new Date().toISOString(),
   });
 }));

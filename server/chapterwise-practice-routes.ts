@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
 import { getQuizSchemaInfo } from './quiz-schema.js';
+import { ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
 
 export interface ChapterwisePracticeDeps {
   requirePool: () => Pool;
@@ -287,7 +288,7 @@ async function loadStudentPracticeCatalogData(
   const [questionsRes, rulesRes, histRes, bestRes, coursesRes, subjectsRes, chaptersRes] = await Promise.all([
     pool.query(
       `SELECT q.id, q.${textCol} AS stem, q.exam_name, q.exam_category, ${subjSelect}, q.subject_name,
-              ${chapSelect}, q.chapter_name, q.difficulty, q.difficulty_label,
+              ${chapSelect}, q.chapter_name, q.chapter_number, q.difficulty, q.difficulty_label,
               q.marks, q.negative_marks, q.has_diagram, q.question_type, q.institute_id,
               q.practice_institute_ids, q.practice_course_ids,
               q.practice_batch_ids, q.practice_class_standards,
@@ -486,6 +487,8 @@ async function loadStudentPracticeCatalogData(
             ? Number(q.joined_chapter_number)
             : chapterRow?.chapter_number != null
             ? Number(chapterRow.chapter_number)
+            : q.chapter_number != null
+            ? Number(q.chapter_number)
             : null,
         available_count: 0,
         easy_count: 0,
@@ -569,6 +572,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
+      await ensureMhtCet2026PcmBankImported(pool).catch(() => {});
       const scope = await resolveStudentScope(pool, req.user!);
       if (!scope) {
         res.status(400).json({ error: 'Only enrolled student accounts can access Chapterwise Practice.' });

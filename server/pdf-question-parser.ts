@@ -1,9 +1,21 @@
 import crypto from 'crypto';
 import { extractText } from 'unpdf';
+import { looksLikeClassifiedPcmCardPdf, parseClassifiedPcmCardPdf } from './mhtcet-pcm-2026-importer.js';
 
 export interface ParsedQuestionOption {
   label: 'A' | 'B' | 'C' | 'D';
   text: string;
+}
+
+export interface ParsedQuestionImageAsset {
+  filename: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  page_number: number;
+  caption: string;
+  buffer?: Buffer;
+  base64?: string;
 }
 
 export interface ParsedBankQuestion {
@@ -13,6 +25,9 @@ export interface ParsedBankQuestion {
   chapter_number: number | null;
   chapter_name: string;
   original_question_number: number;
+  question_code?: string;
+  marks?: number;
+  source_page_number?: number;
   question_text: string;
   options: ParsedQuestionOption[];
   correct_option_label: 'A' | 'B' | 'C' | 'D' | null;
@@ -22,6 +37,9 @@ export interface ParsedBankQuestion {
   is_flagged: boolean;
   flag_reason: string | null;
   import_fingerprint: string;
+  approval_status?: 'approved' | 'pending_review';
+  practice_published?: boolean;
+  image_asset?: ParsedQuestionImageAsset;
 }
 
 export interface ParsedChapterSummary {
@@ -36,7 +54,7 @@ export interface ParsedChapterSummary {
 }
 
 export interface ParsedQuestionBankPdf {
-  parser_format: 'chapter_key' | 'inline_answer' | 'unknown';
+  parser_format: 'chapter_key' | 'inline_answer' | 'classified_pcm_cards' | 'unknown';
   total_pages: number;
   is_scanned: boolean;
   exam_name: string;
@@ -566,10 +584,26 @@ export async function parseQuestionBankPdf(
     };
   }
 
+  if (looksLikeClassifiedPcmCardPdf(fullText)) {
+    const classified = await parseClassifiedPcmCardPdf(buffer);
+    return {
+      parser_format: 'classified_pcm_cards',
+      total_pages: classified.total_pages,
+      is_scanned: false,
+      exam_name: defaults.exam_name || classified.exam_name,
+      subject_name: defaults.subject_name || classified.subject_name,
+      standard: defaults.standard || classified.standard,
+      chapters: classified.chapters,
+      questions: classified.questions,
+      warnings: classified.warnings,
+      raw_preview: classified.raw_preview,
+    };
+  }
+
   const hasChapterKeys = /\bAnswers?:\s*1-[A-D]/i.test(fullText) && /\bQ1\./.test(fullText);
   const hasInlineAnswers = /^\[(Moderate|Hard|Easy)\]/m.test(fullText) && /^Answer:\s*\([A-D]\)/m.test(fullText);
 
-  let parserFormat: 'chapter_key' | 'inline_answer' | 'unknown' = 'unknown';
+  let parserFormat: 'chapter_key' | 'inline_answer' | 'classified_pcm_cards' | 'unknown' = 'unknown';
   let result: { chapters: ParsedChapterSummary[]; warnings: string[] } = { chapters: [], warnings: [] };
 
   if (hasChapterKeys) {

@@ -616,7 +616,13 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
                 {q.assets && q.assets.length > 0 && (
                   <div className="flex flex-wrap gap-3">
                     {q.assets.map((a) => (
-                      <SecureAssetImage key={a.id} url={a.url} alt={a.caption || a.original_filename} caption={a.caption} />
+                      <SecureAssetImage
+                        key={a.id}
+                        url={a.url}
+                        alt={a.caption || a.original_filename}
+                        caption={a.caption}
+                        thumbClassName="max-h-96 max-w-full w-auto object-contain rounded-lg border border-slate-200 dark:border-slate-700 bg-white"
+                      />
                     ))}
                   </div>
                 )}

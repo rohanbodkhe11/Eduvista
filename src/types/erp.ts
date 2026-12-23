@@ -371,6 +371,28 @@ export interface QuestionItem {
   created_at: string;
 }
 
+export interface ExamSecuritySettings {
+  strict_mode: boolean;
+  require_fullscreen: boolean;
+  max_tab_warnings: number;
+  auto_submit_on_max_warnings: boolean;
+  disable_copy_paste: boolean;
+  disable_context_menu: boolean;
+  enable_watermark: boolean;
+  enable_activity_monitoring: boolean;
+}
+
+export const DEFAULT_STRICT_EXAM_SECURITY: ExamSecuritySettings = {
+  strict_mode: true,
+  require_fullscreen: true,
+  max_tab_warnings: 3,
+  auto_submit_on_max_warnings: true,
+  disable_copy_paste: true,
+  disable_context_menu: true,
+  enable_watermark: true,
+  enable_activity_monitoring: true,
+};
+
 export interface Quiz {
   id: string;
   title: string;
@@ -404,6 +426,9 @@ export interface Quiz {
   randomize_options?: boolean;
   show_answers_after_submit?: boolean;
   show_explanations_after_submit?: boolean;
+  results_release_mode?: 'immediately' | 'after_end_time' | 'manual';
+  strict_mode?: boolean;
+  security?: ExamSecuritySettings;
   starts_at?: string | null;
   ends_at?: string | null;
   allow_multiple_attempts: boolean;

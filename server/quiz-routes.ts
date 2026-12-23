@@ -6,6 +6,7 @@ import { extractText, getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
 import { ensureQuestionBankImportSchema, ensureQuizEngineSchema, getQuizSchemaInfo, type QuestionSchemaInfo } from './quiz-schema.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
+import { extractSecurityPolicy, isStudentEligibleForQuiz, logExamActivityServer } from './exam-security-routes.js';
 import {
   computeQuestionFingerprint,
   extractQuizQuestionsDirectlyWithGemini,
@@ -2342,11 +2343,14 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         res.status(400).json({ error: 'Only enrolled student accounts can start a quiz attempt.' });
         return;
       }
-      const instCheck = await pool.query('SELECT institute_id FROM quiz_institutes WHERE quiz_id = $1', [quiz.id]);
-      if (instCheck.rows.length > 0 && !instCheck.rows.some((r) => r.institute_id === studentInstId)) {
-        res.status(403).json({ error: 'This quiz is not assigned to your institute.' });
+      const eligibility = await isStudentEligibleForQuiz(pool, String(quiz.id), String(studentId), String(studentInstId));
+      if (!eligibility.ok) {
+        res.status(403).json({ error: eligibility.error });
         return;
       }
+
+      const policy = extractSecurityPolicy(quiz);
+      const rulesAccepted = req.body?.rules_accepted === true;
 
       // Check existing in-progress attempt first (seamless reconnection!)
       const activeRes = await pool.query(
@@ -2357,6 +2361,11 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
       );
       let attempt = activeRes.rows[0] || null;
       const isUntimed = quiz.is_timed === false;
+
+      if (!attempt && policy.strict_mode && !rulesAccepted) {
+        res.status(400).json({ error: 'You must read and agree to all examination rules before starting.' });
+        return;
+      }
 
       if (!attempt) {
         const doneCountRes = await pool.query(
@@ -2457,8 +2466,11 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         }
 
         const ins = await pool.query(
-          `INSERT INTO quiz_attempts (quiz_id, student_id, institute_id, started_at, server_deadline_at, status, question_order_json, option_orders_json, mode, is_untimed)
-           VALUES ($1,$2,$3,$4,$5,'in_progress',$6::jsonb,$7::jsonb,$8,$9)
+          `INSERT INTO quiz_attempts (
+             quiz_id, student_id, institute_id, started_at, server_deadline_at, status,
+             question_order_json, option_orders_json, mode, is_untimed, rules_accepted_at, violation_count, submission_reason
+           )
+           VALUES ($1,$2,$3,$4,$5,'in_progress',$6::jsonb,$7::jsonb,$8,$9,$10,0,'manual')
            RETURNING *`,
           [
             quiz.id,
@@ -2470,10 +2482,38 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
             JSON.stringify(optOrders),
             quiz.mode || 'assessment',
             isUntimed,
+            rulesAccepted ? startedAt : null,
           ]
         );
         attempt = ins.rows[0];
+        await logExamActivityServer(pool, {
+          quiz_id: String(quiz.id),
+          attempt_id: String(attempt.id),
+          student_id: String(studentId),
+          institute_id: String(studentInstId),
+          event_type: 'exam_started',
+          violation_count: 0,
+          metadata: { strict_mode: policy.strict_mode, require_fullscreen: policy.require_fullscreen },
+        });
+      } else {
+        if (rulesAccepted && !attempt.rules_accepted_at) {
+          await pool.query('UPDATE quiz_attempts SET rules_accepted_at = now() WHERE id = $1', [attempt.id]).catch(() => {});
+        }
+        await logExamActivityServer(pool, {
+          quiz_id: String(quiz.id),
+          attempt_id: String(attempt.id),
+          student_id: String(studentId),
+          institute_id: String(studentInstId),
+          event_type: 'exam_resumed',
+          violation_count: Number(attempt.violation_count || 0),
+        });
       }
+
+      const stuInfoRes = await pool.query(
+        'SELECT full_name, admission_number, student_code FROM public.students WHERE id = $1 LIMIT 1',
+        [studentId]
+      );
+      const stuInfo = stuInfoRes.rows[0];
 
       // Restore saved answers on reconnect
       const savedAnsRes = await pool.query(
@@ -2534,6 +2574,12 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         },
         server_now: new Date().toISOString(),
         server_deadline_at: new Date(attempt.server_deadline_at).toISOString(),
+        security: policy,
+        violation_count: Number(attempt.violation_count || 0),
+        student_identifier: {
+          name: stuInfo?.full_name || req.user!.full_name,
+          code: stuInfo?.admission_number || stuInfo?.student_code || String(studentId).slice(0, 8).toUpperCase(),
+        },
         questions: orderedQuestions,
         saved_answers: savedAnswers,
         saved_text_answers: savedTextAnswers,
@@ -2639,6 +2685,28 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
 
         const quizRes = await client.query('SELECT * FROM quizzes WHERE id = $1', [att.quiz_id]);
         const quiz = quizRes.rows[0];
+
+        // Atomically flush any pending offline/unsaved student answers BEFORE scoring
+        // so zero responses are ever lost during auto-submit or connection drops.
+        const pendingAnswers = Array.isArray(req.body?.pending_answers) ? req.body.pending_answers.slice(0, 300) : [];
+        for (const pa of pendingAnswers) {
+          if (!pa || typeof pa !== 'object' || !isValidUuid(String(pa.question_id || ''))) continue;
+          const selIds = Array.isArray(pa.selected_option_ids)
+            ? pa.selected_option_ids.map(String).filter(isValidUuid)
+            : [];
+          const txtAns = typeof pa.text_answer === 'string' ? pa.text_answer.slice(0, 1000) : null;
+          await client.query(
+            `INSERT INTO quiz_answers (attempt_id, question_id, selected_option_ids, text_answer, is_marked_for_review, saved_at)
+             VALUES ($1,$2,$3::uuid[],$4,$5,now())
+             ON CONFLICT (attempt_id, question_id)
+             DO UPDATE SET
+               selected_option_ids = excluded.selected_option_ids,
+               text_answer = excluded.text_answer,
+               is_marked_for_review = excluded.is_marked_for_review,
+               saved_at = now()`,
+            [att.id, String(pa.question_id), selIds, txtAns, Boolean(pa.is_marked_for_review)]
+          );
+        }
         // Load referenced Central Question Bank items via exam_questions FIRST (zero duplication!)
         const refQsRes = await client.query(
           `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type,
@@ -2787,14 +2855,52 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         const timeTaken = att.is_untimed
           ? elapsedSec
           : Math.min(Number(quiz.duration_minutes || 30) * 60, elapsedSec);
-        const autoSub = !att.is_untimed && Date.now() > new Date(att.server_deadline_at).getTime();
+        const timerExpired = !att.is_untimed && Date.now() > new Date(att.server_deadline_at).getTime();
+        const policy = extractSecurityPolicy(quiz);
+        const currentViolations = Number(att.violation_count || 0);
+        const requestedReason = typeof req.body?.submission_reason === 'string' ? req.body.submission_reason : 'manual';
+
+        // Server-authoritative submission reason (never blindly trust client reason)
+        let submissionReason: 'manual' | 'timer_expired' | 'rule_violation_limit' = 'manual';
+        let autoSub = false;
+        if (
+          requestedReason === 'rule_violation_limit' &&
+          policy.strict_mode &&
+          policy.auto_submit_on_max_warnings &&
+          currentViolations >= policy.max_tab_warnings
+        ) {
+          submissionReason = 'rule_violation_limit';
+          autoSub = true;
+        } else if (timerExpired) {
+          submissionReason = 'timer_expired';
+          autoSub = true;
+        } else if (
+          policy.strict_mode &&
+          policy.auto_submit_on_max_warnings &&
+          currentViolations >= policy.max_tab_warnings
+        ) {
+          submissionReason = 'rule_violation_limit';
+          autoSub = true;
+        }
 
         await client.query(
           `UPDATE quiz_attempts
-           SET status = 'evaluated', submitted_at = now(), auto_submitted = $1, time_taken_seconds = $2, last_activity_at = now()
-           WHERE id = $3`,
-          [autoSub, timeTaken, att.id]
+           SET status = 'evaluated', submitted_at = now(), auto_submitted = $1, submission_reason = $2,
+               time_taken_seconds = $3, last_activity_at = now()
+           WHERE id = $4`,
+          [autoSub, submissionReason, timeTaken, att.id]
         );
+
+        await logExamActivityServer(client, {
+          quiz_id: String(quiz.id),
+          attempt_id: String(att.id),
+          student_id: String(att.student_id),
+          institute_id: att.institute_id ? String(att.institute_id) : null,
+          event_type: autoSub ? 'exam_auto_submitted' : 'exam_completed',
+          violation_count: currentViolations,
+          submission_reason: submissionReason,
+          metadata: { saved_pending_count: pendingAnswers.length },
+        });
 
         const resIns = await client.query(
           `INSERT INTO quiz_results (
@@ -2861,6 +2967,9 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
           },
           results_released: resultsReleased,
           release_after: !resultsReleased && quiz.ends_at ? new Date(quiz.ends_at).toISOString() : null,
+          auto_submitted: autoSub,
+          submission_reason: submissionReason,
+          violation_count: currentViolations,
           review,
         });
       } catch (err) {

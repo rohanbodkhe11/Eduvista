@@ -13,12 +13,21 @@ import {
   Loader2,
   Search,
   Send,
+  ShieldCheck,
   Sparkles,
   Trophy,
   Users,
   X,
 } from 'lucide-react';
-import type { Batch, Chapter, Course, Institute, Subject } from '../../types/erp';
+import {
+  DEFAULT_STRICT_EXAM_SECURITY,
+  type Batch,
+  type Chapter,
+  type Course,
+  type ExamSecuritySettings,
+  type Institute,
+  type Subject,
+} from '../../types/erp';
 import { apiFetchBlob, apiRequest } from '../../services/api';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { formatDuration } from '../../utils/format';
@@ -26,6 +35,8 @@ import { QuestionBankImportPanel } from '../ai-quiz/QuestionBankImportPanel';
 import { QuizAnalyticsPanel } from '../ai-quiz/QuizAnalyticsPanel';
 import { CreateExamWizard } from './CreateExamWizard';
 import { QuestionBankManager } from './QuestionBankManager';
+import { ExamSecuritySettingsSection } from './ExamSecuritySettingsSection';
+import { ExamActivityTimelineModal } from './ExamActivityTimelineModal';
 
 export type ExamsHubSection =
   | 'dashboard'
@@ -67,6 +78,9 @@ interface ExamSummaryRow {
   ends_at: string | null;
   status: 'draft' | 'scheduled' | 'published' | 'live' | 'completed' | 'archived';
   uses_question_bank_refs: boolean;
+  strict_mode?: boolean;
+  results_release_mode?: 'immediately' | 'after_end_time' | 'manual';
+  security?: ExamSecuritySettings;
 }
 
 interface AttemptRow {
@@ -82,6 +96,14 @@ interface AttemptRow {
   max_marks: number | null;
   percentage: number | null;
   auto_submitted: boolean;
+  submission_reason?: string;
+  violation_count?: number;
+  max_tab_warnings?: number;
+  tab_switch_count?: number;
+  fullscreen_exit_count?: number;
+  copy_paste_count?: number;
+  activity_event_count?: number;
+  strict_mode?: boolean;
 }
 
 interface ResultRow {
@@ -153,6 +175,13 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
   const [assignInstId, setAssignInstId] = useState(institutes[0]?.id || '');
   const [assignBatchId, setAssignBatchId] = useState('');
   const [assignBusy, setAssignBusy] = useState(false);
+
+  // Strict Exam Security modal & Activity Timeline modal
+  const [securityExam, setSecurityExam] = useState<ExamSummaryRow | null>(null);
+  const [securityDraft, setSecurityDraft] = useState<ExamSecuritySettings>(DEFAULT_STRICT_EXAM_SECURITY);
+  const [securityReleaseDraft, setSecurityReleaseDraft] = useState<'immediately' | 'after_end_time' | 'manual'>('after_end_time');
+  const [securityBusy, setSecurityBusy] = useState(false);
+  const [activityAttemptId, setActivityAttemptId] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async (tabOverride?: typeof statusTab) => {
     setLoadingDash(true);
@@ -261,6 +290,45 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
       onNotify(err instanceof Error ? err.message : 'Unable to assign exam.');
     } finally {
       setAssignBusy(false);
+    }
+  };
+
+  const openSecurityModal = (ex: ExamSummaryRow) => {
+    setSecurityExam(ex);
+    setSecurityDraft(
+      ex.security || {
+        strict_mode: false,
+        require_fullscreen: false,
+        max_tab_warnings: 3,
+        auto_submit_on_max_warnings: true,
+        disable_copy_paste: false,
+        disable_context_menu: false,
+        enable_watermark: false,
+        enable_activity_monitoring: false,
+      }
+    );
+    setSecurityReleaseDraft(ex.results_release_mode || 'after_end_time');
+  };
+
+  const handleSaveSecurity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!securityExam) return;
+    setSecurityBusy(true);
+    try {
+      await apiRequest(`/api/exams/${securityExam.id}/detail`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          security: securityDraft,
+          results_release_mode: securityReleaseDraft,
+        }),
+      });
+      onNotify(`Security settings updated for "${securityExam.title}".`);
+      setSecurityExam(null);
+      loadDashboard(section === 'scheduled' ? 'scheduled' : section === 'published' ? 'published' : statusTab);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to save security settings.');
+    } finally {
+      setSecurityBusy(false);
     }
   };
 
@@ -374,14 +442,29 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
                 <span>{ex.attempt_count} attempts</span>
                 {ex.avg_percentage != null && <span className="text-[#2563EB] font-semibold">{ex.avg_percentage}% avg</span>}
               </div>
-              {ex.uses_question_bank_refs && (
-                <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
-                  Linked to Central Question Bank (zero duplication)
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {ex.uses_question_bank_refs && (
+                  <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                    Linked to Central Question Bank
+                  </div>
+                )}
+                {ex.strict_mode && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 px-2 py-0.5 rounded-md">
+                    <ShieldCheck className="h-3 w-3" /> Strict Mode
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 dark:border-slate-800 pt-3">
+              <button
+                type="button"
+                onClick={() => openSecurityModal(ex)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+                title="Configure strict exam security"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-indigo-600" /> Security
+              </button>
               <button
                 type="button"
                 onClick={() => { setAssignExam(ex); setAssignInstId(institutes[0]?.id || ''); }}
@@ -615,31 +698,78 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
           ) : attempts.length === 0 ? (
             <EmptyState icon={ClipboardCheck} title="No student attempts recorded yet" description="Once students start assigned exams, live progress and evaluated scores appear here." />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                  <tr>
-                    <th className="py-2 pr-3">Student</th>
-                    <th className="py-2 pr-3">Exam</th>
-                    <th className="py-2 pr-3">Institute</th>
-                    <th className="py-2 pr-3">Status</th>
-                    <th className="py-2 pr-3">Score</th>
-                    <th className="py-2">Time</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {attempts.map((a) => (
-                    <tr key={a.id}>
-                      <td className="py-2.5 pr-3 font-medium">{a.student_name || 'Student'} <span className="text-slate-400">{a.admission_number || ''}</span></td>
-                      <td className="py-2.5 pr-3">{a.exam_title}</td>
-                      <td className="py-2.5 pr-3 text-slate-500">{a.institute_name || '—'}</td>
-                      <td className="py-2.5 pr-3 capitalize">{a.status.replace('_', ' ')}</td>
-                      <td className="py-2.5 pr-3 font-mono tabular-nums">{a.marks_obtained != null ? `${a.marks_obtained}/${a.max_marks} (${a.percentage}%)` : 'In progress'}</td>
-                      <td className="py-2.5 font-mono tabular-nums">{a.time_taken_seconds ? formatDuration(a.time_taken_seconds) : '—'}</td>
+            <div className="space-y-3">
+              <p className="text-[11px] text-slate-500">
+                Activity signals (tab switches, fullscreen exits, copy attempts) are recorded as events for faculty review and do not automatically confirm misconduct.
+              </p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <tr>
+                      <th className="py-2 pr-3">Student</th>
+                      <th className="py-2 pr-3">Exam</th>
+                      <th className="py-2 pr-3">Status / Reason</th>
+                      <th className="py-2 pr-3">Score</th>
+                      <th className="py-2 pr-3">Signals</th>
+                      <th className="py-2 pr-3">Time</th>
+                      <th className="py-2 text-right">Timeline</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {attempts.map((a) => {
+                      const vCount = Number(a.violation_count || 0);
+                      const reasonLabel =
+                        a.submission_reason === 'rule_violation_limit'
+                          ? 'Rule limit'
+                          : a.submission_reason === 'timer_expired'
+                            ? 'Timer expired'
+                            : a.auto_submitted
+                              ? 'Auto-submitted'
+                              : a.status === 'in_progress'
+                                ? 'In progress'
+                                : 'Manual';
+                      return (
+                        <tr key={a.id}>
+                          <td className="py-2.5 pr-3 font-medium">
+                            <div>{a.student_name || 'Student'}</div>
+                            <div className="text-[11px] text-slate-400">{a.admission_number || a.institute_name || ''}</div>
+                          </td>
+                          <td className="py-2.5 pr-3">{a.exam_title}</td>
+                          <td className="py-2.5 pr-3">
+                            <div className="capitalize font-medium">{a.status.replace('_', ' ')}</div>
+                            <div className={`text-[11px] ${a.submission_reason === 'rule_violation_limit' ? 'text-rose-600 font-semibold' : 'text-slate-500'}`}>
+                              {reasonLabel}
+                            </div>
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono tabular-nums">
+                            {a.marks_obtained != null ? `${a.marks_obtained}/${a.max_marks} (${a.percentage}%)` : '—'}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <div className={`font-semibold ${vCount > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                              {vCount} warning{vCount === 1 ? '' : 's'}
+                            </div>
+                            <div className="text-[10px] text-slate-500 whitespace-nowrap">
+                              Tab: {a.tab_switch_count || 0} · FS: {a.fullscreen_exit_count || 0} · C/P: {a.copy_paste_count || 0}
+                            </div>
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono tabular-nums whitespace-nowrap">
+                            {a.time_taken_seconds ? formatDuration(a.time_taken_seconds) : '—'}
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setActivityAttemptId(a.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                            >
+                              <ShieldCheck className="h-3 w-3 text-indigo-600" /> View Log
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>
@@ -753,6 +883,48 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
             </div>
           </form>
         </div>
+      )}
+
+      {/* Edit Strict Exam Security Modal */}
+      {securityExam && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4 backdrop-blur-xs overflow-y-auto">
+          <form onSubmit={handleSaveSecurity} className="w-full max-w-xl rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] p-5 shadow-2xl space-y-4 my-auto">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-bold truncate">Exam Security Settings</h3>
+                <p className="text-xs text-slate-500 truncate">{securityExam.title}</p>
+              </div>
+              <button type="button" onClick={() => setSecurityExam(null)}><X className="h-5 w-5 text-slate-400" /></button>
+            </div>
+            {securityExam.attempt_count > 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                This exam already has {securityExam.attempt_count} submitted attempt(s). Updating settings applies only going forward and does not alter existing submitted reports.
+              </div>
+            )}
+            <ExamSecuritySettingsSection
+              value={securityDraft}
+              onChange={setSecurityDraft}
+              resultsReleaseMode={securityReleaseDraft}
+              onResultsReleaseChange={setSecurityReleaseDraft}
+              defaultOpen
+              compact
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setSecurityExam(null)} className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold">Cancel</button>
+              <button type="submit" disabled={securityBusy} className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60">
+                {securityBusy ? 'Saving...' : 'Save Security Settings'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Attempt Activity Timeline Modal */}
+      {activityAttemptId && (
+        <ExamActivityTimelineModal
+          attemptId={activityAttemptId}
+          onClose={() => setActivityAttemptId(null)}
+        />
       )}
     </div>
   );

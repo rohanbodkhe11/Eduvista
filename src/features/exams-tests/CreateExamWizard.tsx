@@ -10,10 +10,18 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react';
-import type { Batch, Course, Institute, Subject } from '../../types/erp';
+import {
+  DEFAULT_STRICT_EXAM_SECURITY,
+  type Batch,
+  type Course,
+  type ExamSecuritySettings,
+  type Institute,
+  type Subject,
+} from '../../types/erp';
 import { apiRequest } from '../../services/api';
 import type { CentralBankQuestion } from './QuestionBankManager';
 import { SecureAssetImage } from './SecureAssetImage';
+import { ExamSecuritySettingsSection } from './ExamSecuritySettingsSection';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBJECT_REQUIRED_MSG = 'Please select a subject before creating the examination.';
@@ -91,6 +99,7 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
   const [randomizeOpt, setRandomizeOpt] = useState(false);
   const [selectedInstIds, setSelectedInstIds] = useState<string[]>(institutes[0] ? [institutes[0].id] : []);
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
+  const [security, setSecurity] = useState<ExamSecuritySettings>(DEFAULT_STRICT_EXAM_SECURITY);
   const [submitting, setSubmitting] = useState(false);
   const submitLockRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -269,6 +278,7 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
               : undefined,
           institute_ids: selectedInstIds,
           batch_ids: selectedBatchIds,
+          security,
         }),
       });
       onNotify(
@@ -632,6 +642,15 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
                 </div>
               </>
             )}
+          </div>
+          <div className="sm:col-span-2 pt-2">
+            <ExamSecuritySettingsSection
+              value={security}
+              onChange={setSecurity}
+              resultsReleaseMode={resultsReleaseMode}
+              onResultsReleaseChange={setResultsReleaseMode}
+              defaultOpen
+            />
           </div>
         </div>
       )}

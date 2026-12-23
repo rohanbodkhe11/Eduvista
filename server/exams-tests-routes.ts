@@ -7,6 +7,11 @@ import PDFDocument from 'pdfkit';
 import { z } from 'zod';
 import { ensureExamsTestsSchema } from './exams-schema.js';
 import {
+  examSecurityInputSchema,
+  extractSecurityPolicy,
+  resolveNewExamSecurity,
+} from './exam-security-routes.js';
+import {
   getQuizSchemaInfo,
   mapQuizPgError,
   resolveValidSubjectAndCourse,
@@ -1477,6 +1482,8 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
             status: effectiveStatus,
             raw_status: r.status,
             is_archived: Boolean(r.is_archived),
+            security: extractSecurityPolicy(r),
+            strict_mode: Boolean(r.strict_mode),
             created_at: r.created_at,
           };
         });
@@ -1570,6 +1577,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         course_id: z.string().uuid().optional().nullable(),
         batch_ids: z.array(z.string().uuid()).default([]),
         student_ids: z.array(z.string().uuid()).default([]),
+        security: examSecurityInputSchema.optional(),
       });
 
       const parsed = schema.safeParse(req.body);
@@ -1806,6 +1814,19 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         { col: 'uses_question_bank_refs', value: true },
         { col: 'created_by_account_id', value: req.user!.id },
         { col: 'is_published', value: d.status === 'published' },
+        ...(() => {
+          const sec = resolveNewExamSecurity(d.security || {});
+          return [
+            { col: 'strict_mode', value: sec.strict_mode },
+            { col: 'require_fullscreen', value: sec.require_fullscreen },
+            { col: 'max_tab_warnings', value: sec.max_tab_warnings },
+            { col: 'auto_submit_on_max_warnings', value: sec.auto_submit_on_max_warnings },
+            { col: 'disable_copy_paste', value: sec.disable_copy_paste },
+            { col: 'disable_context_menu', value: sec.disable_context_menu },
+            { col: 'enable_watermark', value: sec.enable_watermark },
+            { col: 'enable_activity_monitoring', value: sec.enable_activity_monitoring },
+          ];
+        })(),
       ];
 
       const client = await pool.connect();
@@ -2050,6 +2071,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         show_answers_after_submit: z.boolean().optional(),
         show_explanations_after_submit: z.boolean().optional(),
         question_ids: z.array(z.string().uuid()).optional(),
+        security: examSecurityInputSchema.optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -2124,13 +2146,27 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           add('uses_question_bank_refs', true);
         }
 
+        if (d.security) {
+          if (d.security.strict_mode !== undefined) add('strict_mode', d.security.strict_mode);
+          if (d.security.require_fullscreen !== undefined) add('require_fullscreen', d.security.require_fullscreen);
+          if (d.security.max_tab_warnings !== undefined) add('max_tab_warnings', d.security.max_tab_warnings);
+          if (d.security.auto_submit_on_max_warnings !== undefined) add('auto_submit_on_max_warnings', d.security.auto_submit_on_max_warnings);
+          if (d.security.disable_copy_paste !== undefined) add('disable_copy_paste', d.security.disable_copy_paste);
+          if (d.security.disable_context_menu !== undefined) add('disable_context_menu', d.security.disable_context_menu);
+          if (d.security.enable_watermark !== undefined) add('enable_watermark', d.security.enable_watermark);
+          if (d.security.enable_activity_monitoring !== undefined) add('enable_activity_monitoring', d.security.enable_activity_monitoring);
+        }
+
         if (sets.length > 0) {
           vals.push(req.params.examId);
           await client.query(`UPDATE public.quizzes SET ${sets.join(', ')} WHERE id = $${vals.length}`, vals);
         }
         await client.query('COMMIT');
-        await safeAudit(deps, pool, req, 'exam_updated', 'quizzes', req.params.examId, { status: d.status });
-        res.json({ ok: true });
+        await safeAudit(deps, pool, req, 'exam_updated', 'quizzes', req.params.examId, {
+          status: d.status,
+          security_updated: Boolean(d.security),
+        });
+        res.json({ ok: true, had_existing_attempts: attemptCount > 0 });
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
         throw err;
@@ -2260,16 +2296,29 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
 
       const r = await pool.query(
         `SELECT qa.id, qa.quiz_id, qa.student_id, qa.institute_id, qa.status, qa.started_at, qa.submitted_at,
-                qa.auto_submitted, qa.time_taken_seconds,
-                qz.title AS exam_title, qz.exam_category,
+                qa.auto_submitted, qa.time_taken_seconds, qa.violation_count, qa.submission_reason,
+                qz.title AS exam_title, qz.exam_category, qz.strict_mode, qz.max_tab_warnings,
                 s.full_name AS student_name, s.admission_number,
                 i.name AS institute_name,
-                qr.marks_obtained, qr.max_marks, qr.percentage, qr.correct_count, qr.incorrect_count, qr.unanswered_count
+                qr.marks_obtained, qr.max_marks, qr.percentage, qr.correct_count, qr.incorrect_count, qr.unanswered_count,
+                COALESCE(al.tab_switch_count, 0)::int AS tab_switch_count,
+                COALESCE(al.fullscreen_exit_count, 0)::int AS fullscreen_exit_count,
+                COALESCE(al.copy_paste_count, 0)::int AS copy_paste_count,
+                COALESCE(al.total_events, 0)::int AS activity_event_count
          FROM public.quiz_attempts qa
          JOIN public.quizzes qz ON qz.id = qa.quiz_id
          LEFT JOIN public.students s ON s.id = qa.student_id
          LEFT JOIN public.institutes i ON i.id = qa.institute_id
          LEFT JOIN public.quiz_results qr ON qr.attempt_id = qa.id
+         LEFT JOIN LATERAL (
+           SELECT
+             count(*)::int AS total_events,
+             count(*) FILTER (WHERE event_type IN ('tab_hidden','page_hide','window_blur'))::int AS tab_switch_count,
+             count(*) FILTER (WHERE event_type = 'fullscreen_exited')::int AS fullscreen_exit_count,
+             count(*) FILTER (WHERE event_type IN ('copy_attempt','cut_attempt','paste_attempt'))::int AS copy_paste_count
+           FROM public.exam_activity_logs l
+           WHERE l.attempt_id = qa.id
+         ) al ON true
          WHERE ${conds.join(' AND ')}
          ORDER BY qa.started_at DESC
          LIMIT 250`,
@@ -2278,6 +2327,10 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       res.json({
         items: r.rows.map((x) => ({
           ...x,
+          violation_count: Number(x.violation_count || 0),
+          max_tab_warnings: Number(x.max_tab_warnings || 3),
+          strict_mode: Boolean(x.strict_mode),
+          submission_reason: x.submission_reason || (x.auto_submitted ? 'timer_expired' : 'manual'),
           marks_obtained: x.marks_obtained != null ? Number(x.marks_obtained) : null,
           max_marks: x.max_marks != null ? Number(x.max_marks) : null,
           percentage: x.percentage != null ? Number(x.percentage) : null,

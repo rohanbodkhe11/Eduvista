@@ -206,10 +206,62 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['qa_class_std', `ALTER TABLE public.quiz_assignments ADD COLUMN IF NOT EXISTS class_standard text`],
     ['qa_status', `ALTER TABLE public.quiz_assignments ADD COLUMN IF NOT EXISTS assignment_status text NOT NULL DEFAULT 'active'`],
     ['qa_assigned_at', `ALTER TABLE public.quiz_assignments ADD COLUMN IF NOT EXISTS assigned_at timestamptz NOT NULL DEFAULT now()`],
+    // Strict Exam Mode security policy columns (DEFAULT false so pre-existing published exams are NOT silently altered)
+    ['qz_strict_mode', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS strict_mode boolean NOT NULL DEFAULT false`],
+    ['qz_req_fs', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS require_fullscreen boolean NOT NULL DEFAULT false`],
+    ['qz_max_warn', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS max_tab_warnings integer NOT NULL DEFAULT 3`],
+    ['qz_auto_sub_warn', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS auto_submit_on_max_warnings boolean NOT NULL DEFAULT true`],
+    ['qz_dis_copy', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS disable_copy_paste boolean NOT NULL DEFAULT false`],
+    ['qz_dis_ctx', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS disable_context_menu boolean NOT NULL DEFAULT false`],
+    ['qz_watermark', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS enable_watermark boolean NOT NULL DEFAULT false`],
+    ['qz_activity_mon', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS enable_activity_monitoring boolean NOT NULL DEFAULT false`],
+    // Attempt tracking columns for strict exam mode
+    ['att_rules_ack', `ALTER TABLE public.quiz_attempts ADD COLUMN IF NOT EXISTS rules_accepted_at timestamptz`],
+    ['att_violations', `ALTER TABLE public.quiz_attempts ADD COLUMN IF NOT EXISTS violation_count integer NOT NULL DEFAULT 0`],
+    ['att_sub_reason', `ALTER TABLE public.quiz_attempts ADD COLUMN IF NOT EXISTS submission_reason text NOT NULL DEFAULT 'manual'`],
   ];
   for (const [label, sql] of quizAlters) {
     await safeQuery(pool, label, sql);
   }
+
+  // Server-authoritative exam activity monitoring log
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.exam_activity_logs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      quiz_id uuid NOT NULL REFERENCES public.quizzes(id) ON DELETE CASCADE,
+      attempt_id uuid NOT NULL REFERENCES public.quiz_attempts(id) ON DELETE CASCADE,
+      student_id uuid NOT NULL,
+      institute_id uuid,
+      event_type text NOT NULL
+        CHECK (event_type IN (
+          'exam_started',
+          'exam_resumed',
+          'fullscreen_entered',
+          'fullscreen_exited',
+          'fullscreen_denied',
+          'tab_hidden',
+          'window_blur',
+          'tab_returned',
+          'page_hide',
+          'copy_attempt',
+          'cut_attempt',
+          'paste_attempt',
+          'context_menu_attempt',
+          'print_attempt',
+          'save_attempt',
+          'devtools_signal',
+          'display_capture_signal',
+          'exam_auto_submitted',
+          'exam_completed'
+        )),
+      is_violation boolean NOT NULL DEFAULT false,
+      violation_count integer NOT NULL DEFAULT 0,
+      warning_number integer,
+      submission_reason text,
+      metadata_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
 
   await safeQuery(
     pool,
@@ -239,6 +291,8 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['idx_qip_src', `CREATE INDEX IF NOT EXISTS idx_question_import_pages_src ON public.question_import_pages(source_pdf_id, page_number)`],
     ['idx_eq_exam_ord', `CREATE INDEX IF NOT EXISTS idx_exam_questions_exam_order ON public.exam_questions(exam_id, question_order)`],
     ['idx_eq_question', `CREATE INDEX IF NOT EXISTS idx_exam_questions_question ON public.exam_questions(question_id)`],
+    ['idx_eal_attempt_time', `CREATE INDEX IF NOT EXISTS idx_exam_activity_logs_attempt_time ON public.exam_activity_logs(attempt_id, created_at ASC)`],
+    ['idx_eal_quiz_student', `CREATE INDEX IF NOT EXISTS idx_exam_activity_logs_quiz_student ON public.exam_activity_logs(quiz_id, student_id)`],
   ];
   for (const [label, sql] of indexes) {
     await safeQuery(pool, label, sql);
@@ -250,6 +304,7 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     `ALTER TABLE public.question_asset_blobs ENABLE ROW LEVEL SECURITY`,
     `ALTER TABLE public.question_import_pages ENABLE ROW LEVEL SECURITY`,
     `ALTER TABLE public.exam_questions ENABLE ROW LEVEL SECURITY`,
+    `ALTER TABLE public.exam_activity_logs ENABLE ROW LEVEL SECURITY`,
     `DROP POLICY IF EXISTS question_assets_deny_all ON public.question_assets`,
     `CREATE POLICY question_assets_deny_all ON public.question_assets FOR ALL USING (false)`,
     `DROP POLICY IF EXISTS question_asset_blobs_deny_all ON public.question_asset_blobs`,
@@ -258,6 +313,8 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     `CREATE POLICY question_import_pages_deny_all ON public.question_import_pages FOR ALL USING (false)`,
     `DROP POLICY IF EXISTS exam_questions_deny_all ON public.exam_questions`,
     `CREATE POLICY exam_questions_deny_all ON public.exam_questions FOR ALL USING (false)`,
+    `DROP POLICY IF EXISTS exam_activity_logs_deny_all ON public.exam_activity_logs`,
+    `CREATE POLICY exam_activity_logs_deny_all ON public.exam_activity_logs FOR ALL USING (false)`,
   ];
   for (const sql of rlsStatements) {
     await safeQuery(pool, 'rls', sql);

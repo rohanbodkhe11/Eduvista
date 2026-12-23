@@ -36,6 +36,12 @@ import { registerFeeUpgradeRoutes } from './fee-upgrade-routes.js';
 import { registerExamsTestsRoutes } from './exams-tests-routes.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
 import {
+  examSecurityInputSchema,
+  extractSecurityPolicy,
+  registerExamSecurityRoutes,
+  resolveNewExamSecurity,
+} from './exam-security-routes.js';
+import {
   ensurePerformanceIndexes,
   getServerCache,
   invalidateServerCache,
@@ -3339,6 +3345,9 @@ apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (req, res) => {
       starts_at: q.starts_at,
       ends_at: q.ends_at,
       status: q.is_published && q.status !== 'closed' && q.status !== 'completed' ? 'published' : q.status || 'draft',
+      results_release_mode: q.results_release_mode || 'after_end_time',
+      strict_mode: Boolean(q.strict_mode),
+      security: extractSecurityPolicy(q),
       institute_ids: Array.isArray(q.institute_ids) ? q.institute_ids : [],
       question_ids: [],
       created_by: 'Faculty',
@@ -3373,6 +3382,8 @@ apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'tea
     status: z.enum(['draft', 'published']).default('published'),
     institute_ids: z.array(z.string().uuid()).optional(),
     question_ids: z.array(z.string().uuid()).min(1),
+    results_release_mode: z.enum(['immediately', 'after_end_time', 'manual']).optional(),
+    security: examSecurityInputSchema.optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -3442,8 +3453,39 @@ apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'tea
       cols.push('max_marks');
       vals.push(totalMarks);
     }
-    cols.push('negative_marking', 'negative_marks_per_wrong', 'anonymize_leaderboard', 'status');
-    vals.push(d.negative_marking, d.negative_marks_per_wrong, d.anonymize_leaderboard, d.status);
+    const sec = resolveNewExamSecurity(d.security || {});
+    cols.push(
+      'negative_marking',
+      'negative_marks_per_wrong',
+      'anonymize_leaderboard',
+      'status',
+      'strict_mode',
+      'require_fullscreen',
+      'max_tab_warnings',
+      'auto_submit_on_max_warnings',
+      'disable_copy_paste',
+      'disable_context_menu',
+      'enable_watermark',
+      'enable_activity_monitoring'
+    );
+    vals.push(
+      d.negative_marking,
+      d.negative_marks_per_wrong,
+      d.anonymize_leaderboard,
+      d.status,
+      sec.strict_mode,
+      sec.require_fullscreen,
+      sec.max_tab_warnings,
+      sec.auto_submit_on_max_warnings,
+      sec.disable_copy_paste,
+      sec.disable_context_menu,
+      sec.enable_watermark,
+      sec.enable_activity_monitoring
+    );
+    if (d.results_release_mode) {
+      cols.push('results_release_mode');
+      vals.push(d.results_release_mode);
+    }
     if (qCols.hasQuizIsPublished) {
       cols.push('is_published');
       vals.push(isPublished);
@@ -3538,6 +3580,15 @@ registerExamsTestsRoutes(apiApp, {
   asyncHandler,
   writeAudit: (pool, req, action, entity, entityId, details) =>
     logAuditPg(pool, req.user, action, entity, entityId, req.user?.institute_ids?.[0] || null, details || {}),
+});
+
+registerExamSecurityRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
 });
 
 apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (req, res) => {

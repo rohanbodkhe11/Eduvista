@@ -314,6 +314,107 @@
   animation: clayDrawerSlide 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* Visible site-wide coaching website animations (compositor-only: transform & opacity) */
+.clay-reveal {
+  opacity: 0;
+  transform: translate3d(0, 28px, 0) scale(0.985);
+  transition:
+    opacity 680ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 680ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity, transform;
+}
+
+.clay-reveal.is-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+@keyframes clayHeroFloat {
+  0%, 100% { transform: translate3d(0, 0px, 0); }
+  50% { transform: translate3d(0, -7px, 0); }
+}
+
+.clay-hero-float {
+  animation: clayHeroFloat 5.5s ease-in-out infinite;
+}
+
+@keyframes clayKenBurns {
+  0% { transform: scale(1) translate3d(0, 0, 0); }
+  100% { transform: scale(1.065) translate3d(-1.2%, -0.8%, 0); }
+}
+
+.clay-kenburns {
+  animation: clayKenBurns 5.2s ease-out forwards;
+}
+
+@keyframes claySlideFade {
+  0% { opacity: 0.15; transform: scale(1.03); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+.clay-slide-enter {
+  animation: claySlideFade 650ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes claySlideProgress {
+  0% { transform: scaleX(0); }
+  100% { transform: scaleX(1); }
+}
+
+.clay-slide-progress {
+  transform-origin: left center;
+  animation: claySlideProgress 4.5s linear forwards;
+}
+
+@keyframes clayMarqueeLeft {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(-50%, 0, 0); }
+}
+
+@keyframes clayMarqueeRight {
+  0% { transform: translate3d(-50%, 0, 0); }
+  100% { transform: translate3d(0, 0, 0); }
+}
+
+.clay-marquee-viewport {
+  overflow: hidden;
+  width: 100%;
+  mask-image: linear-gradient(to right, transparent 0%, black 4%, black 96%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, black 4%, black 96%, transparent 100%);
+}
+
+.clay-marquee-track {
+  display: flex;
+  width: max-content;
+  gap: 1rem;
+  animation: clayMarqueeLeft 38s linear infinite;
+  will-change: transform;
+}
+
+.clay-marquee-track-reverse {
+  display: flex;
+  width: max-content;
+  gap: 1rem;
+  animation: clayMarqueeRight 42s linear infinite;
+  will-change: transform;
+}
+
+.clay-marquee-viewport:hover .clay-marquee-track,
+.clay-marquee-viewport:hover .clay-marquee-track-reverse,
+.clay-marquee-viewport:focus-within .clay-marquee-track,
+.clay-marquee-viewport:focus-within .clay-marquee-track-reverse {
+  animation-play-state: paused;
+}
+
+@keyframes clayCardZoom {
+  0% { opacity: 0; transform: translate3d(0, 14px, 0) scale(0.96); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+.clay-gallery-card {
+  animation: clayCardZoom 450ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 /* Smooth animated navy/blue/purple ambient canvas */
 @keyframes meshDrift {
   0% { transform: translate3d(0%, 0%, 0) scale(1); }
@@ -347,8 +448,20 @@
   .animate-mesh-drift,
   .animate-float-slow,
   .animate-ev-progress,
-  .clay-drawer-enter {
+  .clay-drawer-enter,
+  .clay-hero-float,
+  .clay-kenburns,
+  .clay-slide-enter,
+  .clay-slide-progress,
+  .clay-marquee-track,
+  .clay-marquee-track-reverse,
+  .clay-gallery-card {
     animation: none !important;
+  }
+  .clay-reveal {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
   }
   .clay-surface-interactive,
   .clay-btn,

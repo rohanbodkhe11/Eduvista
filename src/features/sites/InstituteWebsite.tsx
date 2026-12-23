@@ -25,6 +25,7 @@ import {
   Target,
   Layers,
   Laptop,
+  Images,
 } from 'lucide-react';
 import {
   INSTITUTE_SITE_CONFIGS,
@@ -37,6 +38,19 @@ import {
 } from './siteConfig';
 import { InstituteLogo } from './InstituteLogo';
 import { EnquiryForm } from './EnquiryForm';
+import {
+  UPLOADED_VIDEOS,
+  getPrioritizedPhotos,
+  type SitePhotoItem,
+} from './siteMedia';
+import {
+  AnimatedPhotoMarquee,
+  HeroMediaSlideshow,
+  MediaGallerySection,
+  MediaLightbox,
+  Reveal,
+  VideoGallerySection,
+} from './SiteMediaShowcase';
 import { formatINR } from '../../utils/format';
 
 interface PublicSiteData {
@@ -133,10 +147,9 @@ export function InstituteWebsite({
   const [searchOpen, setSearchOpen] = useState(false);
   const [expandedCourseId, setExpandedCourseId] = useState<string | null>(null);
   const [selectedEnquiryCourse, setSelectedEnquiryCourse] = useState<string>('');
-  const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [aboutImgFailed, setAboutImgFailed] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
-  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+  const [lightboxState, setLightboxState] = useState<{ items: SitePhotoItem[]; index: number } | null>(null);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -153,21 +166,20 @@ export function InstituteWebsite({
 
   // Prevent background scrolling when mobile menu or lightbox is open
   useEffect(() => {
-    if (!mobileMenuOpen && !lightboxImage) return;
+    if (!mobileMenuOpen && !lightboxState) return;
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prev;
     };
-  }, [mobileMenuOpen, lightboxImage]);
+  }, [mobileMenuOpen, lightboxState]);
 
-  // Keyboard Escape handling for mobile drawer, search popover, and image lightbox
+  // Keyboard Escape handling for mobile drawer and search popover
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setMobileMenuOpen(false);
         setSearchOpen(false);
-        setLightboxImage(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -187,9 +199,8 @@ export function InstituteWebsite({
   }, [searchOpen]);
 
   useEffect(() => {
-    setHeroImgFailed(false);
     setAboutImgFailed(false);
-    setLightboxImage(null);
+    setLightboxState(null);
     let cancelled = false;
     const cached = siteDataCache.get(slug);
     if (cached) {
@@ -316,26 +327,40 @@ export function InstituteWebsite({
     },
   ];
 
-  const galleryItems = [
-    {
-      src: config.heroImage,
-      alt: `${instName} — ${instLocation} official admission banner`,
-      caption: `${instName} Official Banner`,
-      subtitle: `${instLocation} · Academic Year ${academicYear}`,
-      failed: heroImgFailed,
-      onError: () => setHeroImgFailed(true),
-      aspect: 'aspect-[16/9]',
-    },
-    {
-      src: config.aboutImage,
-      alt: `${instName} campus learning environment`,
-      caption: `${instLocation} Campus Showcase`,
-      subtitle: 'Focused classroom learning for HSC, MHT-CET, NEET & JEE',
-      failed: aboutImgFailed,
-      onError: () => setAboutImgFailed(true),
-      aspect: 'aspect-[16/9]',
-    },
-  ];
+  const allPhotos = useMemo(() => getPrioritizedPhotos(slug), [slug]);
+
+  const heroSlides = useMemo(
+    () => [
+      {
+        src: config.heroImage,
+        title: `${instName} — ${instLocation}`,
+        subtitle: `Admissions Open ${academicYear} · MHT-CET (PCMB), HSC, NEET & JEE`,
+        isBanner: true,
+      },
+      ...allPhotos.slice(0, 6).map((p) => ({
+        src: p.src,
+        title: p.title,
+        subtitle: p.subtitle,
+        isBanner: p.category === 'achievers',
+      })),
+    ],
+    [config.heroImage, instName, instLocation, academicYear, allPhotos]
+  );
+
+  const openSingleLightbox = (src: string, title: string, subtitle = '') => {
+    const idx = allPhotos.findIndex((p) => p.src === src);
+    if (idx >= 0) {
+      setLightboxState({ items: allPhotos, index: idx });
+      return;
+    }
+    setLightboxState({
+      items: [
+        { id: 'hero-single', src, title, subtitle: subtitle || `${instName} · ${instLocation}`, category: 'classrooms', campus: slug },
+        ...allPhotos,
+      ],
+      index: 0,
+    });
+  };
 
   return (
     <div className="min-h-screen flex flex-col clay-canvas text-[#101B3D] w-full max-w-full">
@@ -732,42 +757,13 @@ export function InstituteWebsite({
                   </div>
                 </div>
 
-                {/* Right Official Unobstructed Banner Frame */}
+                {/* Right Animated Hero Banner & Real Class Photo Slideshow */}
                 <div className="lg:col-span-7 flex flex-col min-w-0">
-                  <div className="clay-media-frame h-full flex flex-col justify-center">
-                    {!heroImgFailed ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setLightboxImage({
-                            src: config.heroImage,
-                            alt: `${instName} — ${instLocation} official admission banner`,
-                          })
-                        }
-                        className="group relative block w-full overflow-hidden rounded-[14px] sm:rounded-[18px] bg-[#0B1430] focus-visible:outline-2 focus-visible:outline-[#2563EB]"
-                        aria-label={`View full size banner for ${instName}`}
-                      >
-                        <img
-                          src={config.heroImage}
-                          alt={`${instName} — ${instLocation} official admission banner`}
-                          loading="eager"
-                          fetchPriority="high"
-                          decoding="async"
-                          onError={() => setHeroImgFailed(true)}
-                          className="block w-full h-auto aspect-[16/9] object-contain mx-auto transition-transform duration-300 group-hover:scale-[1.015]"
-                        />
-                        <span className="absolute bottom-3 right-3 h-9 w-9 rounded-full bg-[#101B3D]/80 text-white flex items-center justify-center shadow-md opacity-90 group-hover:opacity-100 transition">
-                          <ZoomIn className="h-4 w-4" />
-                        </span>
-                      </button>
-                    ) : (
-                      <div className="aspect-[16/9] w-full rounded-[16px] clay-surface-navy flex flex-col items-center justify-center p-6 text-center">
-                        <GraduationCap className="h-12 w-12 text-[#F5B942]" />
-                        <div className="mt-3 font-bold text-xl sm:text-2xl text-white">{instName}</div>
-                        <div className="mt-1 text-sm text-slate-200">{instLocation} · {academicYear}</div>
-                      </div>
-                    )}
-                  </div>
+                  <HeroMediaSlideshow
+                    slides={heroSlides}
+                    instituteName={instName}
+                    onZoom={(src, title) => openSingleLightbox(src, title)}
+                  />
                 </div>
               </div>
 
@@ -798,24 +794,59 @@ export function InstituteWebsite({
                     sub: 'Admissions enquiry open',
                     color: '#D97706',
                   },
-                ].map((stat) => (
-                  <div key={stat.label} className="clay-surface-sm p-4 sm:p-5 min-w-0">
-                    <div
-                      className="font-extrabold tabular-nums leading-tight"
-                      style={{
-                        color: stat.color,
-                        fontSize: 'clamp(1.35rem, 2.4vw, 2rem)',
-                      }}
-                    >
-                      {stat.value}
+                ].map((stat, idx) => (
+                  <Reveal key={stat.label} delayMs={idx * 70}>
+                    <div className="clay-surface-sm clay-surface-interactive p-4 sm:p-5 min-w-0 h-full">
+                      <div
+                        className="font-extrabold tabular-nums leading-tight"
+                        style={{
+                          color: stat.color,
+                          fontSize: 'clamp(1.35rem, 2.4vw, 2rem)',
+                        }}
+                      >
+                        {stat.value}
+                      </div>
+                      <div className="mt-1 text-xs sm:text-sm font-bold text-[#101B3D] leading-snug">
+                        {stat.label}
+                      </div>
+                      <p className="mt-0.5 text-[11px] sm:text-xs text-[#465572] leading-snug">{stat.sub}</p>
                     </div>
-                    <div className="mt-1 text-xs sm:text-sm font-bold text-[#101B3D] leading-snug">
-                      {stat.label}
-                    </div>
-                    <p className="mt-0.5 text-[11px] sm:text-xs text-[#465572] leading-snug">{stat.sub}</p>
-                  </div>
+                  </Reveal>
                 ))}
               </div>
+            </section>
+
+            {/* Section 2: Video Highlights (Both Uploaded Real Classroom & Counselling Videos) */}
+            <VideoGallerySection videos={UPLOADED_VIDEOS} instituteName={instName} />
+
+            {/* Section 3: Continuous Dual-Row Animated Photo Reel (All Uploaded Photos) */}
+            <section className="w-full space-y-5">
+              <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8">
+                <Reveal>
+                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                    <div>
+                      <p className="text-xs sm:text-sm font-semibold text-[#6D5DF6]">Live Campus Reel</p>
+                      <h2
+                        className="mt-1 font-extrabold text-[#101B3D] leading-tight"
+                        style={{ fontSize: 'clamp(1.45rem, 2.8vw, 2.25rem)' }}
+                      >
+                        Classrooms, Seminars & Student Moments
+                      </h2>
+                    </div>
+                    <a
+                      href="#gallery-section"
+                      className="clay-btn clay-btn-light self-start sm:self-auto !min-h-[40px] text-xs"
+                    >
+                      <Images className="h-4 w-4" />
+                      <span>Browse All {allPhotos.length} Photos</span>
+                    </a>
+                  </div>
+                </Reveal>
+              </div>
+              <AnimatedPhotoMarquee
+                photos={allPhotos}
+                onOpenPhoto={(idx) => setLightboxState({ items: allPhotos, index: idx })}
+              />
             </section>
 
             {/* Offered Courses Section (Live from PostgreSQL) */}
@@ -935,54 +966,12 @@ export function InstituteWebsite({
               </div>
             </section>
 
-            {/* Campus Showcase Gallery (Real Verified Local Visuals Only) */}
-            <section className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8">
-              <div className="mb-6 sm:mb-8">
-                <p className="text-xs sm:text-sm font-semibold text-[#2563EB]">Campus Visuals</p>
-                <h2
-                  className="mt-1 font-extrabold text-[#101B3D] leading-tight"
-                  style={{ fontSize: 'clamp(1.45rem, 2.8vw, 2.25rem)' }}
-                >
-                  Gallery — {instName}
-                </h2>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                {galleryItems.map((img) => (
-                  <figure key={img.caption} className="clay-surface p-3.5 sm:p-4 min-w-0">
-                    {!img.failed ? (
-                      <button
-                        type="button"
-                        onClick={() => setLightboxImage({ src: img.src, alt: img.alt })}
-                        className="group relative block w-full overflow-hidden rounded-[16px] bg-[#0B1430] focus-visible:outline-2 focus-visible:outline-[#2563EB]"
-                        aria-label={`Open ${img.caption} in lightbox`}
-                      >
-                        <img
-                          src={img.src}
-                          alt={img.alt}
-                          loading="lazy"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
-                          onError={img.onError}
-                          className={`block w-full ${img.aspect} object-cover transition-transform duration-300 group-hover:scale-[1.03]`}
-                        />
-                        <span className="absolute bottom-3 right-3 h-9 w-9 rounded-full bg-[#101B3D]/80 text-white flex items-center justify-center shadow-md">
-                          <ZoomIn className="h-4 w-4" />
-                        </span>
-                      </button>
-                    ) : (
-                      <div className={`${img.aspect} w-full rounded-[16px] clay-inset flex flex-col items-center justify-center text-[#465572] p-4`}>
-                        <Building2 className="h-10 w-10 opacity-70" />
-                        <span className="mt-2 text-xs font-medium">{img.caption}</span>
-                      </div>
-                    )}
-                    <figcaption className="mt-3 px-1">
-                      <div className="text-sm font-bold text-[#101B3D]">{img.caption}</div>
-                      <div className="text-xs text-[#465572] mt-0.5">{img.subtitle}</div>
-                    </figcaption>
-                  </figure>
-                ))}
-              </div>
-            </section>
+            {/* Section 6: Category-Filtered Full Photo Gallery (All 21 Uploaded Photos) */}
+            <MediaGallerySection
+              photos={allPhotos}
+              instituteName={instName}
+              onOpenLightbox={(items, index) => setLightboxState({ items, index })}
+            />
 
             {/* Student & Teacher Digital Portal CTA Card */}
             <section className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8">
@@ -1123,7 +1112,7 @@ export function InstituteWebsite({
                 {!aboutImgFailed ? (
                   <button
                     type="button"
-                    onClick={() => setLightboxImage({ src: config.aboutImage, alt: `${instName} campus building` })}
+                    onClick={() => openSingleLightbox(config.aboutImage, `${instName} campus building`)}
                     className="relative w-full h-full overflow-hidden rounded-[16px] bg-[#0B1430] min-h-[240px]"
                     aria-label={`View ${instName} campus image`}
                   >
@@ -1211,6 +1200,14 @@ export function InstituteWebsite({
                 </div>
               )}
             </section>
+
+            {/* Full Animated Gallery & Videos on About Page too */}
+            <VideoGallerySection videos={UPLOADED_VIDEOS} instituteName={instName} />
+            <MediaGallerySection
+              photos={allPhotos}
+              instituteName={instName}
+              onOpenLightbox={(items, index) => setLightboxState({ items, index })}
+            />
           </div>
         )}
 
@@ -1689,36 +1686,15 @@ export function InstituteWebsite({
       </div>
 
       {/* ------------------------------------------------------------------ */}
-      {/* TOUCH-FRIENDLY IMAGE LIGHTBOX MODAL                                */}
+      {/* TOUCH & KEYBOARD FRIENDLY CAROUSEL LIGHTBOX MODAL                  */}
       {/* ------------------------------------------------------------------ */}
-      {lightboxImage && (
-        <div
-          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#0B1430]/85 backdrop-blur-sm p-3 sm:p-6"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lightboxImage.alt}
-          onClick={() => setLightboxImage(null)}
-        >
-          <div
-            className="relative w-full max-w-5xl max-h-[90dvh] flex flex-col items-center"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button
-              type="button"
-              onClick={() => setLightboxImage(null)}
-              aria-label="Close image preview"
-              className="clay-btn clay-btn-light !min-h-[44px] !h-11 !w-11 !p-0 !rounded-full self-end mb-2.5"
-            >
-              <X className="h-5 w-5" />
-            </button>
-            <img
-              src={lightboxImage.src}
-              alt={lightboxImage.alt}
-              className="w-auto max-w-full max-h-[78dvh] rounded-2xl object-contain shadow-2xl bg-[#0B1430]"
-            />
-            <p className="mt-3 text-xs sm:text-sm text-slate-200 text-center">{lightboxImage.alt}</p>
-          </div>
-        </div>
+      {lightboxState && (
+        <MediaLightbox
+          items={lightboxState.items}
+          index={lightboxState.index}
+          onChangeIndex={(next) => setLightboxState((prev) => (prev ? { ...prev, index: next } : null))}
+          onClose={() => setLightboxState(null)}
+        />
       )}
     </div>
   );

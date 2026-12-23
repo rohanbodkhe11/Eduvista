@@ -8,6 +8,7 @@ export interface InstituteThemeConfig {
   displayName: string;
   defaultLocation: string;
   subdomain: string;
+  logoImage?: string;
   heroImage: string;
   aboutImage: string;
   heroHeadline: string;
@@ -33,6 +34,7 @@ export const INSTITUTE_SITE_CONFIGS: Record<InstituteSlug, InstituteThemeConfig>
     displayName: 'Excellence Coaching Classes',
     defaultLocation: 'Galle Borgaon',
     subdomain: 'excellence.eduvista-bice.vercel.app',
+    logoImage: '/assets/aistudio/excellence_logo_dd9e8321.jpeg',
     heroImage: '/assets/aistudio/excellence_hero_banner_1920x1080_754768c0.jpg',
     aboutImage: '/src/assets/images/excellence_campus_hero_1797920085868.jpg',
     heroHeadline: 'Welcome to Excellence Coaching Classes — Learn & Achieve',

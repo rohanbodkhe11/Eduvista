@@ -862,9 +862,12 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           'source_method',
           'approval_status',
           'verification_status',
+          'practice_published',
+          'practice_published_at',
           'is_ai_generated',
           'created_by_account_id',
         ];
+        const isApproved = d.approval_status === 'approved';
         const vals: unknown[] = [
           d.stem.trim(),
           qCode,
@@ -886,7 +889,9 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           d.language,
           'manual',
           d.approval_status,
-          d.approval_status === 'approved' ? 'verified' : 'pending_review',
+          isApproved ? 'verified' : 'pending_review',
+          isApproved,
+          isApproved ? new Date().toISOString() : null,
           false,
           req.user!.id,
         ];
@@ -1030,6 +1035,8 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           if (d.approval_status === 'approved') {
             add('reviewed_by_account_id', req.user!.id);
             sets.push(`reviewed_at = now()`);
+            sets.push(`practice_published = true`);
+            sets.push(`practice_published_at = COALESCE(practice_published_at, now())`);
           }
         }
 
@@ -1238,9 +1245,13 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       } else {
         const status = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'pending_review';
         const ver = status === 'approved' ? 'verified' : status === 'rejected' ? 'rejected' : 'pending_review';
+        const pubSql =
+          status === 'approved'
+            ? `, practice_published = true, practice_published_at = COALESCE(practice_published_at, now())`
+            : '';
         const r = await pool.query(
           `UPDATE public.questions
-           SET approval_status = $1, verification_status = $2, reviewed_by_account_id = $3, reviewed_at = now(), updated_at = now()
+           SET approval_status = $1, verification_status = $2, reviewed_by_account_id = $3, reviewed_at = now(), updated_at = now()${pubSql}
            WHERE id = ANY($4::uuid[])`,
           [status, ver, req.user!.id, ids]
         );

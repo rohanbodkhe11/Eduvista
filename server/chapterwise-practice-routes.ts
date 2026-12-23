@@ -47,6 +47,7 @@ const PRACTICE_ALLOWED_TYPES = [
   'assertion_reason',
   'numerical',
   'fill_blank',
+  'mcq',
 ];
 
 function shuffleArray<T>(arr: T[]): T[] {
@@ -128,9 +129,7 @@ async function resolveStudentScope(pool: Pool, user: AuthUser): Promise<StudentS
 
 function isQuestionVisibleToStudent(q: Record<string, any>, scope: StudentScope): boolean {
   const instIds: string[] = Array.isArray(q.practice_institute_ids) ? q.practice_institute_ids.map(String) : [];
-  const qInstId = q.institute_id ? String(q.institute_id) : null;
-  if (instIds.length > 0 && scope.instituteId && !instIds.includes(scope.instituteId)) return false;
-  if (instIds.length === 0 && qInstId && scope.instituteId && qInstId !== scope.instituteId) return false;
+  if (instIds.length > 0 && (!scope.instituteId || !instIds.includes(scope.instituteId))) return false;
 
   const courseIds: string[] = Array.isArray(q.practice_course_ids) ? q.practice_course_ids.map(String) : [];
   if (courseIds.length > 0 && (!scope.courseId || !courseIds.includes(scope.courseId))) return false;
@@ -281,7 +280,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
              AND COALESCE(q.is_archived, false) = false
              AND q.approval_status = 'approved'
              AND COALESCE(q.practice_published, false) = true
-             AND q.question_type = ANY($1::text[])`,
+             AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])`,
           [PRACTICE_ALLOWED_TYPES]
         ),
         pool.query(`SELECT * FROM public.practice_visibility_rules`),
@@ -438,9 +437,8 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
              AND COALESCE(q.is_archived, false) = false
              AND q.approval_status = 'approved'
              AND COALESCE(q.practice_published, false) = false
-             AND q.question_type = ANY($1::text[])
-             AND (q.institute_id IS NULL OR ($2::uuid IS NOT NULL AND q.institute_id = $2::uuid))`,
-          [PRACTICE_ALLOWED_TYPES, scope.instituteId || null]
+             AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])`,
+          [PRACTICE_ALLOWED_TYPES]
         );
         unpublishedAvailableCount = Number(unpubRes.rows[0]?.cnt || 0);
       }
@@ -524,7 +522,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
            AND COALESCE(q.is_archived, false) = false
            AND q.approval_status = 'approved'
            AND COALESCE(q.practice_published, false) = true
-           AND q.question_type = ANY($1::text[])
+           AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])
            AND lower(trim(COALESCE(NULLIF(q.exam_name, ''), NULLIF(q.exam_category, ''), 'General'))) = lower(trim($2))
            AND lower(trim(${subjCond})) = lower(trim($3))
            AND lower(trim(${chapCond})) = lower(trim($4))`,
@@ -1402,7 +1400,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
            ${chapJoin}
            WHERE q.source_bank_question_id IS NULL
              AND COALESCE(q.is_archived, false) = false
-             AND q.question_type = ANY($1::text[])
+             AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])
            GROUP BY 1, 2, 3
            ORDER BY 1, 2, 3`,
           [PRACTICE_ALLOWED_TYPES]
@@ -1531,7 +1529,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
          WHERE q.source_bank_question_id IS NULL
            AND COALESCE(q.is_archived, false) = false
            AND ${approvalCond}
-           AND q.question_type = ANY($${params.length}::text[])
+           AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($${params.length}::text[])
            AND lower(trim(COALESCE(NULLIF(q.exam_name, ''), NULLIF(q.exam_category, ''), 'General'))) = lower(trim($1))
            AND lower(trim(${subjWhereExpr})) = lower(trim($2))
            AND lower(trim(${chapWhereExpr})) = lower(trim($3))`,
@@ -1586,7 +1584,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       const conds: string[] = [
         `q.source_bank_question_id IS NULL`,
         `COALESCE(q.is_archived, false) = false`,
-        `q.question_type = ANY($1::text[])`,
+        `COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])`,
         d.approve_pending ? `q.approval_status IN ('approved','pending_review','draft')` : `q.approval_status = 'approved'`,
       ];
 

@@ -13,6 +13,7 @@ import {
   SUBJECT_INVALID_MSG,
   type QuestionSchemaInfo,
 } from './quiz-schema.js';
+import { ensureExamsTestsSchema } from './exams-schema.js';
 import { parseQuestionBankPdf, type ParsedBankQuestion, type ParsedChapterSummary } from './pdf-question-parser.js';
 import { uploadPdfToSupabaseStorage } from './storage.js';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
@@ -955,7 +956,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
       }
       const d = parsed.data;
       const pool = requirePool();
-      await ensureQuestionBankImportSchema(pool);
+      await ensureExamsTestsSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
 
       const client = await pool.connect();
@@ -987,6 +988,9 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
           sets.push(`reviewed_at = now()`);
           if (qCols.hasQuestionIsPublished) {
             addSet('is_published', d.approval_status === 'approved');
+          }
+          if (d.approval_status === 'approved') {
+            sets.push(`practice_published = true`, `practice_published_at = COALESCE(practice_published_at, now())`);
           }
         }
         if (d.correct_option_label !== undefined) addSet('correct_option_label', d.correct_option_label);
@@ -1105,10 +1109,15 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         conds.push(`is_flagged = false AND correct_option_label IS NOT NULL`);
       }
 
+      await ensureExamsTestsSchema(pool);
       const pubCol = qCols.hasQuestionIsPublished ? `, is_published = ($1 = 'approved')` : '';
+      const practiceCol =
+        d.status === 'approved'
+          ? `, practice_published = true, practice_published_at = COALESCE(practice_published_at, now())`
+          : '';
       const upd = await pool.query(
         `UPDATE questions
-         SET approval_status = $1, reviewed_by_account_id = $2, reviewed_at = now()${pubCol}
+         SET approval_status = $1, reviewed_by_account_id = $2, reviewed_at = now()${pubCol}${practiceCol}
          WHERE ${conds.join(' AND ')}`,
         params
       );

@@ -419,5 +419,66 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
   for (const sql of rlsStatements) {
     await safeQuery(pool, 'rls', sql);
   }
+
+  // 7. One-time idempotent backfill: make already-approved objective Question Bank questions
+  // visible in Chapterwise Practice by default, while preserving any future teacher unpublish choices.
+  await safeQuery(
+    pool,
+    'create_schema_migrations',
+    `CREATE TABLE IF NOT EXISTS public.app_schema_migrations (
+       key text PRIMARY KEY,
+       applied_at timestamptz NOT NULL DEFAULT now()
+     )`
+  );
+  await safeQuery(pool, 'rls_schema_migrations', `ALTER TABLE public.app_schema_migrations ENABLE ROW LEVEL SECURITY`);
+  await safeQuery(pool, 'rls_schema_migrations_drop', `DROP POLICY IF EXISTS app_schema_migrations_deny_all ON public.app_schema_migrations`);
+  await safeQuery(pool, 'rls_schema_migrations_create', `CREATE POLICY app_schema_migrations_deny_all ON public.app_schema_migrations FOR ALL USING (false)`);
+
+  try {
+    const marker = await pool.query(
+      `INSERT INTO public.app_schema_migrations (key)
+       VALUES ('publish_approved_qb_for_practice_v1')
+       ON CONFLICT (key) DO NOTHING
+       RETURNING key`
+    );
+    if (marker.rows.length > 0) {
+      const upd = await pool.query(
+        `UPDATE public.questions
+         SET practice_published = true,
+             practice_published_at = COALESCE(practice_published_at, now())
+         WHERE source_bank_question_id IS NULL
+           AND COALESCE(is_archived, false) = false
+           AND approval_status = 'approved'
+           AND question_type = ANY($1::text[])
+           AND COALESCE(practice_published, false) = false`,
+        [['single_mcq', 'multi_mcq', 'true_false', 'assertion_reason', 'numerical', 'fill_blank']]
+      );
+      console.log(`[exams-schema] One-time backfill published ${upd.rowCount || 0} approved Question Bank question(s) for Chapterwise Practice.`);
+    }
+
+    const markerV2 = await pool.query(
+      `INSERT INTO public.app_schema_migrations (key)
+       VALUES ('publish_approved_qb_for_practice_v2')
+       ON CONFLICT (key) DO NOTHING
+       RETURNING key`
+    );
+    if (markerV2.rows.length > 0) {
+      const upd2 = await pool.query(
+        `UPDATE public.questions
+         SET practice_published = true,
+             practice_published_at = COALESCE(practice_published_at, now())
+         WHERE source_bank_question_id IS NULL
+           AND COALESCE(is_archived, false) = false
+           AND approval_status = 'approved'
+           AND COALESCE(NULLIF(trim(question_type::text), ''), 'single_mcq') = ANY($1::text[])
+           AND COALESCE(practice_published, false) = false`,
+        [['single_mcq', 'multi_mcq', 'true_false', 'assertion_reason', 'numerical', 'fill_blank', 'mcq']]
+      );
+      console.log(`[exams-schema] Backfill v2 published ${upd2.rowCount || 0} approved Question Bank question(s) for Chapterwise Practice.`);
+    }
+  } catch (err) {
+    console.warn('[exams-schema] One-time practice backfill warning:', err instanceof Error ? err.message : String(err));
+  }
+
   clearQuizSchemaCache();
 }

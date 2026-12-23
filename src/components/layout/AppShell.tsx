@@ -5,6 +5,7 @@ import {
   GraduationCap,
   Users,
   BookOpen,
+  BookOpenCheck,
   FolderOpen,
   ClipboardCheck,
   Wallet,
@@ -41,6 +42,7 @@ export type NavRoute =
   | 'fees'
   | 'payroll'
   | 'ai-quiz'
+  | 'practice'
   | 'exams'
   | 'leaderboards'
   | 'notifications'
@@ -144,6 +146,15 @@ const NAV_ITEMS: NavItem[] = [
       hover: 'hover:bg-purple-50/80 hover:text-purple-700 dark:hover:bg-purple-500/10 dark:hover:text-purple-200',
       active: 'bg-gradient-to-r from-[#7C3AED] to-fuchsia-600 text-white shadow-md shadow-purple-500/25',
       bar: 'bg-fuchsia-300',
+    },
+  },
+  {
+    id: 'practice', label: 'Chapterwise Practice', icon: BookOpenCheck, roles: ['student'], group: 'Assessment',
+    color: {
+      iconBg: 'bg-sky-100 dark:bg-sky-500/20', iconText: 'text-sky-600 dark:text-sky-300',
+      hover: 'hover:bg-sky-50/80 hover:text-sky-700 dark:hover:bg-sky-500/10 dark:hover:text-sky-200',
+      active: 'bg-gradient-to-r from-[#2563EB] to-[#7C3AED] text-white shadow-md shadow-blue-500/25',
+      bar: 'bg-sky-300',
     },
   },
   {

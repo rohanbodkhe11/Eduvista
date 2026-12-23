@@ -327,13 +327,22 @@ export function DashboardOverview({
             </button>
           )}
           {role === 'student' && (
-            <button
-              type="button"
-              onClick={() => onNavigate('exams')}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 transition whitespace-nowrap"
-            >
-              Start Examination
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => onNavigate('practice')}
+                className="rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-500/15 px-4 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition whitespace-nowrap"
+              >
+                Chapterwise Practice
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('exams')}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 transition whitespace-nowrap"
+              >
+                Start Examination
+              </button>
+            </>
           )}
         </div>
       </div>

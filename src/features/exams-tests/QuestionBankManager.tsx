@@ -59,6 +59,7 @@ export interface CentralBankQuestion {
   is_flagged: boolean;
   flag_reason: string | null;
   approval_status: string;
+  practice_published?: boolean;
   is_archived: boolean;
   exam_usage_count: number;
   options: Array<{ id: string; label: string; text: string; is_correct: boolean; assets: QuestionAssetDTO[] }>;
@@ -355,7 +356,9 @@ export function QuestionBankManager({ onNotify }: Props) {
     }
   };
 
-  const runBulkAction = async (action: 'approve' | 'pending_review' | 'archive' | 'restore') => {
+  const runBulkAction = async (
+    action: 'approve' | 'pending_review' | 'archive' | 'restore' | 'publish_practice' | 'unpublish_practice'
+  ) => {
     if (selectedIds.length === 0) return;
     setBusyBulk(true);
     try {
@@ -505,6 +508,8 @@ export function QuestionBankManager({ onNotify }: Props) {
           <span className="font-semibold text-blue-900 dark:text-blue-200">{selectedIds.length} question(s) selected</span>
           <div className="flex flex-wrap gap-2">
             <button disabled={busyBulk} type="button" onClick={() => runBulkAction('approve')} className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white">Approve</button>
+            <button disabled={busyBulk} type="button" onClick={() => runBulkAction('publish_practice')} className="rounded-lg bg-[#2563EB] px-3 py-1.5 font-semibold text-white">Publish for Practice</button>
+            <button disabled={busyBulk} type="button" onClick={() => runBulkAction('unpublish_practice')} className="rounded-lg border border-blue-300 bg-white px-3 py-1.5 font-semibold text-blue-700">Unpublish Practice</button>
             <button disabled={busyBulk} type="button" onClick={() => runBulkAction('pending_review')} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold text-amber-700">Mark Pending</button>
             <button disabled={busyBulk} type="button" onClick={() => runBulkAction('archive')} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700">Archive</button>
             <button disabled={busyBulk} type="button" onClick={() => runBulkAction('restore')} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700">Restore</button>
@@ -575,6 +580,11 @@ export function QuestionBankManager({ onNotify }: Props) {
                     <span className={`font-semibold capitalize ${q.approval_status === 'approved' ? 'text-emerald-600' : 'text-amber-600'}`}>
                       {q.is_archived ? 'Archived' : q.approval_status.replace('_', ' ')}
                     </span>
+                    {!q.is_archived && q.practice_published && (
+                      <span className="rounded-md bg-blue-100 dark:bg-blue-500/20 px-2 py-0.5 text-[11px] font-semibold text-[#2563EB] dark:text-blue-300">
+                        Practice Live
+                      </span>
+                    )}
                     {q.exam_usage_count > 0 && (
                       <span className="text-[11px] font-semibold text-blue-600">Used in {q.exam_usage_count} exam(s)</span>
                     )}

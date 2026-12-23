@@ -219,10 +219,96 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['att_rules_ack', `ALTER TABLE public.quiz_attempts ADD COLUMN IF NOT EXISTS rules_accepted_at timestamptz`],
     ['att_violations', `ALTER TABLE public.quiz_attempts ADD COLUMN IF NOT EXISTS violation_count integer NOT NULL DEFAULT 0`],
     ['att_sub_reason', `ALTER TABLE public.quiz_attempts ADD COLUMN IF NOT EXISTS submission_reason text NOT NULL DEFAULT 'manual'`],
+    // Student Chapterwise Practice publishing & visibility controls on Central Question Bank (zero duplication)
+    ['q_prac_pub', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS practice_published boolean NOT NULL DEFAULT false`],
+    ['q_prac_pub_at', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS practice_published_at timestamptz`],
+    ['q_prac_insts', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS practice_institute_ids uuid[] NOT NULL DEFAULT '{}'::uuid[]`],
+    ['q_prac_courses', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS practice_course_ids uuid[] NOT NULL DEFAULT '{}'::uuid[]`],
+    ['q_prac_batches', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS practice_batch_ids uuid[] NOT NULL DEFAULT '{}'::uuid[]`],
+    ['q_prac_classes', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS practice_class_standards text[] NOT NULL DEFAULT '{}'::text[]`],
   ];
   for (const [label, sql] of quizAlters) {
     await safeQuery(pool, label, sql);
   }
+
+  // Practice visibility & marking policy rules (controlled by Class Owner / Teachers)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.practice_visibility_rules (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      institute_id uuid REFERENCES public.institutes(id) ON DELETE CASCADE,
+      exam_name text NOT NULL,
+      subject_name text,
+      course_id uuid REFERENCES public.courses(id) ON DELETE SET NULL,
+      class_standard text,
+      batch_id uuid REFERENCES public.batches(id) ON DELETE SET NULL,
+      is_enabled boolean NOT NULL DEFAULT true,
+      default_duration_minutes integer,
+      negative_marking_enabled boolean NOT NULL DEFAULT false,
+      negative_marks_per_wrong numeric(5,2) NOT NULL DEFAULT 0.00,
+      show_pass_fail boolean NOT NULL DEFAULT false,
+      passing_percentage numeric(5,2),
+      updated_by_account_id uuid,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
+
+  // Student Chapterwise Practice Attempts (reuses Question Bank IDs without duplication)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.student_practice_attempts (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      student_id uuid NOT NULL,
+      institute_id uuid REFERENCES public.institutes(id) ON DELETE SET NULL,
+      exam_name text NOT NULL,
+      subject_name text NOT NULL,
+      subject_id uuid,
+      chapter_name text NOT NULL,
+      chapter_id uuid,
+      difficulty text NOT NULL DEFAULT 'mixed'
+        CHECK (difficulty IN ('easy','medium','hard','mixed')),
+      practice_mode text NOT NULL DEFAULT 'all'
+        CHECK (practice_mode IN ('all','unanswered')),
+      question_ids_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+      option_orders_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+      answers_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+      total_questions integer NOT NULL DEFAULT 0,
+      answered_count integer NOT NULL DEFAULT 0,
+      correct_count integer NOT NULL DEFAULT 0,
+      incorrect_count integer NOT NULL DEFAULT 0,
+      unanswered_count integer NOT NULL DEFAULT 0,
+      marks_obtained numeric(8,2) NOT NULL DEFAULT 0.00,
+      total_marks numeric(8,2) NOT NULL DEFAULT 0.00,
+      percentage numeric(6,2) NOT NULL DEFAULT 0.00,
+      accuracy numeric(6,2) NOT NULL DEFAULT 0.00,
+      is_timed boolean NOT NULL DEFAULT false,
+      duration_minutes integer,
+      negative_marking_enabled boolean NOT NULL DEFAULT false,
+      negative_marks_per_wrong numeric(5,2) NOT NULL DEFAULT 0.00,
+      show_pass_fail boolean NOT NULL DEFAULT false,
+      passing_percentage numeric(5,2),
+      passed boolean,
+      time_taken_seconds integer NOT NULL DEFAULT 0,
+      status text NOT NULL DEFAULT 'in_progress'
+        CHECK (status IN ('in_progress','submitted','abandoned')),
+      started_at timestamptz NOT NULL DEFAULT now(),
+      server_deadline_at timestamptz,
+      submitted_at timestamptz,
+      last_activity_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
+
+  // Fast per-student per-question practice history for "unanswered only" & progress tracking
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.student_practice_question_history (
+      student_id uuid NOT NULL,
+      question_id uuid NOT NULL REFERENCES public.questions(id) ON DELETE CASCADE,
+      attempt_count integer NOT NULL DEFAULT 1,
+      correct_count integer NOT NULL DEFAULT 0,
+      last_is_correct boolean NOT NULL DEFAULT false,
+      last_attempt_id uuid REFERENCES public.student_practice_attempts(id) ON DELETE SET NULL,
+      last_attempted_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (student_id, question_id)
+    )
+  `);
 
   // Server-authoritative exam activity monitoring log
   await pool.query(`
@@ -285,6 +371,7 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
   // 5. Indexes
   const indexes: Array<[string, string]> = [
     ['idx_qb_filters', `CREATE INDEX IF NOT EXISTS idx_questions_qb_filters ON public.questions(exam_name, subject_name, chapter_name, approval_status, is_archived, has_diagram) WHERE source_bank_question_id IS NULL`],
+    ['idx_q_prac_pub', `CREATE INDEX IF NOT EXISTS idx_questions_practice_pub ON public.questions(exam_name, subject_name, chapter_name, difficulty) WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false AND approval_status = 'approved' AND practice_published = true`],
     ['idx_q_code', `CREATE INDEX IF NOT EXISTS idx_questions_code ON public.questions(question_code) WHERE question_code IS NOT NULL`],
     ['idx_qa_q_order', `CREATE INDEX IF NOT EXISTS idx_question_assets_q_order ON public.question_assets(question_id, display_order)`],
     ['idx_qa_opt', `CREATE INDEX IF NOT EXISTS idx_question_assets_option ON public.question_assets(option_id) WHERE option_id IS NOT NULL`],
@@ -293,6 +380,10 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['idx_eq_question', `CREATE INDEX IF NOT EXISTS idx_exam_questions_question ON public.exam_questions(question_id)`],
     ['idx_eal_attempt_time', `CREATE INDEX IF NOT EXISTS idx_exam_activity_logs_attempt_time ON public.exam_activity_logs(attempt_id, created_at ASC)`],
     ['idx_eal_quiz_student', `CREATE INDEX IF NOT EXISTS idx_exam_activity_logs_quiz_student ON public.exam_activity_logs(quiz_id, student_id)`],
+    ['idx_spa_student_time', `CREATE INDEX IF NOT EXISTS idx_practice_attempts_student_time ON public.student_practice_attempts(student_id, started_at DESC)`],
+    ['idx_spa_scope', `CREATE INDEX IF NOT EXISTS idx_practice_attempts_scope ON public.student_practice_attempts(exam_name, subject_name, chapter_name, status)`],
+    ['idx_spqh_student', `CREATE INDEX IF NOT EXISTS idx_practice_qhist_student ON public.student_practice_question_history(student_id, last_attempted_at DESC)`],
+    ['idx_pvr_exam', `CREATE INDEX IF NOT EXISTS idx_practice_visibility_exam ON public.practice_visibility_rules(exam_name, subject_name)`],
   ];
   for (const [label, sql] of indexes) {
     await safeQuery(pool, label, sql);
@@ -305,6 +396,9 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     `ALTER TABLE public.question_import_pages ENABLE ROW LEVEL SECURITY`,
     `ALTER TABLE public.exam_questions ENABLE ROW LEVEL SECURITY`,
     `ALTER TABLE public.exam_activity_logs ENABLE ROW LEVEL SECURITY`,
+    `ALTER TABLE public.practice_visibility_rules ENABLE ROW LEVEL SECURITY`,
+    `ALTER TABLE public.student_practice_attempts ENABLE ROW LEVEL SECURITY`,
+    `ALTER TABLE public.student_practice_question_history ENABLE ROW LEVEL SECURITY`,
     `DROP POLICY IF EXISTS question_assets_deny_all ON public.question_assets`,
     `CREATE POLICY question_assets_deny_all ON public.question_assets FOR ALL USING (false)`,
     `DROP POLICY IF EXISTS question_asset_blobs_deny_all ON public.question_asset_blobs`,
@@ -315,6 +409,12 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     `CREATE POLICY exam_questions_deny_all ON public.exam_questions FOR ALL USING (false)`,
     `DROP POLICY IF EXISTS exam_activity_logs_deny_all ON public.exam_activity_logs`,
     `CREATE POLICY exam_activity_logs_deny_all ON public.exam_activity_logs FOR ALL USING (false)`,
+    `DROP POLICY IF EXISTS practice_visibility_rules_deny_all ON public.practice_visibility_rules`,
+    `CREATE POLICY practice_visibility_rules_deny_all ON public.practice_visibility_rules FOR ALL USING (false)`,
+    `DROP POLICY IF EXISTS student_practice_attempts_deny_all ON public.student_practice_attempts`,
+    `CREATE POLICY student_practice_attempts_deny_all ON public.student_practice_attempts FOR ALL USING (false)`,
+    `DROP POLICY IF EXISTS student_practice_question_history_deny_all ON public.student_practice_question_history`,
+    `CREATE POLICY student_practice_question_history_deny_all ON public.student_practice_question_history FOR ALL USING (false)`,
   ];
   for (const sql of rlsStatements) {
     await safeQuery(pool, 'rls', sql);

@@ -318,6 +318,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       }
 
       // Security check: students may only fetch diagrams belonging to an exam assigned to their institute
+      // OR an approved, published Chapterwise Practice question visible to their institute/course/batch/class
       if (req.user!.role === 'student') {
         const studentInstIds = req.user!.institute_ids || [];
         const allowedRes = await pool.query(
@@ -330,7 +331,30 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
            LIMIT 1`,
           [asset.question_id, studentInstIds]
         );
-        if (!allowedRes.rows[0]) {
+        let allowed = Boolean(allowedRes.rows[0]);
+        if (!allowed && req.user!.student_id) {
+          const stRes = await pool.query(
+            `SELECT institute_id, course_id, batch_id, class_standard FROM public.students WHERE id = $1 LIMIT 1`,
+            [req.user!.student_id]
+          );
+          const st = stRes.rows[0];
+          const pracRes = await pool.query(
+            `SELECT 1 FROM public.questions q
+             WHERE q.id = $1
+               AND q.source_bank_question_id IS NULL
+               AND COALESCE(q.is_archived, false) = false
+               AND q.approval_status = 'approved'
+               AND COALESCE(q.practice_published, false) = true
+               AND (q.practice_institute_ids IS NULL OR array_length(q.practice_institute_ids, 1) IS NULL OR ($2::uuid IS NOT NULL AND $2::uuid = ANY(q.practice_institute_ids)))
+               AND (q.practice_course_ids IS NULL OR array_length(q.practice_course_ids, 1) IS NULL OR ($3::uuid IS NOT NULL AND $3::uuid = ANY(q.practice_course_ids)))
+               AND (q.practice_batch_ids IS NULL OR array_length(q.practice_batch_ids, 1) IS NULL OR ($4::uuid IS NOT NULL AND $4::uuid = ANY(q.practice_batch_ids)))
+               AND (q.practice_class_standards IS NULL OR array_length(q.practice_class_standards, 1) IS NULL OR ($5::text IS NOT NULL AND $5::text = ANY(q.practice_class_standards)))
+             LIMIT 1`,
+            [asset.question_id, st?.institute_id || null, st?.course_id || null, st?.batch_id || null, st?.class_standard || null]
+          );
+          allowed = Boolean(pracRes.rows[0]);
+        }
+        if (!allowed) {
           res.status(403).json({ error: 'You do not have access to this diagram.' });
           return;
         }
@@ -655,6 +679,8 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
                 q.exam_name, q.exam_category, ${qCols.hasQuestionSubjectId ? 'q.subject_id,' : 'NULL::uuid AS subject_id,'} q.subject_name, q.standard, q.chapter_name, q.chapter_number, q.topic,
                 q.language, q.source_method, q.source_pdf_id, q.source_page_number, q.original_question_number,
                 q.has_diagram, q.diagram_count, q.is_flagged, q.flag_reason, q.approval_status, q.verification_status,
+                COALESCE(q.practice_published, false) AS practice_published, q.practice_published_at,
+                q.practice_institute_ids, q.practice_course_ids, q.practice_batch_ids, q.practice_class_standards,
                 q.is_archived, q.archived_at, q.created_by_account_id, q.created_at, q.updated_at,
                 src.filename AS source_pdf_filename,
                 (SELECT count(*)::int FROM public.exam_questions eq WHERE eq.question_id = q.id) AS exam_usage_count
@@ -1148,7 +1174,15 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
     asyncHandler(async (req, res) => {
       const schema = z.object({
         question_ids: z.array(z.string().uuid()).min(1).max(200),
-        action: z.enum(['approve', 'pending_review', 'reject', 'archive', 'restore']),
+        action: z.enum([
+          'approve',
+          'pending_review',
+          'reject',
+          'archive',
+          'restore',
+          'publish_practice',
+          'unpublish_practice',
+        ]),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -1164,6 +1198,32 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         const r = await pool.query(
           `UPDATE public.questions SET is_archived = $1, archived_at = $2, updated_at = now() WHERE id = ANY($3::uuid[])`,
           [flag, flag ? new Date().toISOString() : null, ids]
+        );
+        count = r.rowCount || 0;
+      } else if (action === 'publish_practice') {
+        const r = await pool.query(
+          `UPDATE public.questions
+           SET practice_published = true,
+               practice_published_at = COALESCE(practice_published_at, now()),
+               approval_status = CASE WHEN approval_status IN ('draft','pending_review') THEN 'approved' ELSE approval_status END,
+               verification_status = CASE WHEN verification_status IN ('draft','pending_review') THEN 'verified' ELSE verification_status END,
+               reviewed_by_account_id = COALESCE(reviewed_by_account_id, $1),
+               reviewed_at = COALESCE(reviewed_at, now()),
+               updated_at = now()
+           WHERE id = ANY($2::uuid[])
+             AND source_bank_question_id IS NULL
+             AND COALESCE(is_archived, false) = false`,
+          [req.user!.id, ids]
+        );
+        count = r.rowCount || 0;
+      } else if (action === 'unpublish_practice') {
+        const r = await pool.query(
+          `UPDATE public.questions
+           SET practice_published = false,
+               practice_published_at = NULL,
+               updated_at = now()
+           WHERE id = ANY($1::uuid[])`,
+          [ids]
         );
         count = r.rowCount || 0;
       } else {

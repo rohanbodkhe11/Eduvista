@@ -41,6 +41,7 @@ import {
   registerExamSecurityRoutes,
   resolveNewExamSecurity,
 } from './exam-security-routes.js';
+import { registerChapterwisePracticeRoutes } from './chapterwise-practice-routes.js';
 import {
   ensurePerformanceIndexes,
   getServerCache,
@@ -3589,6 +3590,17 @@ registerExamSecurityRoutes(apiApp, {
   canAccessInstitute,
   isValidUuid,
   asyncHandler,
+});
+
+registerChapterwisePracticeRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+  writeAudit: (pool, req, action, entity, entityId, details) =>
+    logAuditPg(pool, req.user, action, entity, entityId, req.user?.institute_ids?.[0] || null, details || {}),
 });
 
 apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (req, res) => {

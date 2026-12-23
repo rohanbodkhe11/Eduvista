@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Archive,
   BarChart3,
+  BookOpenCheck,
   CalendarClock,
   ClipboardCheck,
   Database,
@@ -37,11 +38,13 @@ import { CreateExamWizard } from './CreateExamWizard';
 import { QuestionBankManager } from './QuestionBankManager';
 import { ExamSecuritySettingsSection } from './ExamSecuritySettingsSection';
 import { ExamActivityTimelineModal } from './ExamActivityTimelineModal';
+import { PracticeAdminPanel } from '../practice/PracticeAdminPanel';
 
 export type ExamsHubSection =
   | 'dashboard'
   | 'create'
   | 'bank'
+  | 'practice'
   | 'imports'
   | 'scheduled'
   | 'published'
@@ -386,6 +389,7 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
     { id: 'dashboard', label: 'Exam Dashboard', icon: LayoutDashboard },
     { id: 'create', label: 'Create New Exam', icon: FilePlus2 },
     { id: 'bank', label: 'Question Bank', icon: Database },
+    { id: 'practice', label: 'Chapterwise Practice', icon: BookOpenCheck },
     { id: 'imports', label: 'PDF Import History', icon: History },
     { id: 'scheduled', label: 'Scheduled Exams', icon: CalendarClock },
     { id: 'published', label: 'Published Exams', icon: Send },
@@ -626,6 +630,16 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
 
       {/* 3. CENTRAL QUESTION BANK */}
       {section === 'bank' && <QuestionBankManager onNotify={onNotify} />}
+
+      {/* 3b. CHAPTERWISE PRACTICE CONTROLS */}
+      {section === 'practice' && (
+        <PracticeAdminPanel
+          institutes={institutes}
+          courses={courses}
+          batches={batches}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* 4. PDF IMPORT HISTORY */}
       {section === 'imports' && (

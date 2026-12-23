@@ -24,6 +24,7 @@ const AttendancePage = lazy(() => import('./features/attendance/AttendancePage')
 const FeesPage = lazy(() => import('./features/fees/FeesPage').then((m) => ({ default: m.FeesPage })));
 const PayrollPage = lazy(() => import('./features/payroll/PayrollPage').then((m) => ({ default: m.PayrollPage })));
 const AiQuizPage = lazy(() => import('./features/ai-quiz/AiQuizPage').then((m) => ({ default: m.AiQuizPage })));
+const ChapterwisePracticePage = lazy(() => import('./features/practice/ChapterwisePracticePage').then((m) => ({ default: m.ChapterwisePracticePage })));
 const ExamsPage = lazy(() => import('./features/examinations/ExamsPage').then((m) => ({ default: m.ExamsPage })));
 const LeaderboardsPage = lazy(() => import('./features/examinations/LeaderboardsPage').then((m) => ({ default: m.LeaderboardsPage })));
 const NotificationsPage = lazy(() => import('./features/notifications/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
@@ -185,6 +186,8 @@ function AuthenticatedWorkspace() {
         return <PayrollPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} />;
       case 'ai-quiz':
         return <AiQuizPage institutes={institutes} courses={courses} subjects={subjects} chapters={chapters} batches={batches} onNotify={notify} />;
+      case 'practice':
+        return <ChapterwisePracticePage onNotify={notify} />;
       case 'exams':
         return <ExamsPage role={user.role} onNotify={notify} />;
       case 'leaderboards':

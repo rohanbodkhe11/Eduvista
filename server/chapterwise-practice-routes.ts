@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type { Express, RequestHandler } from 'express';
 import type { Pool } from 'pg';
 import { z } from 'zod';
@@ -212,6 +213,326 @@ function effectiveChapterName(row: Record<string, unknown>): string {
   return raw || 'General';
 }
 
+function opaqueKey(prefix: 'exam' | 'subj' | 'chap', seed: string): string {
+  const digest = crypto.createHash('sha256').update(`${prefix}:${seed}`).digest('hex').slice(0, 16);
+  return `qb_${prefix}_${digest}`;
+}
+
+interface FilterDifficultyCounts {
+  mixed: number;
+  easy: number;
+  medium: number;
+  hard: number;
+}
+
+interface CatalogChapterBucket {
+  exam_id: string;
+  exam_uuid: string | null;
+  exam_name: string;
+  subject_id: string;
+  subject_uuid: string | null;
+  subject_name: string;
+  chapter_id: string;
+  chapter_uuid: string | null;
+  chapter_name: string;
+  chapter_number: number | null;
+  available_count: number;
+  easy_count: number;
+  medium_count: number;
+  hard_count: number;
+  attempted_count: number;
+  unanswered_count: number;
+  filter_counts: {
+    all: FilterDifficultyCounts;
+    unanswered: FilterDifficultyCounts;
+  };
+  attempts_count: number;
+  best_score_pct: number | null;
+  policy: ReturnType<typeof derivePolicy>;
+  questionRows: Array<Record<string, any>>;
+}
+
+interface CatalogSubjectBucket {
+  exam_id: string;
+  exam_name: string;
+  subject_id: string;
+  subject_uuid: string | null;
+  subject_name: string;
+  total_questions: number;
+  chapters: Map<string, CatalogChapterBucket>;
+}
+
+interface CatalogExamBucket {
+  exam_id: string;
+  exam_uuid: string | null;
+  exam_name: string;
+  total_questions: number;
+  subjects: Map<string, CatalogSubjectBucket>;
+}
+
+async function loadStudentPracticeCatalogData(
+  pool: Pool,
+  scope: StudentScope,
+  textCol: 'question_text' | 'stem' = 'stem'
+) {
+  const rel = await getQuestionRelationCols(pool);
+  const subjSelect = rel.hasSubjectId ? 'q.subject_id' : 'NULL::uuid AS subject_id';
+  const chapSelect = rel.hasChapterId ? 'q.chapter_id' : 'NULL::uuid AS chapter_id';
+  const joinedSubjSelect = rel.hasSubjectId ? 's.name AS joined_subject_name' : 'NULL::text AS joined_subject_name';
+  const joinedChapSelect = rel.hasChapterId ? 'c.name AS joined_chapter_name' : 'NULL::text AS joined_chapter_name';
+  const joinedChapNumSelect = rel.hasChapterId ? 'c.chapter_number AS joined_chapter_number' : 'NULL::int AS joined_chapter_number';
+  const subjJoin = rel.hasSubjectId ? 'LEFT JOIN public.subjects s ON s.id = q.subject_id' : '';
+  const chapJoin = rel.hasChapterId ? 'LEFT JOIN public.chapters c ON c.id = q.chapter_id' : '';
+
+  const [questionsRes, rulesRes, histRes, bestRes, coursesRes, subjectsRes, chaptersRes] = await Promise.all([
+    pool.query(
+      `SELECT q.id, q.${textCol} AS stem, q.exam_name, q.exam_category, ${subjSelect}, q.subject_name,
+              ${chapSelect}, q.chapter_name, q.difficulty, q.difficulty_label,
+              q.marks, q.negative_marks, q.has_diagram, q.question_type, q.institute_id,
+              q.practice_institute_ids, q.practice_course_ids,
+              q.practice_batch_ids, q.practice_class_standards,
+              ${joinedSubjSelect},
+              ${joinedChapSelect},
+              ${joinedChapNumSelect}
+       FROM public.questions q
+       ${subjJoin}
+       ${chapJoin}
+       WHERE q.source_bank_question_id IS NULL
+         AND COALESCE(q.is_archived, false) = false
+         AND q.approval_status = 'approved'
+         AND COALESCE(q.practice_published, false) = true
+         AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])`,
+      [PRACTICE_ALLOWED_TYPES]
+    ),
+    pool.query(`SELECT * FROM public.practice_visibility_rules`),
+    pool.query(
+      `SELECT question_id, attempt_count, correct_count, last_is_correct
+       FROM public.student_practice_question_history
+       WHERE student_id = $1`,
+      [scope.studentId]
+    ),
+    pool.query(
+      `SELECT exam_name, subject_name, chapter_name,
+              count(*)::int AS attempts_count,
+              max(percentage)::numeric AS best_score_pct,
+              max(accuracy)::numeric AS best_accuracy_pct
+       FROM public.student_practice_attempts
+       WHERE student_id = $1 AND status = 'submitted'
+       GROUP BY exam_name, subject_name, chapter_name`,
+      [scope.studentId]
+    ),
+    pool.query(`SELECT id, code, name, exam_target FROM public.courses WHERE COALESCE(is_active, true) = true`).catch(() => ({ rows: [] })),
+    pool.query(`SELECT id, course_id, name FROM public.subjects WHERE COALESCE(is_active, true) = true`).catch(() => ({ rows: [] })),
+    pool.query(`SELECT id, subject_id, name, chapter_number FROM public.chapters`).catch(() => ({ rows: [] })),
+  ]);
+
+  const rules = rulesRes.rows as VisibilityRuleRow[];
+  const attemptedSet = new Set(histRes.rows.map((r) => String(r.question_id)));
+  const bestMap = new Map<string, { attempts_count: number; best_score_pct: number; best_accuracy_pct: number }>();
+  for (const b of bestRes.rows) {
+    const key = `${norm(b.exam_name)}||${norm(b.subject_name)}||${norm(b.chapter_name)}`;
+    bestMap.set(key, {
+      attempts_count: Number(b.attempts_count || 0),
+      best_score_pct: Number(b.best_score_pct || 0),
+      best_accuracy_pct: Number(b.best_accuracy_pct || 0),
+    });
+  }
+
+  // Index courses, subjects, and chapters for authoritative UUID resolution when available
+  const coursesList = coursesRes.rows as Array<Record<string, any>>;
+
+  const resolveCourseUuid = (examName: string): string | null => {
+    const eNorm = norm(examName);
+    if (!eNorm) return null;
+    // Prefer exact code/name match, then exam_target token match
+    const exact = coursesList.find(
+      (c) => norm(c.code) === eNorm || norm(c.name) === eNorm || norm(c.exam_target) === eNorm
+    );
+    if (exact) return String(exact.id);
+    const partial = coursesList.find(
+      (c) => norm(c.exam_target).includes(eNorm) || norm(c.name).includes(eNorm)
+    );
+    return partial ? String(partial.id) : null;
+  };
+
+  const subjectById = new Map<string, Record<string, any>>();
+  const subjectsByName = new Map<string, Array<Record<string, any>>>();
+  for (const s of subjectsRes.rows as Array<Record<string, any>>) {
+    subjectById.set(String(s.id), s);
+    const list = subjectsByName.get(norm(s.name)) || [];
+    list.push(s);
+    subjectsByName.set(norm(s.name), list);
+  }
+
+  const chapterById = new Map<string, Record<string, any>>();
+  const chaptersByName = new Map<string, Array<Record<string, any>>>();
+  for (const ch of chaptersRes.rows as Array<Record<string, any>>) {
+    chapterById.set(String(ch.id), ch);
+    const list = chaptersByName.get(norm(ch.name)) || [];
+    list.push(ch);
+    chaptersByName.set(norm(ch.name), list);
+  }
+
+  const resolveSubjectUuid = (q: Record<string, any>, subjectName: string, examUuid: string | null): string | null => {
+    if (q.subject_id && subjectById.has(String(q.subject_id))) return String(q.subject_id);
+    const candidates = subjectsByName.get(norm(subjectName)) || [];
+    if (candidates.length === 0) return null;
+    if (examUuid) {
+      const courseMatch = candidates.find((c) => c.course_id && String(c.course_id) === examUuid);
+      if (courseMatch) return String(courseMatch.id);
+    }
+    return String(candidates[0].id);
+  };
+
+  const resolveChapterRow = (
+    q: Record<string, any>,
+    chapterName: string,
+    subjectUuid: string | null,
+    subjectName: string
+  ): Record<string, any> | null => {
+    if (q.chapter_id && chapterById.has(String(q.chapter_id))) return chapterById.get(String(q.chapter_id))!;
+    const candidates = chaptersByName.get(norm(chapterName)) || [];
+    if (candidates.length === 0) return null;
+    if (subjectUuid) {
+      const exactSubj = candidates.find((c) => c.subject_id && String(c.subject_id) === subjectUuid);
+      if (exactSubj) return exactSubj;
+    }
+    // Match any chapter whose linked subject shares the same normalized name
+    const subjNameNorm = norm(subjectName);
+    const bySubjName = candidates.find((c) => {
+      const sub = c.subject_id ? subjectById.get(String(c.subject_id)) : null;
+      return sub && norm(sub.name) === subjNameNorm;
+    });
+    return bySubjName || null;
+  };
+
+  const examMap = new Map<string, CatalogExamBucket>();
+  const seenQuestionIds = new Set<string>();
+
+  for (const q of questionsRes.rows) {
+    const qid = String(q.id);
+    if (seenQuestionIds.has(qid)) continue;
+    seenQuestionIds.add(qid);
+
+    if (!isQuestionVisibleToStudent(q, scope)) continue;
+    const examName = effectiveExamName(q);
+    const subjectName = effectiveSubjectName(q);
+    const chapterName = effectiveChapterName(q);
+
+    const matchedRule = findBestMatchingRule(rules, examName, subjectName, scope);
+    const policy = derivePolicy(matchedRule);
+    if (!policy.is_enabled) continue;
+
+    const examUuid = resolveCourseUuid(examName);
+    const subjectUuid = resolveSubjectUuid(q, subjectName, examUuid);
+    const chapterRow = resolveChapterRow(q, chapterName, subjectUuid, subjectName);
+    const chapterUuid = chapterRow ? String(chapterRow.id) : q.chapter_id ? String(q.chapter_id) : null;
+    const resolvedSubjUuid =
+      subjectUuid || (chapterRow?.subject_id ? String(chapterRow.subject_id) : null);
+    const resolvedExamUuid =
+      examUuid ||
+      (resolvedSubjUuid && subjectById.get(resolvedSubjUuid)?.course_id
+        ? String(subjectById.get(resolvedSubjUuid)!.course_id)
+        : null);
+
+    const examId = opaqueKey('exam', norm(examName));
+    const subjectId = resolvedSubjUuid || opaqueKey('subj', `${norm(examName)}||${norm(subjectName)}`);
+    const chapterId = chapterUuid || opaqueKey('chap', `${norm(examName)}||${norm(subjectName)}||${norm(chapterName)}`);
+
+    let examBucket = examMap.get(norm(examName));
+    if (!examBucket) {
+      examBucket = {
+        exam_id: examId,
+        exam_uuid: resolvedExamUuid,
+        exam_name: examName,
+        total_questions: 0,
+        subjects: new Map(),
+      };
+      examMap.set(norm(examName), examBucket);
+    }
+    examBucket.total_questions++;
+
+    let subjBucket = examBucket.subjects.get(norm(subjectName));
+    if (!subjBucket) {
+      subjBucket = {
+        exam_id: examBucket.exam_id,
+        exam_name: examBucket.exam_name,
+        subject_id: subjectId,
+        subject_uuid: resolvedSubjUuid,
+        subject_name: subjectName,
+        total_questions: 0,
+        chapters: new Map(),
+      };
+      examBucket.subjects.set(norm(subjectName), subjBucket);
+    }
+    subjBucket.total_questions++;
+
+    const chKey = norm(chapterName);
+    let chBucket = subjBucket.chapters.get(chKey);
+    if (!chBucket) {
+      const histStats = bestMap.get(`${norm(examName)}||${norm(subjectName)}||${chKey}`);
+      chBucket = {
+        exam_id: examBucket.exam_id,
+        exam_uuid: examBucket.exam_uuid,
+        exam_name: examBucket.exam_name,
+        subject_id: subjBucket.subject_id,
+        subject_uuid: subjBucket.subject_uuid,
+        subject_name: subjBucket.subject_name,
+        chapter_id: chapterId,
+        chapter_uuid: chapterUuid,
+        chapter_name: chapterName,
+        chapter_number:
+          q.joined_chapter_number != null
+            ? Number(q.joined_chapter_number)
+            : chapterRow?.chapter_number != null
+            ? Number(chapterRow.chapter_number)
+            : null,
+        available_count: 0,
+        easy_count: 0,
+        medium_count: 0,
+        hard_count: 0,
+        attempted_count: 0,
+        unanswered_count: 0,
+        filter_counts: {
+          all: { mixed: 0, easy: 0, medium: 0, hard: 0 },
+          unanswered: { mixed: 0, easy: 0, medium: 0, hard: 0 },
+        },
+        attempts_count: histStats?.attempts_count || 0,
+        best_score_pct: histStats ? histStats.best_score_pct : null,
+        policy,
+        questionRows: [],
+      };
+      subjBucket.chapters.set(chKey, chBucket);
+    }
+
+    chBucket.questionRows.push(q);
+    chBucket.available_count++;
+    chBucket.filter_counts.all.mixed++;
+
+    const diff = pickDifficulty(q);
+    if (diff === 'easy') {
+      chBucket.easy_count++;
+      chBucket.filter_counts.all.easy++;
+    } else if (diff === 'hard') {
+      chBucket.hard_count++;
+      chBucket.filter_counts.all.hard++;
+    } else {
+      chBucket.medium_count++;
+      chBucket.filter_counts.all.medium++;
+    }
+
+    if (attemptedSet.has(qid)) {
+      chBucket.attempted_count++;
+    } else {
+      chBucket.unanswered_count++;
+      chBucket.filter_counts.unanswered.mixed++;
+      chBucket.filter_counts.unanswered[diff]++;
+    }
+  }
+
+  return { examMap, attemptedSet, rules };
+}
+
 interface AnswerEntry {
   selected_option_ids: string[];
   text_answer: string | null;
@@ -254,181 +575,33 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         return;
       }
 
-      const rel = await getQuestionRelationCols(pool);
-      const subjSelect = rel.hasSubjectId ? 'q.subject_id' : 'NULL::uuid AS subject_id';
-      const chapSelect = rel.hasChapterId ? 'q.chapter_id' : 'NULL::uuid AS chapter_id';
-      const joinedSubjSelect = rel.hasSubjectId ? 's.name AS joined_subject_name' : 'NULL::text AS joined_subject_name';
-      const joinedChapSelect = rel.hasChapterId ? 'c.name AS joined_chapter_name' : 'NULL::text AS joined_chapter_name';
-      const joinedChapNumSelect = rel.hasChapterId ? 'c.chapter_number AS joined_chapter_number' : 'NULL::int AS joined_chapter_number';
-      const subjJoin = rel.hasSubjectId ? 'LEFT JOIN public.subjects s ON s.id = q.subject_id' : '';
-      const chapJoin = rel.hasChapterId ? 'LEFT JOIN public.chapters c ON c.id = q.chapter_id' : '';
-
-      const [questionsRes, rulesRes, histRes, bestRes] = await Promise.all([
-        pool.query(
-          `SELECT q.id, q.exam_name, q.exam_category, ${subjSelect}, q.subject_name,
-                  ${chapSelect}, q.chapter_name, q.difficulty, q.difficulty_label,
-                  q.marks, q.question_type, q.institute_id,
-                  q.practice_institute_ids, q.practice_course_ids,
-                  q.practice_batch_ids, q.practice_class_standards,
-                  ${joinedSubjSelect},
-                  ${joinedChapSelect},
-                  ${joinedChapNumSelect}
-           FROM public.questions q
-           ${subjJoin}
-           ${chapJoin}
-           WHERE q.source_bank_question_id IS NULL
-             AND COALESCE(q.is_archived, false) = false
-             AND q.approval_status = 'approved'
-             AND COALESCE(q.practice_published, false) = true
-             AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])`,
-          [PRACTICE_ALLOWED_TYPES]
-        ),
-        pool.query(`SELECT * FROM public.practice_visibility_rules`),
-        pool.query(
-          `SELECT question_id, attempt_count, correct_count, last_is_correct
-           FROM public.student_practice_question_history
-           WHERE student_id = $1`,
-          [scope.studentId]
-        ),
-        pool.query(
-          `SELECT exam_name, subject_name, chapter_name,
-                  count(*)::int AS attempts_count,
-                  max(percentage)::numeric AS best_score_pct,
-                  max(accuracy)::numeric AS best_accuracy_pct
-           FROM public.student_practice_attempts
-           WHERE student_id = $1 AND status = 'submitted'
-           GROUP BY exam_name, subject_name, chapter_name`,
-          [scope.studentId]
-        ),
-      ]);
-
-      const rules = rulesRes.rows as VisibilityRuleRow[];
-      const attemptedSet = new Set(histRes.rows.map((r) => String(r.question_id)));
-      const bestMap = new Map<string, { attempts_count: number; best_score_pct: number; best_accuracy_pct: number }>();
-      for (const b of bestRes.rows) {
-        const key = `${norm(b.exam_name)}||${norm(b.subject_name)}||${norm(b.chapter_name)}`;
-        bestMap.set(key, {
-          attempts_count: Number(b.attempts_count || 0),
-          best_score_pct: Number(b.best_score_pct || 0),
-          best_accuracy_pct: Number(b.best_accuracy_pct || 0),
-        });
-      }
-
-      // Group strictly from real authorized questions
-      const examMap = new Map<
-        string,
-        {
-          exam_name: string;
-          total_questions: number;
-          subjects: Map<
-            string,
-            {
-              subject_name: string;
-              subject_id: string | null;
-              total_questions: number;
-              chapters: Map<
-                string,
-                {
-                  exam_name: string;
-                  subject_name: string;
-                  chapter_name: string;
-                  chapter_id: string | null;
-                  chapter_number: number | null;
-                  available_count: number;
-                  easy_count: number;
-                  medium_count: number;
-                  hard_count: number;
-                  attempted_count: number;
-                  unanswered_count: number;
-                  attempts_count: number;
-                  best_score_pct: number | null;
-                  policy: ReturnType<typeof derivePolicy>;
-                }
-              >;
-            }
-          >;
-        }
-      >();
-
-      for (const q of questionsRes.rows) {
-        if (!isQuestionVisibleToStudent(q, scope)) continue;
-        const examName = effectiveExamName(q);
-        const subjectName = effectiveSubjectName(q);
-        const chapterName = effectiveChapterName(q);
-
-        const matchedRule = findBestMatchingRule(rules, examName, subjectName, scope);
-        const policy = derivePolicy(matchedRule);
-        if (!policy.is_enabled) continue;
-
-        let examBucket = examMap.get(norm(examName));
-        if (!examBucket) {
-          examBucket = { exam_name: examName, total_questions: 0, subjects: new Map() };
-          examMap.set(norm(examName), examBucket);
-        }
-        examBucket.total_questions++;
-
-        let subjBucket = examBucket.subjects.get(norm(subjectName));
-        if (!subjBucket) {
-          subjBucket = {
-            subject_name: subjectName,
-            subject_id: q.subject_id ? String(q.subject_id) : null,
-            total_questions: 0,
-            chapters: new Map(),
-          };
-          examBucket.subjects.set(norm(subjectName), subjBucket);
-        }
-        subjBucket.total_questions++;
-
-        const chKey = norm(chapterName);
-        let chBucket = subjBucket.chapters.get(chKey);
-        if (!chBucket) {
-          const histStats = bestMap.get(`${norm(examName)}||${norm(subjectName)}||${chKey}`);
-          chBucket = {
-            exam_name: examName,
-            subject_name: subjectName,
-            chapter_name: chapterName,
-            chapter_id: q.chapter_id ? String(q.chapter_id) : null,
-            chapter_number: q.joined_chapter_number != null ? Number(q.joined_chapter_number) : null,
-            available_count: 0,
-            easy_count: 0,
-            medium_count: 0,
-            hard_count: 0,
-            attempted_count: 0,
-            unanswered_count: 0,
-            attempts_count: histStats?.attempts_count || 0,
-            best_score_pct: histStats ? histStats.best_score_pct : null,
-            policy,
-          };
-          subjBucket.chapters.set(chKey, chBucket);
-        }
-
-        chBucket.available_count++;
-        const diff = pickDifficulty(q);
-        if (diff === 'easy') chBucket.easy_count++;
-        else if (diff === 'hard') chBucket.hard_count++;
-        else chBucket.medium_count++;
-
-        if (attemptedSet.has(String(q.id))) chBucket.attempted_count++;
-        else chBucket.unanswered_count++;
-      }
+      const qCols = await getQuizSchemaInfo(pool);
+      const { examMap } = await loadStudentPracticeCatalogData(pool, scope, qCols.textCol);
 
       const exams = Array.from(examMap.values())
         .sort((a, b) => a.exam_name.localeCompare(b.exam_name))
         .map((e) => ({
+          exam_id: e.exam_id,
+          exam_uuid: e.exam_uuid,
           exam_name: e.exam_name,
           total_questions: e.total_questions,
           subjects: Array.from(e.subjects.values())
             .sort((a, b) => a.subject_name.localeCompare(b.subject_name))
             .map((s) => ({
-              subject_name: s.subject_name,
+              exam_id: s.exam_id,
+              exam_name: s.exam_name,
               subject_id: s.subject_id,
+              subject_uuid: s.subject_uuid,
+              subject_name: s.subject_name,
               total_questions: s.total_questions,
-              chapters: Array.from(s.chapters.values()).sort((a, b) => {
-                if (a.chapter_number != null && b.chapter_number != null) {
-                  return a.chapter_number - b.chapter_number;
-                }
-                return a.chapter_name.localeCompare(b.chapter_name);
-              }),
+              chapters: Array.from(s.chapters.values())
+                .sort((a, b) => {
+                  if (a.chapter_number != null && b.chapter_number != null) {
+                    return a.chapter_number - b.chapter_number;
+                  }
+                  return a.chapter_name.localeCompare(b.chapter_name);
+                })
+                .map(({ questionRows: _rows, ...rest }) => rest),
             })),
         }));
 
@@ -465,19 +638,45 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
     requireAuth,
     requireRole('student'),
     asyncHandler(async (req, res) => {
-      const schema = z.object({
-        exam_name: z.string().trim().min(1).max(200),
-        subject_name: z.string().trim().min(1).max(200),
-        chapter_name: z.string().trim().min(1).max(300),
-        question_count: z.coerce.number().int().min(1).max(200),
-        difficulty: z.enum(['easy', 'medium', 'hard', 'mixed']).default('mixed'),
-        practice_mode: z.enum(['all', 'unanswered']).default('all'),
-      });
-      const parsed = schema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: 'Select valid exam, subject, chapter, and question count.' });
+      const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const strOrEmpty = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+
+      const reqExamId = strOrEmpty(rawBody.exam_id);
+      const reqExamName = strOrEmpty(rawBody.exam_name);
+      const reqSubjectId = strOrEmpty(rawBody.subject_id);
+      const reqSubjectName = strOrEmpty(rawBody.subject_name);
+      const reqChapterId = strOrEmpty(rawBody.chapter_id);
+      const reqChapterName = strOrEmpty(rawBody.chapter_name);
+
+      if (!reqChapterId && !reqChapterName) {
+        res.status(400).json({ error: 'Missing chapter selection. Please select a valid chapter and try again.' });
         return;
       }
+      if (!reqSubjectId && !reqSubjectName) {
+        res.status(400).json({ error: 'Missing subject selection for the selected chapter.' });
+        return;
+      }
+      if (!reqExamId && !reqExamName) {
+        res.status(400).json({ error: 'Missing exam selection for the selected chapter.' });
+        return;
+      }
+
+      const rawCount = Number(rawBody.question_count);
+      if (!Number.isInteger(rawCount) || rawCount < 1 || rawCount > 200) {
+        res.status(400).json({ error: 'Question count must be a valid positive whole number.' });
+        return;
+      }
+
+      const modeParsed = z.enum(['all', 'unanswered']).safeParse(rawBody.practice_mode ?? 'all');
+      const diffParsed = z.enum(['easy', 'medium', 'hard', 'mixed']).safeParse(rawBody.difficulty ?? 'mixed');
+      if (!modeParsed.success || !diffParsed.success) {
+        res.status(400).json({ error: 'Select a valid practice mode and difficulty level.' });
+        return;
+      }
+
+      const practiceMode = modeParsed.data;
+      const difficulty = diffParsed.data;
+      const requestedCount = rawCount;
 
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
@@ -488,66 +687,82 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         return;
       }
 
-      const d = parsed.data;
-      const rulesRes = await pool.query(`SELECT * FROM public.practice_visibility_rules`);
-      const matchedRule = findBestMatchingRule(rulesRes.rows as VisibilityRuleRow[], d.exam_name, d.subject_name, scope);
-      const policy = derivePolicy(matchedRule);
+      const { examMap, attemptedSet, rules } = await loadStudentPracticeCatalogData(pool, scope, qCols.textCol);
+
+      // Locate matching chapter bucket using IDs first (preferred), then canonical labels if ID not passed
+      let matchedExam: CatalogExamBucket | null = null;
+      let matchedSubject: CatalogSubjectBucket | null = null;
+      let matchedChapter: CatalogChapterBucket | null = null;
+      let hierarchyMismatch = false;
+
+      for (const ex of examMap.values()) {
+        for (const sub of ex.subjects.values()) {
+          for (const ch of sub.chapters.values()) {
+            const chapterMatches =
+              (reqChapterId && (ch.chapter_id === reqChapterId || ch.chapter_uuid === reqChapterId)) ||
+              (!reqChapterId && norm(ch.chapter_name) === norm(reqChapterName));
+            if (!chapterMatches) continue;
+
+            const examMatches = reqExamId
+              ? ex.exam_id === reqExamId || ex.exam_uuid === reqExamId
+              : norm(ex.exam_name) === norm(reqExamName);
+            const subjectMatches = reqSubjectId
+              ? sub.subject_id === reqSubjectId || sub.subject_uuid === reqSubjectId
+              : norm(sub.subject_name) === norm(reqSubjectName);
+
+            if (examMatches && subjectMatches) {
+              matchedExam = ex;
+              matchedSubject = sub;
+              matchedChapter = ch;
+              break;
+            }
+            hierarchyMismatch = true;
+          }
+          if (matchedChapter) break;
+        }
+        if (matchedChapter) break;
+      }
+
+      if (!matchedChapter || !matchedSubject || !matchedExam) {
+        if (hierarchyMismatch) {
+          res.status(400).json({
+            error: 'Selected chapter does not belong to the selected subject and exam.',
+          });
+          return;
+        }
+        // Check if disabled by an explicit visibility rule when names are known
+        if (reqExamName && reqSubjectName) {
+          const rule = findBestMatchingRule(rules, reqExamName, reqSubjectName, scope);
+          if (rule && !rule.is_enabled) {
+            res.status(403).json({
+              error: 'Practice for this exam/subject is currently disabled by your institute.',
+            });
+            return;
+          }
+        }
+        res.status(404).json({
+          error: 'No published practice chapter matched your selection. Refresh the page and try again.',
+          available_count: 0,
+        });
+        return;
+      }
+
+      const policy = matchedChapter.policy;
       if (!policy.is_enabled) {
         res.status(403).json({ error: 'Practice for this exam/subject is currently disabled by your institute.' });
         return;
       }
 
-      const rel = await getQuestionRelationCols(pool);
-      const subjSelect = rel.hasSubjectId ? 'q.subject_id' : 'NULL::uuid AS subject_id';
-      const chapSelect = rel.hasChapterId ? 'q.chapter_id' : 'NULL::uuid AS chapter_id';
-      const joinedSubjSelect = rel.hasSubjectId ? 's.name AS joined_subject_name' : 'NULL::text AS joined_subject_name';
-      const joinedChapSelect = rel.hasChapterId ? 'c.name AS joined_chapter_name' : 'NULL::text AS joined_chapter_name';
-      const subjJoin = rel.hasSubjectId ? 'LEFT JOIN public.subjects s ON s.id = q.subject_id' : '';
-      const chapJoin = rel.hasChapterId ? 'LEFT JOIN public.chapters c ON c.id = q.chapter_id' : '';
-      const subjCond = rel.hasSubjectId
-        ? `COALESCE(NULLIF(s.name, ''), NULLIF(q.subject_name, ''), 'General')`
-        : `COALESCE(NULLIF(q.subject_name, ''), 'General')`;
-      const chapCond = rel.hasChapterId
-        ? `COALESCE(NULLIF(c.name, ''), NULLIF(q.chapter_name, ''), 'General')`
-        : `COALESCE(NULLIF(q.chapter_name, ''), 'General')`;
-
-      const candidateRes = await pool.query(
-        `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type, q.difficulty, q.difficulty_label,
-                q.marks, q.negative_marks, q.has_diagram, ${subjSelect}, ${chapSelect},
-                q.exam_name, q.exam_category, q.subject_name, q.chapter_name, q.institute_id,
-                q.practice_institute_ids, q.practice_course_ids,
-                q.practice_batch_ids, q.practice_class_standards,
-                ${joinedSubjSelect},
-                ${joinedChapSelect}
-         FROM public.questions q
-         ${subjJoin}
-         ${chapJoin}
-         WHERE q.source_bank_question_id IS NULL
-           AND COALESCE(q.is_archived, false) = false
-           AND q.approval_status = 'approved'
-           AND COALESCE(q.practice_published, false) = true
-           AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])
-           AND lower(trim(COALESCE(NULLIF(q.exam_name, ''), NULLIF(q.exam_category, ''), 'General'))) = lower(trim($2))
-           AND lower(trim(${subjCond})) = lower(trim($3))
-           AND lower(trim(${chapCond})) = lower(trim($4))`,
-        [PRACTICE_ALLOWED_TYPES, d.exam_name, d.subject_name, d.chapter_name]
-      );
-
-      let poolRows = candidateRes.rows.filter((q) => isQuestionVisibleToStudent(q, scope));
-      if (d.difficulty !== 'mixed') {
-        poolRows = poolRows.filter((q) => pickDifficulty(q) === d.difficulty);
+      // Apply the EXACT same filters used to compute catalog filter_counts
+      let poolRows = matchedChapter.questionRows;
+      if (practiceMode === 'unanswered') {
+        poolRows = poolRows.filter((q) => !attemptedSet.has(String(q.id)));
+      }
+      if (difficulty !== 'mixed') {
+        poolRows = poolRows.filter((q) => pickDifficulty(q) === difficulty);
       }
 
-      if (d.practice_mode === 'unanswered') {
-        const histRes = await pool.query(
-          `SELECT question_id FROM public.student_practice_question_history WHERE student_id = $1`,
-          [scope.studentId]
-        );
-        const attemptedIds = new Set(histRes.rows.map((r) => String(r.question_id)));
-        poolRows = poolRows.filter((q) => !attemptedIds.has(String(q.id)));
-      }
-
-      // Deduplicate by ID defensively
+      // Deduplicate defensively by ID
       const seen = new Set<string>();
       const uniqueRows = poolRows.filter((q) => {
         const id = String(q.id);
@@ -557,17 +772,30 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       });
 
       if (uniqueRows.length === 0) {
+        const diffLabel = difficulty !== 'mixed' ? `${difficulty} ` : '';
         res.status(409).json({
           error:
-            d.practice_mode === 'unanswered'
-              ? 'No unanswered questions remain matching those filters. Switch to "All available questions" to retry.'
-              : 'No published practice questions match your selected chapter and difficulty.',
+            practiceMode === 'unanswered'
+              ? `No ${diffLabel}unanswered questions remain in "${matchedChapter.chapter_name}". Switch to "All Questions" or another difficulty to continue.`
+              : `No ${diffLabel}published questions are available in "${matchedChapter.chapter_name}". Try choosing Mixed difficulty.`,
           available_count: 0,
         });
         return;
       }
 
-      const selected = shuffleArray(uniqueRows).slice(0, Math.min(d.question_count, uniqueRows.length));
+      if (requestedCount > uniqueRows.length) {
+        res.status(400).json({
+          error: `Requested ${requestedCount} question(s), but only ${uniqueRows.length} eligible question(s) are available for "${matchedChapter.chapter_name}" (${practiceMode === 'unanswered' ? 'Unanswered' : 'All Questions'}, ${difficulty}).`,
+          available_count: uniqueRows.length,
+        });
+        return;
+      }
+
+      const selected = shuffleArray(uniqueRows).slice(0, requestedCount);
+      if (selected.length === 0) {
+        res.status(409).json({ error: 'Unable to prepare questions for this practice session.', available_count: 0 });
+        return;
+      }
       const qIds = selected.map((q) => String(q.id));
 
       const [optsRes, assetsRes] = await Promise.all([
@@ -644,13 +872,13 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         [
           scope.studentId,
           scope.instituteId,
-          d.exam_name.trim(),
-          d.subject_name.trim(),
-          selected[0]?.subject_id || null,
-          d.chapter_name.trim(),
-          selected[0]?.chapter_id || null,
-          d.difficulty,
-          d.practice_mode,
+          matchedExam.exam_name,
+          matchedSubject.subject_name,
+          matchedChapter.subject_uuid && isValidUuid(matchedChapter.subject_uuid) ? matchedChapter.subject_uuid : null,
+          matchedChapter.chapter_name,
+          matchedChapter.chapter_uuid && isValidUuid(matchedChapter.chapter_uuid) ? matchedChapter.chapter_uuid : null,
+          difficulty,
+          practiceMode,
           JSON.stringify(qIds),
           JSON.stringify(optionOrders),
           selected.length,
@@ -668,11 +896,14 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
 
       res.status(201).json({
         attempt_id: ins.rows[0].id,
-        exam_name: d.exam_name.trim(),
-        subject_name: d.subject_name.trim(),
-        chapter_name: d.chapter_name.trim(),
-        difficulty: d.difficulty,
-        practice_mode: d.practice_mode,
+        exam_id: matchedExam.exam_id,
+        exam_name: matchedExam.exam_name,
+        subject_id: matchedSubject.subject_id,
+        subject_name: matchedSubject.subject_name,
+        chapter_id: matchedChapter.chapter_id,
+        chapter_name: matchedChapter.chapter_name,
+        difficulty,
+        practice_mode: practiceMode,
         total_questions: selected.length,
         available_count: uniqueRows.length,
         total_marks: totalMarks,

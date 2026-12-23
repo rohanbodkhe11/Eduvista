@@ -35,29 +35,58 @@ interface PracticePolicy {
   passing_percentage: number | null;
 }
 
+interface FilterDifficultyCounts {
+  mixed: number;
+  easy: number;
+  medium: number;
+  hard: number;
+}
+
+interface PracticeSelection {
+  exam_id: string;
+  exam_name: string;
+  subject_id: string;
+  subject_name: string;
+  chapter_id: string;
+  chapter_name: string;
+  practice_mode: 'all' | 'unanswered';
+  difficulty: 'mixed' | 'easy' | 'medium' | 'hard';
+  question_count: number;
+}
+
 interface CatalogChapter {
+  exam_id: string;
+  exam_name: string;
+  subject_id: string;
+  subject_name: string;
+  chapter_id: string;
   chapter_name: string;
   chapter_number: number | null;
-  subject_name: string;
-  exam_name: string;
   available_count: number;
   easy_count: number;
   medium_count: number;
   hard_count: number;
   attempted_count: number;
   unanswered_count: number;
+  filter_counts?: {
+    all: FilterDifficultyCounts;
+    unanswered: FilterDifficultyCounts;
+  };
   best_score_pct: number | null;
   policy: PracticePolicy;
 }
 
 interface CatalogSubject {
+  exam_id?: string;
+  exam_name?: string;
+  subject_id: string;
   subject_name: string;
-  subject_id: string | null;
   total_questions: number;
   chapters: CatalogChapter[];
 }
 
 interface CatalogExam {
+  exam_id: string;
   exam_name: string;
   total_questions: number;
   subjects: CatalogSubject[];
@@ -207,11 +236,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   const [history, setHistory] = useState<HistoryRow[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
-  // Config modal state
+  // Config modal single source of truth
   const [configChapter, setConfigChapter] = useState<CatalogChapter | null>(null);
-  const [cfgMode, setCfgMode] = useState<'all' | 'unanswered'>('all');
-  const [cfgDifficulty, setCfgDifficulty] = useState<'mixed' | 'easy' | 'medium' | 'hard'>('mixed');
-  const [cfgCount, setCfgCount] = useState<number>(10);
+  const [selection, setSelection] = useState<PracticeSelection | null>(null);
   const [starting, setStarting] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
 
@@ -239,12 +266,19 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       const res = await apiRequest<{ exams: CatalogExam[]; unpublished_available_count?: number }>('/api/practice/catalog');
       const normalizedExams: CatalogExam[] = (res.exams || []).map((ex) => ({
         ...ex,
+        exam_id: ex.exam_id || '',
         subjects: (ex.subjects || []).map((sub) => ({
           ...sub,
+          exam_id: sub.exam_id || ex.exam_id || '',
+          exam_name: sub.exam_name || ex.exam_name,
+          subject_id: sub.subject_id || '',
           chapters: (sub.chapters || []).map((ch) => ({
             ...ch,
+            exam_id: ch.exam_id || ex.exam_id || '',
             exam_name: ch.exam_name || ex.exam_name,
+            subject_id: ch.subject_id || sub.subject_id || '',
             subject_name: ch.subject_name || sub.subject_name,
+            chapter_id: ch.chapter_id || '',
           })),
         })),
       }));
@@ -406,51 +440,138 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     return activeExamObj.subjects.filter((s) => s.subject_name === selectedSubject);
   }, [activeExamObj, selectedSubject]);
 
+  const getAvailableForFilter = useCallback(
+    (ch: CatalogChapter | null, mode: 'all' | 'unanswered', diff: 'mixed' | 'easy' | 'medium' | 'hard'): number => {
+      if (!ch) return 0;
+      if (ch.filter_counts?.[mode]?.[diff] != null) {
+        return ch.filter_counts[mode][diff];
+      }
+      const base = mode === 'unanswered' ? ch.unanswered_count : ch.available_count;
+      if (diff === 'easy') return Math.min(base, ch.easy_count);
+      if (diff === 'medium') return Math.min(base, ch.medium_count);
+      if (diff === 'hard') return Math.min(base, ch.hard_count);
+      return base;
+    },
+    []
+  );
+
   const openConfig = (ch: CatalogChapter) => {
+    const initialAvailable = getAvailableForFilter(ch, 'all', 'mixed');
     setConfigChapter(ch);
     setConfigError(null);
-    setCfgMode('all');
-    setCfgDifficulty('mixed');
-    setCfgCount(Math.min(10, Math.max(1, ch.available_count)));
+    setSelection({
+      exam_id: ch.exam_id || '',
+      exam_name: ch.exam_name || '',
+      subject_id: ch.subject_id || '',
+      subject_name: ch.subject_name || '',
+      chapter_id: ch.chapter_id || '',
+      chapter_name: ch.chapter_name || '',
+      practice_mode: 'all',
+      difficulty: 'mixed',
+      question_count: initialAvailable > 0 ? Math.min(10, initialAvailable) : 0,
+    });
+  };
+
+  const closeConfig = () => {
+    setConfigChapter(null);
+    setSelection(null);
+    setConfigError(null);
   };
 
   const maxAvailableForConfig = useMemo(() => {
-    if (!configChapter) return 0;
-    const base = cfgMode === 'unanswered' ? configChapter.unanswered_count : configChapter.available_count;
-    if (cfgMode === 'unanswered') return base;
-    if (cfgDifficulty === 'easy') return Math.min(base, configChapter.easy_count);
-    if (cfgDifficulty === 'medium') return Math.min(base, configChapter.medium_count);
-    if (cfgDifficulty === 'hard') return Math.min(base, configChapter.hard_count);
-    return base;
-  }, [configChapter, cfgDifficulty, cfgMode]);
+    if (!configChapter || !selection) return 0;
+    return getAvailableForFilter(configChapter, selection.practice_mode, selection.difficulty);
+  }, [configChapter, getAvailableForFilter, selection]);
 
-  useEffect(() => {
+  const updateSelectionMode = (mode: 'all' | 'unanswered') => {
     if (!configChapter) return;
-    if (maxAvailableForConfig > 0 && cfgCount > maxAvailableForConfig) {
-      setCfgCount(maxAvailableForConfig);
-    } else if (maxAvailableForConfig > 0 && cfgCount < 1) {
-      setCfgCount(Math.min(5, maxAvailableForConfig));
-    }
-  }, [cfgCount, configChapter, maxAvailableForConfig]);
+    setConfigError(null);
+    setSelection((prev) => {
+      if (!prev) return prev;
+      const nextMax = getAvailableForFilter(configChapter, mode, prev.difficulty);
+      const nextCount =
+        nextMax === 0
+          ? 0
+          : prev.question_count < 1 || prev.question_count > nextMax
+          ? Math.min(10, nextMax)
+          : prev.question_count;
+      return { ...prev, practice_mode: mode, question_count: nextCount };
+    });
+  };
+
+  const updateSelectionDifficulty = (difficulty: 'mixed' | 'easy' | 'medium' | 'hard') => {
+    if (!configChapter) return;
+    setConfigError(null);
+    setSelection((prev) => {
+      if (!prev) return prev;
+      const nextMax = getAvailableForFilter(configChapter, prev.practice_mode, difficulty);
+      const nextCount =
+        nextMax === 0
+          ? 0
+          : prev.question_count < 1 || prev.question_count > nextMax
+          ? Math.min(10, nextMax)
+          : prev.question_count;
+      return { ...prev, difficulty, question_count: nextCount };
+    });
+  };
+
+  const updateSelectionCount = (rawVal: number) => {
+    setConfigError(null);
+    setSelection((prev) => (prev ? { ...prev, question_count: Number.isFinite(rawVal) ? rawVal : 0 } : prev));
+  };
 
   const handleStartQuiz = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!configChapter || maxAvailableForConfig <= 0) return;
+    if (!configChapter || !selection || starting) return;
+
+    if (!selection.chapter_id) {
+      setConfigError('Missing chapter ID. Please close this window and choose the chapter again.');
+      return;
+    }
+    if (!selection.exam_id || !selection.subject_id) {
+      setConfigError('Missing exam or subject identifier for this chapter. Please refresh and try again.');
+      return;
+    }
+    if (maxAvailableForConfig <= 0) {
+      setConfigError(
+        `No eligible questions are available in "${configChapter.chapter_name}" for ${
+          selection.practice_mode === 'unanswered' ? 'Unanswered' : 'All Questions'
+        } (${selection.difficulty}).`
+      );
+      return;
+    }
+    if (!Number.isInteger(selection.question_count) || selection.question_count < 1) {
+      setConfigError('Please enter a valid positive whole number of questions.');
+      return;
+    }
+    if (selection.question_count > maxAvailableForConfig) {
+      setConfigError(
+        `Requested ${selection.question_count} question(s), but only ${maxAvailableForConfig} eligible question(s) are available for the selected filters.`
+      );
+      return;
+    }
+
     setStarting(true);
     setConfigError(null);
     try {
-      const requested = Math.max(1, Math.min(cfgCount, maxAvailableForConfig));
       const res = await apiRequest<ActiveAttempt & { saved_answers: Record<string, AnswerEntry> }>('/api/practice/start', {
         method: 'POST',
         body: JSON.stringify({
-          exam_name: configChapter.exam_name,
-          subject_name: configChapter.subject_name,
-          chapter_name: configChapter.chapter_name,
-          question_count: requested,
-          difficulty: cfgDifficulty,
-          practice_mode: cfgMode,
+          exam_id: selection.exam_id,
+          exam_name: selection.exam_name,
+          subject_id: selection.subject_id,
+          subject_name: selection.subject_name,
+          chapter_id: selection.chapter_id,
+          chapter_name: selection.chapter_name,
+          question_count: selection.question_count,
+          difficulty: selection.difficulty,
+          practice_mode: selection.practice_mode,
         }),
       });
+      if (!res || !Array.isArray(res.questions) || res.questions.length === 0) {
+        setConfigError('No questions were returned for this practice session. Please verify published questions and try again.');
+        return;
+      }
       setActive(res);
       setAnswers(res.saved_answers || {});
       setQIndex(0);
@@ -464,6 +585,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
         // ignore storage errors
       }
       setConfigChapter(null);
+      setSelection(null);
       setView('quiz');
     } catch (err) {
       setConfigError(err instanceof Error ? err.message : 'Unable to start practice quiz.');
@@ -539,7 +661,13 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
           setTab('catalog');
           setSelectedExam(ex.exam_name);
           setSelectedSubject(s.subject_name);
-          openConfig(found);
+          openConfig({
+            ...found,
+            exam_id: found.exam_id || ex.exam_id || '',
+            exam_name: found.exam_name || ex.exam_name,
+            subject_id: found.subject_id || s.subject_id || '',
+            subject_name: found.subject_name || s.subject_name,
+          });
           return;
         }
       }
@@ -1300,7 +1428,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                               onClick={() =>
                                 openConfig({
                                   ...ch,
+                                  exam_id: ch.exam_id || activeExamObj?.exam_id || '',
                                   exam_name: ch.exam_name || activeExamObj?.exam_name || '',
+                                  subject_id: ch.subject_id || sub.subject_id || '',
                                   subject_name: ch.subject_name || sub.subject_name,
                                 })
                               }
@@ -1399,28 +1529,29 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       )}
 
       {/* QUIZ CONFIGURATION MODAL */}
-      {configChapter && (
+      {configChapter && selection && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs overflow-y-auto">
           <form
+            noValidate
             onSubmit={handleStartQuiz}
             className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] p-5 sm:p-6 shadow-2xl space-y-4 my-auto"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-[#2563EB]">
-                  {configChapter.exam_name} · {configChapter.subject_name}
+                  {selection.exam_name} · {selection.subject_name}
                 </div>
                 <h3 className="font-display text-lg font-bold text-[#101B3D] dark:text-white leading-snug">
-                  {configChapter.chapter_name}
+                  {selection.chapter_name}
                 </h3>
               </div>
-              <button type="button" onClick={() => setConfigChapter(null)} aria-label="Close">
+              <button type="button" onClick={closeConfig} aria-label="Close">
                 <X className="h-5 w-5 text-slate-400" />
               </button>
             </div>
 
             {configError && (
-              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              <div className="rounded-lg border border-rose-200 bg-rose-50 dark:border-rose-900 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
                 {configError}
               </div>
             )}
@@ -1431,9 +1562,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setCfgMode('all')}
+                    onClick={() => updateSelectionMode('all')}
                     className={`rounded-xl border px-3 py-2 font-semibold ${
-                      cfgMode === 'all'
+                      selection.practice_mode === 'all'
                         ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] dark:bg-blue-500/15 dark:text-blue-300'
                         : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                     }`}
@@ -1442,9 +1573,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                   </button>
                   <button
                     type="button"
-                    onClick={() => setCfgMode('unanswered')}
+                    onClick={() => updateSelectionMode('unanswered')}
                     className={`rounded-xl border px-3 py-2 font-semibold ${
-                      cfgMode === 'unanswered'
+                      selection.practice_mode === 'unanswered'
                         ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] dark:bg-blue-500/15 dark:text-blue-300'
                         : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                     }`}
@@ -1457,20 +1588,23 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
               <div>
                 <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1.5">Difficulty</label>
                 <div className="grid grid-cols-4 gap-1.5">
-                  {(['mixed', 'easy', 'medium', 'hard'] as const).map((d) => (
-                    <button
-                      key={d}
-                      type="button"
-                      onClick={() => setCfgDifficulty(d)}
-                      className={`rounded-lg border px-2 py-2 font-semibold capitalize ${
-                        cfgDifficulty === d
-                          ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] dark:bg-blue-500/15 dark:text-blue-300'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      {d}
-                    </button>
-                  ))}
+                  {(['mixed', 'easy', 'medium', 'hard'] as const).map((d) => {
+                    const diffAvail = getAvailableForFilter(configChapter, selection.practice_mode, d);
+                    return (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => updateSelectionDifficulty(d)}
+                        className={`rounded-lg border px-2 py-2 font-semibold capitalize ${
+                          selection.difficulty === d
+                            ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] dark:bg-blue-500/15 dark:text-blue-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {d} ({diffAvail})
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1480,8 +1614,8 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                   <span className="text-slate-500">Available: <strong>{maxAvailableForConfig}</strong></span>
                 </div>
                 {maxAvailableForConfig === 0 ? (
-                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-800">
-                    No matching questions available for this filter. Try switching difficulty or mode.
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900/50 dark:bg-amber-950/30 px-3 py-2 text-amber-800 dark:text-amber-300">
+                    No matching questions available for this filter. Try switching difficulty or practice mode.
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -1489,10 +1623,18 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                       type="number"
                       min={1}
                       max={maxAvailableForConfig}
-                      value={cfgCount}
-                      onChange={(e) => setCfgCount(Math.max(1, Math.min(maxAvailableForConfig, Number(e.target.value) || 1)))}
+                      value={selection.question_count || ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        updateSelectionCount(raw === '' ? 0 : Math.floor(Number(raw)));
+                      }}
                       className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-sm font-semibold"
                     />
+                    {selection.question_count > maxAvailableForConfig && (
+                      <div className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                        Only {maxAvailableForConfig} eligible question(s) are available for this filter.
+                      </div>
+                    )}
                     <div className="flex flex-wrap gap-1.5">
                       {[5, 10, 15, 20, 30]
                         .filter((n) => n < maxAvailableForConfig)
@@ -1500,9 +1642,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                           <button
                             key={n}
                             type="button"
-                            onClick={() => setCfgCount(n)}
+                            onClick={() => updateSelectionCount(n)}
                             className={`rounded-lg px-2.5 py-1 font-semibold ${
-                              cfgCount === n ? 'bg-[#101B3D] text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              selection.question_count === n ? 'bg-[#101B3D] text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                             }`}
                           >
                             {n}
@@ -1510,9 +1652,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                         ))}
                       <button
                         type="button"
-                        onClick={() => setCfgCount(maxAvailableForConfig)}
+                        onClick={() => updateSelectionCount(maxAvailableForConfig)}
                         className={`rounded-lg px-2.5 py-1 font-semibold ${
-                          cfgCount === maxAvailableForConfig ? 'bg-[#101B3D] text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          selection.question_count === maxAvailableForConfig ? 'bg-[#101B3D] text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                         }`}
                       >
                         All ({maxAvailableForConfig})
@@ -1546,7 +1688,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setConfigChapter(null)}
+                onClick={closeConfig}
                 className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold"
               >
                 Cancel

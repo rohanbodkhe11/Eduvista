@@ -1591,4 +1591,270 @@ export function registerProvisioningRoutes(apiApp: Express, deps: UpgradeRoutesD
       });
     })
   );
+
+  // ---------------------------------------------------------------------------
+  // 9. ADMIN: PROVISION & ACTIVATE FACULTY / STAFF ACCOUNT FROM STAFF DIRECTORY
+  // ---------------------------------------------------------------------------
+  apiApp.post(
+    '/api/admin/teachers/:id/provision-account',
+    requireAuth,
+    requireRole('superadmin', 'owner'),
+    asyncHandler(async (req, res) => {
+      if (!isValidUuid(req.params.id)) {
+        res.status(400).json({ error: 'Invalid staff member ID.' });
+        return;
+      }
+      const schema = z.object({
+        mode: z.enum(['set_password', 'generate_link', 'send_invite']),
+        email: z.string().email().max(254).optional(),
+        password: z.string().min(8).max(128).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Provide a valid activation mode, email address, and password (at least 8 characters when setting directly).' });
+        return;
+      }
+      const d = parsed.data;
+      if (d.mode === 'set_password' && !d.password) {
+        res.status(400).json({ error: 'A password of at least 8 characters is required to activate immediately.' });
+        return;
+      }
+
+      const pool = requirePool();
+      await ensureUpgradeSchema(pool);
+      const teacher = (
+        await pool.query(
+          `SELECT id, employee_code, full_name, email, phone, designation, department, account_status
+           FROM public.teachers WHERE id = $1 LIMIT 1`,
+          [req.params.id]
+        )
+      ).rows[0];
+      if (!teacher) {
+        res.status(404).json({ error: 'Staff member not found.' });
+        return;
+      }
+
+      const assignRows = (
+        await pool.query(
+          `SELECT institute_id FROM public.teacher_assignments WHERE teacher_id = $1`,
+          [teacher.id]
+        )
+      ).rows;
+      const assignedInstIds = assignRows.map((r) => String(r.institute_id));
+
+      const existingAcc = (
+        await pool.query(`SELECT * FROM public.app_accounts WHERE teacher_id = $1 LIMIT 1`, [teacher.id])
+      ).rows[0];
+
+      if (existingAcc && req.user!.role !== 'superadmin' && (existingAcc.role === 'superadmin' || existingAcc.role === 'owner')) {
+        res.status(403).json({ error: 'Only Superadmin can manage Owner or Superadmin login accounts.' });
+        return;
+      }
+
+      const accInstIds: string[] = Array.isArray(existingAcc?.institute_ids)
+        ? existingAcc.institute_ids.map((id: unknown) => String(id))
+        : [];
+      const scopeInstIds = Array.from(new Set([...assignedInstIds, ...accInstIds]));
+      if (req.user!.role !== 'superadmin') {
+        if (scopeInstIds.length === 0 || !scopeInstIds.some((id) => canAccessInstitute(req.user!, id))) {
+          res.status(403).json({ error: 'Unauthorized institute access.' });
+          return;
+        }
+      }
+
+      if ((existingAcc && existingAcc.account_status === 'revoked') || teacher.account_status === 'revoked') {
+        res.status(400).json({ error: 'This staff account is revoked. Please restore the account before activating it.' });
+        return;
+      }
+
+      const cleanEmail = String(d.email || existingAcc?.email || teacher.email || '').trim().toLowerCase();
+      if (!cleanEmail || !cleanEmail.includes('@')) {
+        res.status(400).json({ error: 'A valid staff email address is required to provision this account.' });
+        return;
+      }
+
+      const dup = (
+        await pool.query(
+          `SELECT id, teacher_id FROM public.app_accounts WHERE lower(email) = lower($1) LIMIT 1`,
+          [cleanEmail]
+        )
+      ).rows[0];
+      if (dup && (!existingAcc || String(dup.id) !== String(existingAcc.id))) {
+        res.status(409).json({ error: 'That email address is already linked to another login account.' });
+        return;
+      }
+
+      const employeeCode = String(teacher.employee_code || '-');
+      const targetInstIds = assignedInstIds.length > 0
+        ? assignedInstIds
+        : accInstIds.length > 0
+        ? accInstIds
+        : req.user!.institute_ids;
+      const primaryInstId = targetInstIds[0] || null;
+
+      let accountId: string;
+      let accountStatus: string;
+
+      if (!existingAcc) {
+        const creds = d.mode === 'set_password' ? hashPassword(d.password!) : buildRandomLockedPassword();
+        const statusVal = d.mode === 'set_password' ? 'active' : 'inactive';
+        accountStatus = d.mode === 'set_password' ? 'active' : 'pending_activation';
+        const ins = await pool.query(
+          `INSERT INTO public.app_accounts (
+             email, full_name, phone, role, status, account_status,
+             institute_ids, teacher_id, employee_code, password_salt, password_hash, auth_provider
+           ) VALUES ($1,$2,$3,'teacher'::app_role,$4,$5,$6::uuid[],$7,$8,$9,$10,'local')
+           RETURNING id`,
+          [
+            cleanEmail,
+            String(teacher.full_name).trim(),
+            teacher.phone ? String(teacher.phone).trim() : null,
+            statusVal,
+            accountStatus,
+            targetInstIds,
+            teacher.id,
+            employeeCode,
+            creds.salt,
+            creds.hash,
+          ]
+        );
+        accountId = String(ins.rows[0].id);
+      } else {
+        accountId = String(existingAcc.id);
+        if (d.mode === 'set_password') {
+          const creds = hashPassword(d.password!);
+          accountStatus = 'active';
+          await pool.query(
+            `UPDATE public.app_accounts
+             SET email = $1, password_salt = $2, password_hash = $3,
+                 status = 'active', account_status = 'active', employee_code = COALESCE(employee_code, $4)
+             WHERE id = $5`,
+            [cleanEmail, creds.salt, creds.hash, employeeCode, accountId]
+          );
+          await pool.query(
+            `UPDATE public.account_activation_tokens SET used_at = now()
+             WHERE account_id = $1 AND used_at IS NULL`,
+            [accountId]
+          );
+        } else {
+          accountStatus = String(existingAcc.account_status || 'pending_activation');
+          await pool.query(`UPDATE public.app_accounts SET email = $1 WHERE id = $2`, [cleanEmail, accountId]);
+        }
+      }
+
+      await pool.query(
+        `UPDATE public.teachers
+         SET email = COALESCE(NULLIF(trim(email), ''), $1),
+             account_status = $2,
+             updated_at = now()
+         WHERE id = $3`,
+        [cleanEmail, accountStatus, teacher.id]
+      );
+
+      if (d.mode === 'set_password') {
+        const supaAdmin = getSupabaseAdminClient();
+        if (supaAdmin) {
+          try {
+            const existingSupaId = existingAcc?.supabase_auth_id ? String(existingAcc.supabase_auth_id) : null;
+            if (existingSupaId) {
+              await supaAdmin.auth.admin.updateUserById(existingSupaId, {
+                email: cleanEmail,
+                password: d.password!,
+                email_confirm: true,
+                ban_duration: 'none',
+              });
+            } else {
+              const created = await supaAdmin.auth.admin.createUser({
+                email: cleanEmail,
+                password: d.password!,
+                email_confirm: true,
+                user_metadata: { full_name: teacher.full_name, role: 'teacher' },
+              });
+              if (created.data?.user?.id) {
+                await pool.query(`UPDATE public.app_accounts SET supabase_auth_id = $1 WHERE id = $2`, [created.data.user.id, accountId]);
+                await pool.query(`UPDATE public.teachers SET auth_user_id = $1 WHERE id = $2`, [created.data.user.id, teacher.id]);
+              }
+            }
+          } catch {
+            // Local PostgreSQL session auth remains active
+          }
+        }
+
+        await logAuditPg(pool, req.user, 'STAFF_ACCOUNT_ACTIVATED', 'app_accounts', accountId, primaryInstId, {
+          teacher_id: teacher.id,
+          email: cleanEmail,
+          mode: d.mode,
+        });
+
+        res.json({
+          ok: true,
+          account_id: accountId,
+          email: cleanEmail,
+          account_status: 'active',
+          mode: d.mode,
+        });
+        return;
+      }
+
+      const tok = await createActivationToken(pool, accountId, 'password_setup', 48, req.user!.id);
+      const baseUrl = resolveBaseUrl(req);
+      const activationUrl = `${baseUrl}/?activate=${encodeURIComponent(tok.rawToken)}`;
+
+      if (d.mode === 'generate_link') {
+        await logAuditPg(pool, req.user, 'STAFF_ACTIVATION_LINK_CREATED', 'app_accounts', accountId, primaryInstId, {
+          teacher_id: teacher.id,
+          email: cleanEmail,
+        });
+        res.json({
+          ok: true,
+          account_id: accountId,
+          email: cleanEmail,
+          account_status: accountStatus,
+          activation_url: activationUrl,
+          expires_at: tok.expiresAt.toISOString(),
+          mode: d.mode,
+        });
+        return;
+      }
+
+      const brand = await loadInstituteBrand(pool, primaryInstId);
+      const instNames = targetInstIds.length
+        ? (await pool.query(`SELECT name FROM public.institutes WHERE id = ANY($1::uuid[])`, [targetInstIds])).rows.map((r) => String(r.name))
+        : [];
+      const tpl = buildStaffWelcomeEmail({
+        institute: brand,
+        staffName: String(teacher.full_name),
+        employeeCode,
+        designation: teacher.designation ? String(teacher.designation) : undefined,
+        department: teacher.department ? String(teacher.department) : undefined,
+        assignedInstitutes: instNames,
+        loginEmail: cleanEmail,
+        activationUrl,
+      });
+      const emailResult = await sendAppEmail(pool, {
+        instituteId: primaryInstId,
+        to: cleanEmail,
+        recipientName: String(teacher.full_name),
+        templateType: 'staff_welcome',
+        subject: tpl.subject,
+        html: tpl.html,
+        relatedEntityType: 'app_accounts',
+        relatedEntityId: accountId,
+      });
+      await logAuditPg(pool, req.user, 'STAFF_ACCOUNT_PROVISIONED', 'app_accounts', accountId, primaryInstId, {
+        teacher_id: teacher.id,
+        email: cleanEmail,
+        email_status: emailResult.status,
+      });
+      res.json({
+        ok: emailResult.status === 'sent',
+        account_id: accountId,
+        email: cleanEmail,
+        account_status: accountStatus,
+        activation_url: activationUrl,
+        email_result: emailResult,
+        mode: d.mode,
+      });
+    })
+  );
 }

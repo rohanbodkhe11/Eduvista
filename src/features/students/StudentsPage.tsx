@@ -33,8 +33,16 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
   const [profile, setProfile] = useState<Student | null>(null);
-  const [lastProvision, setLastProvision] = useState<{ student_code: string; admission_number: string; email_status: string; email_error?: string | null; test_mode?: boolean } | null>(null);
-  const [activateTarget, setActivateTarget] = useState<Student | null>(null);
+  const [lastProvision, setLastProvision] = useState<{
+    student_code: string;
+    admission_number: string;
+    email_status: string;
+    email_error?: string | null;
+    test_mode?: boolean;
+    account_status?: string;
+    student?: Pick<Student, 'id' | 'full_name' | 'admission_number' | 'student_code' | 'email' | 'account_id' | 'account_status'>;
+  } | null>(null);
+  const [activateTarget, setActivateTarget] = useState<Pick<Student, 'id' | 'full_name' | 'admission_number' | 'student_code' | 'email' | 'account_id' | 'account_status'> | null>(null);
   const [activateMode, setActivateMode] = useState<'set_password' | 'generate_link' | 'send_invite'>('set_password');
   const [activateEmail, setActivateEmail] = useState('');
   const [activatePassword, setActivatePassword] = useState('');
@@ -175,6 +183,9 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
         .filter(Boolean);
       const compSum = Number(admissionFee) + Number(tuitionFee) + Number(materialFee) + Number(examFee);
       const res = await apiRequest<{
+        item?: { id: string; full_name?: string; email?: string };
+        account_id?: string | null;
+        account_status?: string;
         student_code: string;
         admission_number: string;
         email_result?: { status: string; error?: string | null; test_mode?: boolean };
@@ -212,12 +223,25 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
         }),
       });
       setShowAdd(false);
+      const createdStatus = res.account_status || (createAccount ? 'pending_activation' : 'no_account');
       setLastProvision({
         student_code: res.student_code,
         admission_number: res.admission_number,
         email_status: res.email_result?.status || 'skipped',
         email_error: res.email_result?.error || null,
         test_mode: res.email_result?.test_mode,
+        account_status: createdStatus,
+        student: res.item?.id
+          ? {
+              id: String(res.item.id),
+              full_name: res.item.full_name || fullName.trim(),
+              admission_number: res.admission_number,
+              student_code: res.student_code,
+              email: res.item.email || email.trim(),
+              account_id: res.account_id || undefined,
+              account_status: createdStatus,
+            }
+          : undefined,
       });
       setFullName(''); setEmail(''); setPhone(''); setDob(''); setAddress('');
       setRollNumber(''); setCustomExam(''); setSubjectsText(''); setPreviousSchool('');
@@ -260,7 +284,7 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
     }
   };
 
-  const openActivateModal = (student: Student) => {
+  const openActivateModal = (student: Pick<Student, 'id' | 'full_name' | 'admission_number' | 'student_code' | 'email' | 'account_id' | 'account_status'>) => {
     setActivateTarget(student);
     setActivateMode('set_password');
     setActivateEmail(student.email || '');
@@ -308,12 +332,39 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
       });
       await load();
       if (activateMode === 'set_password') {
+        setLastProvision((prev) =>
+          prev?.student?.id === activateTarget.id
+            ? {
+                ...prev,
+                account_status: 'active',
+                student: { ...prev.student, email: res.email, account_id: res.account_id, account_status: 'active' },
+              }
+            : prev
+        );
         onNotify(`Account provisioned and activated for ${activateTarget.full_name} (${res.email}).`);
         setActivateTarget(null);
       } else if (activateMode === 'generate_link') {
+        setLastProvision((prev) =>
+          prev?.student?.id === activateTarget.id
+            ? {
+                ...prev,
+                account_status: res.account_status,
+                student: { ...prev.student, email: res.email, account_id: res.account_id, account_status: res.account_status },
+              }
+            : prev
+        );
         setGeneratedLink(res.activation_url || null);
         setActivateFeedback({ ok: true, text: 'One-time activation link created (valid for 48 hours). Share it securely with the student.' });
       } else {
+        setLastProvision((prev) =>
+          prev?.student?.id === activateTarget.id
+            ? {
+                ...prev,
+                account_status: res.account_status,
+                student: { ...prev.student, email: res.email, account_id: res.account_id, account_status: res.account_status },
+              }
+            : prev
+        );
         setGeneratedLink(res.activation_url || null);
         if (res.ok) {
           setActivateFeedback({ ok: true, text: `Activation email sent to ${res.email}.` });
@@ -375,22 +426,33 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
       </div>
 
       {lastProvision && (
-        <div className={`rounded-xl border p-4 text-xs flex items-start justify-between gap-3 ${lastProvision.email_status === 'sent' ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200' : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200'}`}>
+        <div className={`rounded-xl border p-4 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${lastProvision.account_status === 'active' || lastProvision.email_status === 'sent' ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200' : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200'}`}>
           <div className="flex items-start gap-2.5">
-            {lastProvision.email_status === 'sent' ? <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600" /> : <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />}
+            {lastProvision.account_status === 'active' || lastProvision.email_status === 'sent' ? <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600" /> : <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />}
             <div>
               <div className="font-bold">
                 Admission Confirmed — {lastProvision.admission_number} · Student ID: {lastProvision.student_code}
               </div>
               <div className="mt-1">
-                Account status: <span className="font-semibold">Pending Activation</span> · Welcome Email:{' '}
+                Account status: <span className="font-semibold capitalize">{(lastProvision.account_status || 'pending_activation').replace('_', ' ')}</span> · Welcome Email:{' '}
                 <span className="font-semibold uppercase">{lastProvision.email_status}</span>
                 {lastProvision.test_mode ? ' (Resend Test Mode)' : ''}
                 {lastProvision.email_error ? ` — ${lastProvision.email_error}` : ''}
               </div>
             </div>
           </div>
-          <button type="button" onClick={() => setLastProvision(null)}><X className="h-4 w-4" /></button>
+          <div className="flex items-center gap-2 shrink-0">
+            {canManage && lastProvision.student && lastProvision.account_status !== 'active' && lastProvision.account_status !== 'revoked' && (
+              <button
+                type="button"
+                onClick={() => openActivateModal(lastProvision.student!)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                <KeyRound className="h-3.5 w-3.5" /> Activate Account Now
+              </button>
+            )}
+            <button type="button" onClick={() => setLastProvision(null)}><X className="h-4 w-4" /></button>
+          </div>
         </div>
       )}
 
@@ -515,6 +577,11 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
                       <button type="button" onClick={() => setProfile(s)} className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline">Profile</button>
+                      {canManage && s.account_status !== 'active' && s.account_status !== 'revoked' && (
+                        <button type="button" onClick={() => openActivateModal(s)} title="Provision and activate student account" className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] dark:text-blue-400 hover:underline">
+                          <KeyRound className="h-3.5 w-3.5" /> Activate
+                        </button>
+                      )}
                       {canManage && s.account_id && s.account_status !== 'revoked' && (
                         <button type="button" onClick={() => handleAccountAction(s, 'resend')} title="Resend activation email" className="inline-flex items-center gap-1 text-xs font-medium text-violet-600 dark:text-violet-400 hover:underline">
                           <Mail className="h-3.5 w-3.5" /> Invite

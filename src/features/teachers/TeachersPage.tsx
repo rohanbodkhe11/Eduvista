@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, X, Users, Download, Mail, ShieldOff, RotateCcw, CheckCircle2, AlertTriangle, Eye, EyeOff, Trash2 } from 'lucide-react';
+import { Plus, X, Users, Download, Mail, ShieldOff, RotateCcw, CheckCircle2, AlertTriangle, Eye, EyeOff, Trash2, KeyRound, Copy, Link2 } from 'lucide-react';
 import type { AppRole, Institute, Teacher } from '../../types/erp';
 import { apiFetchBlob, apiRequest } from '../../services/api';
 import { EmptyState } from '../../components/ui/EmptyState';
@@ -21,7 +21,21 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
-  const [lastProvision, setLastProvision] = useState<{ employee_code: string; email_status: string; error?: string | null } | null>(null);
+  const [lastProvision, setLastProvision] = useState<{
+    employee_code: string;
+    email_status: string;
+    error?: string | null;
+    account_status?: string;
+    teacher?: Pick<Teacher, 'id' | 'full_name' | 'employee_code' | 'email' | 'account_id' | 'account_status'>;
+  } | null>(null);
+  const [activateTarget, setActivateTarget] = useState<Pick<Teacher, 'id' | 'full_name' | 'employee_code' | 'email' | 'account_id' | 'account_status'> | null>(null);
+  const [activateMode, setActivateMode] = useState<'set_password' | 'generate_link' | 'send_invite'>('set_password');
+  const [activateEmail, setActivateEmail] = useState('');
+  const [activatePassword, setActivatePassword] = useState('');
+  const [activateConfirm, setActivateConfirm] = useState('');
+  const [activating, setActivating] = useState(false);
+  const [generatedLink, setGeneratedLink] = useState<string | null>(null);
+  const [activateFeedback, setActivateFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [hiddenCount, setHiddenCount] = useState(0);
   const [deleteTarget, setDeleteTarget] = useState<Teacher | null>(null);
@@ -124,7 +138,13 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
     }
     setSaving(true);
     try {
-      const res = await apiRequest<{ employee_code: string; email_result?: { status: string; error?: string | null } }>('/api/staff/onboard', {
+      const res = await apiRequest<{
+        item?: { id: string; full_name?: string; email?: string };
+        employee_code: string;
+        account_id?: string | null;
+        account_status?: string;
+        email_result?: { status: string; error?: string | null };
+      }>('/api/staff/onboard', {
         method: 'POST',
         body: JSON.stringify({
           idempotency_key: `stf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -145,10 +165,24 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
         }),
       });
       setShowAdd(false);
+      const createdEmail = res.item?.email || email.trim();
+      const createdName = res.item?.full_name || name.trim();
+      const createdStatus = res.account_status || (createAccount ? 'pending_activation' : 'no_account');
       setLastProvision({
         employee_code: res.employee_code,
         email_status: res.email_result?.status || 'skipped',
         error: res.email_result?.error || null,
+        account_status: createdStatus,
+        teacher: res.item?.id
+          ? {
+              id: String(res.item.id),
+              full_name: createdName,
+              employee_code: res.employee_code,
+              email: createdEmail,
+              account_id: res.account_id || undefined,
+              account_status: createdStatus,
+            }
+          : undefined,
       });
       setName(''); setEmail(''); setPhone(''); setDob(''); setAddress('');
       setQualification(''); setSubjects(''); setJoiningDate('');
@@ -158,6 +192,113 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
       setError(err instanceof Error ? err.message : 'Unable to onboard staff member.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const openActivateModal = (t: Pick<Teacher, 'id' | 'full_name' | 'employee_code' | 'email' | 'account_id' | 'account_status'>) => {
+    setActivateTarget(t);
+    setActivateMode('set_password');
+    setActivateEmail(t.email || '');
+    setActivatePassword('');
+    setActivateConfirm('');
+    setGeneratedLink(null);
+    setActivateFeedback(null);
+  };
+
+  const handleProvisionActivate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activateTarget || activating) return;
+    if (!activateEmail.trim() || !activateEmail.includes('@')) {
+      setActivateFeedback({ ok: false, text: 'Enter a valid staff email address.' });
+      return;
+    }
+    if (activateMode === 'set_password') {
+      if (activatePassword.length < 8) {
+        setActivateFeedback({ ok: false, text: 'Password must be at least 8 characters long.' });
+        return;
+      }
+      if (activatePassword !== activateConfirm) {
+        setActivateFeedback({ ok: false, text: 'Passwords do not match.' });
+        return;
+      }
+    }
+    setActivating(true);
+    setActivateFeedback(null);
+    setGeneratedLink(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        account_id: string;
+        email: string;
+        account_status: string;
+        activation_url?: string;
+        email_result?: { status: string; error?: string | null; test_mode?: boolean };
+      }>(`/api/admin/teachers/${activateTarget.id}/provision-account`, {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: activateMode,
+          email: activateEmail.trim(),
+          ...(activateMode === 'set_password' ? { password: activatePassword } : {}),
+        }),
+      });
+      await load();
+      if (activateMode === 'set_password') {
+        setLastProvision((prev) =>
+          prev?.teacher?.id === activateTarget.id
+            ? {
+                ...prev,
+                account_status: 'active',
+                teacher: { ...prev.teacher, email: res.email, account_id: res.account_id, account_status: 'active' },
+              }
+            : prev
+        );
+        onNotify(`Account provisioned and activated for ${activateTarget.full_name} (${res.email}).`);
+        setActivateTarget(null);
+      } else if (activateMode === 'generate_link') {
+        setLastProvision((prev) =>
+          prev?.teacher?.id === activateTarget.id
+            ? {
+                ...prev,
+                account_status: res.account_status,
+                teacher: { ...prev.teacher, email: res.email, account_id: res.account_id, account_status: res.account_status },
+              }
+            : prev
+        );
+        setGeneratedLink(res.activation_url || null);
+        setActivateFeedback({ ok: true, text: 'One-time activation link created (valid for 48 hours). Share it securely with the faculty member.' });
+      } else {
+        setLastProvision((prev) =>
+          prev?.teacher?.id === activateTarget.id
+            ? {
+                ...prev,
+                account_status: res.account_status,
+                teacher: { ...prev.teacher, email: res.email, account_id: res.account_id, account_status: res.account_status },
+              }
+            : prev
+        );
+        setGeneratedLink(res.activation_url || null);
+        if (res.ok) {
+          setActivateFeedback({ ok: true, text: `Activation email sent to ${res.email}.` });
+        } else {
+          setActivateFeedback({
+            ok: false,
+            text: `Account provisioned, but email status is "${res.email_result?.status || 'failed'}"${res.email_result?.error ? ` — ${res.email_result.error}` : ''}. You can copy the one-time activation link below.`,
+          });
+        }
+      }
+    } catch (err) {
+      setActivateFeedback({ ok: false, text: err instanceof Error ? err.message : 'Activation failed.' });
+    } finally {
+      setActivating(false);
+    }
+  };
+
+  const copyLink = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      onNotify('Activation link copied to clipboard.');
+    } catch {
+      onNotify('Select and copy the link manually.');
     }
   };
 
@@ -231,15 +372,28 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
       </div>
 
       {lastProvision && (
-        <div className={`rounded-xl border p-4 text-xs flex items-start justify-between gap-3 ${lastProvision.email_status === 'sent' ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
+        <div className={`rounded-xl border p-4 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${lastProvision.account_status === 'active' || lastProvision.email_status === 'sent' ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200' : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200'}`}>
           <div className="flex items-start gap-2">
-            {lastProvision.email_status === 'sent' ? <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600" /> : <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />}
+            {lastProvision.account_status === 'active' || lastProvision.email_status === 'sent' ? <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600" /> : <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />}
             <div>
-              <strong>Staff Created — {lastProvision.employee_code}</strong> · Welcome Email: <strong className="uppercase">{lastProvision.email_status}</strong>
+              <strong>Staff Created — {lastProvision.employee_code}</strong> · Account:{' '}
+              <strong className="capitalize">{(lastProvision.account_status || 'pending_activation').replace('_', ' ')}</strong> · Welcome Email:{' '}
+              <strong className="uppercase">{lastProvision.email_status}</strong>
               {lastProvision.error ? ` — ${lastProvision.error}` : ''}
             </div>
           </div>
-          <button type="button" onClick={() => setLastProvision(null)}><X className="h-4 w-4" /></button>
+          <div className="flex items-center gap-2 shrink-0">
+            {canManage && lastProvision.teacher && lastProvision.account_status !== 'active' && lastProvision.account_status !== 'revoked' && (
+              <button
+                type="button"
+                onClick={() => openActivateModal(lastProvision.teacher!)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                <KeyRound className="h-3.5 w-3.5" /> Activate Account Now
+              </button>
+            )}
+            <button type="button" onClick={() => setLastProvision(null)}><X className="h-4 w-4" /></button>
+          </div>
         </div>
       )}
 
@@ -276,9 +430,24 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
                   </h2>
                   {t.qualification && <div className="text-xs text-slate-500 dark:text-slate-400">{t.qualification}</div>}
                 </div>
-                <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold capitalize shrink-0 ${statusBadgeClass(t.account_status)}`}>
-                  {(t.account_status || 'pending_activation').replace('_', ' ')}
-                </span>
+                {canManage && t.account_status !== 'active' && t.account_status !== 'revoked' ? (
+                  <button
+                    type="button"
+                    onClick={() => openActivateModal(t)}
+                    title="Click to provision and activate this faculty account"
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold capitalize shrink-0 cursor-pointer transition hover:ring-2 hover:ring-[#2563EB]/30 hover:border-[#2563EB] ${statusBadgeClass(t.account_status)}`}
+                  >
+                    <KeyRound className="h-3 w-3 shrink-0" />
+                    <span>{(t.account_status || 'pending_activation').replace('_', ' ')}</span>
+                    <span className="ml-0.5 rounded bg-amber-600/15 px-1 py-0 text-[10px] font-bold uppercase tracking-wide text-amber-800 dark:bg-amber-400/20 dark:text-amber-200">
+                      Activate
+                    </span>
+                  </button>
+                ) : (
+                  <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold capitalize shrink-0 ${statusBadgeClass(t.account_status)}`}>
+                    {(t.account_status || 'pending_activation').replace('_', ' ')}
+                  </span>
+                )}
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1 break-words">
                 <div>Subjects: {t.subjects.length ? t.subjects.join(', ') : 'Not specified'}</div>
@@ -292,7 +461,12 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
               </div>
               {canManage && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    {t.account_status !== 'active' && t.account_status !== 'revoked' && (
+                      <button type="button" onClick={() => openActivateModal(t)} className="inline-flex items-center gap-1 font-semibold text-[#2563EB] dark:text-blue-400 hover:underline">
+                        <KeyRound className="h-3.5 w-3.5" /> Activate
+                      </button>
+                    )}
                     {t.account_id && (
                       t.account_status !== 'revoked' ? (
                         <>
@@ -427,6 +601,171 @@ export function TeachersPage({ role, institutes, selectedInstituteId, onNotify }
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {/* Provision & Activate Faculty Account Modal */}
+      {activateTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs overflow-y-auto">
+          <form
+            onSubmit={handleProvisionActivate}
+            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 my-auto"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#101B3D] dark:text-white flex items-center gap-2">
+                  <KeyRound className="h-4 w-4 text-[#2563EB]" />
+                  Provision &amp; Activate Faculty Account
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {activateTarget.full_name} · <span className="font-mono">{activateTarget.employee_code}</span>
+                  {activateTarget.account_id ? ' · Account linked (pending)' : ' · No login account yet'}
+                </p>
+              </div>
+              <button type="button" onClick={() => setActivateTarget(null)} className="text-slate-400 hover:text-slate-600">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Faculty Login Email *</label>
+              <input
+                type="email"
+                required
+                value={activateEmail}
+                onChange={(e) => setActivateEmail(e.target.value)}
+                placeholder="faculty@example.com"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">Activation Method</label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setActivateMode('set_password'); setActivateFeedback(null); }}
+                  className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                    activateMode === 'set_password'
+                      ? 'border-[#2563EB] bg-blue-50 text-[#101B3D] dark:bg-blue-950/40 dark:text-blue-200'
+                      : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="font-semibold flex items-center gap-1"><KeyRound className="h-3 w-3" /> Set Password</div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">Activate immediately</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setActivateMode('generate_link'); setActivateFeedback(null); }}
+                  className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                    activateMode === 'generate_link'
+                      ? 'border-[#2563EB] bg-blue-50 text-[#101B3D] dark:bg-blue-950/40 dark:text-blue-200'
+                      : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="font-semibold flex items-center gap-1"><Link2 className="h-3 w-3" /> Copy Link</div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">48h one-time URL</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setActivateMode('send_invite'); setActivateFeedback(null); }}
+                  className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                    activateMode === 'send_invite'
+                      ? 'border-[#2563EB] bg-blue-50 text-[#101B3D] dark:bg-blue-950/40 dark:text-blue-200'
+                      : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="font-semibold flex items-center gap-1"><Mail className="h-3 w-3" /> Email Invite</div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">Send via Resend</div>
+                </button>
+              </div>
+            </div>
+
+            {activateMode === 'set_password' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg bg-slate-50 dark:bg-slate-800/40 p-3 border border-slate-200/70 dark:border-slate-800">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">New Password *</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={activatePassword}
+                    onChange={(e) => setActivatePassword(e.target.value)}
+                    placeholder="Min. 8 characters"
+                    autoComplete="new-password"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Confirm Password *</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={activateConfirm}
+                    onChange={(e) => setActivateConfirm(e.target.value)}
+                    placeholder="Repeat password"
+                    autoComplete="new-password"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+                <p className="sm:col-span-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  The password is stored securely as a salted scrypt hash and never logged or emailed. Share credentials with the faculty member privately.
+                </p>
+              </div>
+            )}
+
+            {activateFeedback && (
+              <div
+                className={`rounded-lg border p-3 text-xs ${
+                  activateFeedback.ok
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200'
+                    : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200'
+                }`}
+              >
+                {activateFeedback.text}
+              </div>
+            )}
+
+            {generatedLink && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-3 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">One-Time Activation Link (expires in 48 hours)</div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={generatedLink}
+                    className="flex-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => copyLink(generatedLink)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#101B3D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    <Copy className="h-3.5 w-3.5" /> Copy
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button type="button" onClick={() => setActivateTarget(null)} className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold">
+                Close
+              </button>
+              <button
+                type="submit"
+                disabled={activating}
+                className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {activating
+                  ? 'Processing...'
+                  : activateMode === 'set_password'
+                  ? 'Provision & Activate Now'
+                  : activateMode === 'generate_link'
+                  ? 'Generate Activation Link'
+                  : 'Provision & Send Invite'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

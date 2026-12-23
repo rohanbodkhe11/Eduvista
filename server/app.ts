@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import multer from 'multer';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
-import { getConnectionMode, isPgConfigured, sanitizePgError, testPgConnection } from './pg.js';
+import { getConnectionMode, getPoolConfigError, isPgConfigured, sanitizePgError, testPgConnection } from './pg.js';
 import {
   requirePool,
   hashPassword,
@@ -387,7 +387,7 @@ function canAccessInstitute(user: AuthUser, instituteId: string): boolean {
 // ---------------------------------------------------------------------------
 apiApp.get('/api/health', asyncHandler(async (_req, res) => {
   const configured = isPgConfigured();
-  const status = configured ? await testPgConnection() : { ok: false, tableCount: 0, poolMode: 'unconfigured', error: 'SUPABASE_DB_URL is not configured on the server.' };
+  const status = configured ? await testPgConnection() : { ok: false, tableCount: 0, poolMode: 'unconfigured', error: getPoolConfigError() };
   res.status(status.ok ? 200 : 503).json({
     status: status.ok ? 'ok' : 'error',
     runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
@@ -423,7 +423,7 @@ apiApp.get('/api/system/info', asyncHandler(async (_req, res) => {
   const pgConfigured = isPgConfigured();
   const pgStatus = pgConfigured
     ? await testPgConnection()
-    : { ok: false, tableCount: 0, poolMode: getConnectionMode(), error: 'SUPABASE_DB_URL is not configured on the server.' };
+    : { ok: false, tableCount: 0, poolMode: getConnectionMode(), error: getPoolConfigError() };
   let needsBootstrap = false;
   let institutesCount = 0;
   let appName = 'EduVista';

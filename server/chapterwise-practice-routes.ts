@@ -68,6 +68,30 @@ function pickDifficulty(row: Record<string, unknown>): 'easy' | 'medium' | 'hard
   return 'medium';
 }
 
+interface QuestionRelCols {
+  hasSubjectId: boolean;
+  hasChapterId: boolean;
+}
+
+let cachedRelCols: QuestionRelCols | null = null;
+
+async function getQuestionRelationCols(pool: Pool): Promise<QuestionRelCols> {
+  if (cachedRelCols) return cachedRelCols;
+  const res = await pool.query(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'questions'
+       AND column_name IN ('subject_id', 'chapter_id')`
+  );
+  const cols = new Set(res.rows.map((r) => String(r.column_name)));
+  cachedRelCols = {
+    hasSubjectId: cols.has('subject_id'),
+    hasChapterId: cols.has('chapter_id'),
+  };
+  return cachedRelCols;
+}
+
 async function resolveStudentScope(pool: Pool, user: AuthUser): Promise<StudentScope | null> {
   const studentId = user.student_id;
   if (!studentId) return null;
@@ -231,19 +255,28 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         return;
       }
 
+      const rel = await getQuestionRelationCols(pool);
+      const subjSelect = rel.hasSubjectId ? 'q.subject_id' : 'NULL::uuid AS subject_id';
+      const chapSelect = rel.hasChapterId ? 'q.chapter_id' : 'NULL::uuid AS chapter_id';
+      const joinedSubjSelect = rel.hasSubjectId ? 's.name AS joined_subject_name' : 'NULL::text AS joined_subject_name';
+      const joinedChapSelect = rel.hasChapterId ? 'c.name AS joined_chapter_name' : 'NULL::text AS joined_chapter_name';
+      const joinedChapNumSelect = rel.hasChapterId ? 'c.chapter_number AS joined_chapter_number' : 'NULL::int AS joined_chapter_number';
+      const subjJoin = rel.hasSubjectId ? 'LEFT JOIN public.subjects s ON s.id = q.subject_id' : '';
+      const chapJoin = rel.hasChapterId ? 'LEFT JOIN public.chapters c ON c.id = q.chapter_id' : '';
+
       const [questionsRes, rulesRes, histRes, bestRes] = await Promise.all([
         pool.query(
-          `SELECT q.id, q.exam_name, q.exam_category, q.subject_id, q.subject_name,
-                  q.chapter_id, q.chapter_name, q.difficulty, q.difficulty_label,
+          `SELECT q.id, q.exam_name, q.exam_category, ${subjSelect}, q.subject_name,
+                  ${chapSelect}, q.chapter_name, q.difficulty, q.difficulty_label,
                   q.marks, q.question_type, q.institute_id,
                   q.practice_institute_ids, q.practice_course_ids,
                   q.practice_batch_ids, q.practice_class_standards,
-                  s.name AS joined_subject_name,
-                  c.name AS joined_chapter_name,
-                  c.chapter_number AS joined_chapter_number
+                  ${joinedSubjSelect},
+                  ${joinedChapSelect},
+                  ${joinedChapNumSelect}
            FROM public.questions q
-           LEFT JOIN public.subjects s ON s.id = q.subject_id
-           LEFT JOIN public.chapters c ON c.id = q.chapter_id
+           ${subjJoin}
+           ${chapJoin}
            WHERE q.source_bank_question_id IS NULL
              AND COALESCE(q.is_archived, false) = false
              AND q.approval_status = 'approved'
@@ -445,25 +478,39 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         return;
       }
 
+      const rel = await getQuestionRelationCols(pool);
+      const subjSelect = rel.hasSubjectId ? 'q.subject_id' : 'NULL::uuid AS subject_id';
+      const chapSelect = rel.hasChapterId ? 'q.chapter_id' : 'NULL::uuid AS chapter_id';
+      const joinedSubjSelect = rel.hasSubjectId ? 's.name AS joined_subject_name' : 'NULL::text AS joined_subject_name';
+      const joinedChapSelect = rel.hasChapterId ? 'c.name AS joined_chapter_name' : 'NULL::text AS joined_chapter_name';
+      const subjJoin = rel.hasSubjectId ? 'LEFT JOIN public.subjects s ON s.id = q.subject_id' : '';
+      const chapJoin = rel.hasChapterId ? 'LEFT JOIN public.chapters c ON c.id = q.chapter_id' : '';
+      const subjCond = rel.hasSubjectId
+        ? `COALESCE(NULLIF(s.name, ''), NULLIF(q.subject_name, ''), 'General')`
+        : `COALESCE(NULLIF(q.subject_name, ''), 'General')`;
+      const chapCond = rel.hasChapterId
+        ? `COALESCE(NULLIF(c.name, ''), NULLIF(q.chapter_name, ''), 'General')`
+        : `COALESCE(NULLIF(q.chapter_name, ''), 'General')`;
+
       const candidateRes = await pool.query(
         `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type, q.difficulty, q.difficulty_label,
-                q.marks, q.negative_marks, q.has_diagram, q.subject_id, q.chapter_id,
+                q.marks, q.negative_marks, q.has_diagram, ${subjSelect}, ${chapSelect},
                 q.exam_name, q.exam_category, q.subject_name, q.chapter_name, q.institute_id,
                 q.practice_institute_ids, q.practice_course_ids,
                 q.practice_batch_ids, q.practice_class_standards,
-                s.name AS joined_subject_name,
-                c.name AS joined_chapter_name
+                ${joinedSubjSelect},
+                ${joinedChapSelect}
          FROM public.questions q
-         LEFT JOIN public.subjects s ON s.id = q.subject_id
-         LEFT JOIN public.chapters c ON c.id = q.chapter_id
+         ${subjJoin}
+         ${chapJoin}
          WHERE q.source_bank_question_id IS NULL
            AND COALESCE(q.is_archived, false) = false
            AND q.approval_status = 'approved'
            AND COALESCE(q.practice_published, false) = true
            AND q.question_type = ANY($1::text[])
            AND lower(trim(COALESCE(NULLIF(q.exam_name, ''), NULLIF(q.exam_category, ''), 'General'))) = lower(trim($2))
-           AND lower(trim(COALESCE(NULLIF(s.name, ''), NULLIF(q.subject_name, ''), 'General'))) = lower(trim($3))
-           AND lower(trim(COALESCE(NULLIF(c.name, ''), NULLIF(q.chapter_name, ''), 'General'))) = lower(trim($4))`,
+           AND lower(trim(${subjCond})) = lower(trim($3))
+           AND lower(trim(${chapCond})) = lower(trim($4))`,
         [PRACTICE_ALLOWED_TYPES, d.exam_name, d.subject_name, d.chapter_name]
       );
 
@@ -1314,18 +1361,28 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
 
+      const rel = await getQuestionRelationCols(pool);
+      const subjJoin = rel.hasSubjectId ? 'LEFT JOIN public.subjects s ON s.id = q.subject_id' : '';
+      const chapJoin = rel.hasChapterId ? 'LEFT JOIN public.chapters c ON c.id = q.chapter_id' : '';
+      const subjNameExpr = rel.hasSubjectId
+        ? `COALESCE(NULLIF(trim(s.name), ''), NULLIF(trim(q.subject_name), ''), 'General')`
+        : `COALESCE(NULLIF(trim(q.subject_name), ''), 'General')`;
+      const chapNameExpr = rel.hasChapterId
+        ? `COALESCE(NULLIF(trim(c.name), ''), NULLIF(trim(q.chapter_name), ''), 'General')`
+        : `COALESCE(NULLIF(trim(q.chapter_name), ''), 'General')`;
+
       const [chaptersRes, rulesRes, recentRes, statsRes] = await Promise.all([
         pool.query(
           `SELECT
              COALESCE(NULLIF(trim(q.exam_name), ''), NULLIF(trim(q.exam_category), ''), 'General') AS exam_name,
-             COALESCE(NULLIF(trim(s.name), ''), NULLIF(trim(q.subject_name), ''), 'General') AS subject_name,
-             COALESCE(NULLIF(trim(c.name), ''), NULLIF(trim(q.chapter_name), ''), 'General') AS chapter_name,
+             ${subjNameExpr} AS subject_name,
+             ${chapNameExpr} AS chapter_name,
              count(*)::int AS total_questions,
              count(*) FILTER (WHERE q.approval_status = 'approved')::int AS approved_questions,
              count(*) FILTER (WHERE q.approval_status = 'approved' AND COALESCE(q.practice_published, false) = true)::int AS published_questions
            FROM public.questions q
-           LEFT JOIN public.subjects s ON s.id = q.subject_id
-           LEFT JOIN public.chapters c ON c.id = q.chapter_id
+           ${subjJoin}
+           ${chapJoin}
            WHERE q.source_bank_question_id IS NULL
              AND COALESCE(q.is_archived, false) = false
              AND q.question_type = ANY($1::text[])
@@ -1441,6 +1498,14 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         sets.push(`practice_class_standards = $${params.length}::text[]`);
       }
 
+      const rel = await getQuestionRelationCols(pool);
+      const subjWhereExpr = rel.hasSubjectId
+        ? `COALESCE(NULLIF((SELECT s.name FROM public.subjects s WHERE s.id = q.subject_id), ''), NULLIF(q.subject_name, ''), 'General')`
+        : `COALESCE(NULLIF(q.subject_name, ''), 'General')`;
+      const chapWhereExpr = rel.hasChapterId
+        ? `COALESCE(NULLIF((SELECT c.name FROM public.chapters c WHERE c.id = q.chapter_id), ''), NULLIF(q.chapter_name, ''), 'General')`
+        : `COALESCE(NULLIF(q.chapter_name, ''), 'General')`;
+
       const approvalCond = d.approve_pending && d.publish ? `q.approval_status IN ('approved','pending_review','draft')` : `q.approval_status = 'approved'`;
       const upd = await pool.query(
         `UPDATE public.questions q
@@ -1449,8 +1514,8 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
            AND COALESCE(q.is_archived, false) = false
            AND ${approvalCond}
            AND lower(trim(COALESCE(NULLIF(q.exam_name, ''), NULLIF(q.exam_category, ''), 'General'))) = lower(trim($1))
-           AND lower(trim(COALESCE(NULLIF((SELECT s.name FROM public.subjects s WHERE s.id = q.subject_id), ''), NULLIF(q.subject_name, ''), 'General'))) = lower(trim($2))
-           AND lower(trim(COALESCE(NULLIF((SELECT c.name FROM public.chapters c WHERE c.id = q.chapter_id), ''), NULLIF(q.chapter_name, ''), 'General'))) = lower(trim($3))`,
+           AND lower(trim(${subjWhereExpr})) = lower(trim($2))
+           AND lower(trim(${chapWhereExpr})) = lower(trim($3))`,
         params
       );
 

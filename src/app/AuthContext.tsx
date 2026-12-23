@@ -38,20 +38,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshSystemInfo = useCallback(async () => {
+    const fetchInfo = () => apiRequest<SystemModeInfo>('/api/system/info', { suppressUnauthorized: true });
     try {
-      const info = await apiRequest<SystemModeInfo>('/api/system/info', { suppressUnauthorized: true });
+      const info = await fetchInfo();
       setSystemInfo(info);
-    } catch {
-      setSystemInfo({
-        mode: isSupabaseConfigured ? 'supabase' : 'unconfigured',
-        supabase_configured: isSupabaseConfigured,
-        pg_configured: false,
-        needs_bootstrap: false,
-        ai_configured: false,
-        app_name: 'EduVista',
-        brand_tagline: 'Learn • Practice • Excel',
-        institutes_count: 0,
-      });
+    } catch (firstErr) {
+      // Retry once after a short delay to avoid false "Database connection required" banners on cold starts
+      await new Promise((r) => setTimeout(r, 900));
+      try {
+        const info = await fetchInfo();
+        setSystemInfo(info);
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : firstErr instanceof Error
+            ? firstErr.message
+            : 'Unable to reach /api/system/info.';
+        setSystemInfo({
+          mode: isSupabaseConfigured ? 'supabase' : 'unconfigured',
+          supabase_configured: isSupabaseConfigured,
+          pg_configured: false,
+          pg_error: msg,
+          needs_bootstrap: false,
+          ai_configured: false,
+          app_name: 'EduVista',
+          brand_tagline: 'Learn • Practice • Excel',
+          institutes_count: 0,
+        });
+      }
     }
   }, []);
 

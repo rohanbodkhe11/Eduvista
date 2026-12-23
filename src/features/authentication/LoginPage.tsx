@@ -17,6 +17,7 @@ import {
   BookOpen,
   Sparkles,
   Award,
+  RefreshCw,
 } from 'lucide-react';
 import { useAuth } from '../../app/AuthContext';
 import { apiRequest } from '../../services/api';
@@ -31,7 +32,8 @@ type AuthView = 'login' | 'forgot' | 'bootstrap' | 'activate';
 const LOGIN_VISUAL = '/src/assets/images/academy_login_visual_1797870077479.jpg';
 
 export function LoginPage({ onOpenInstituteSite }: { onOpenInstituteSite?: (slug: InstituteSlug) => void }) {
-  const { signIn, bootstrapAdmin, systemInfo, sessionExpired, clearSessionExpired } = useAuth();
+  const { signIn, bootstrapAdmin, systemInfo, sessionExpired, clearSessionExpired, refreshSystemInfo } = useAuth();
+  const [retryingDb, setRetryingDb] = useState(false);
   const [view, setView] = useState<AuthView>(systemInfo?.needs_bootstrap ? 'bootstrap' : 'login');
   const [viewTouched, setViewTouched] = useState(false);
 
@@ -332,16 +334,36 @@ export function LoginPage({ onOpenInstituteSite }: { onOpenInstituteSite?: (slug
           {systemInfo && !systemInfo.pg_configured && (
             <div className="mb-5 flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100 leading-relaxed">
               <Database className="h-4 w-4 shrink-0 mt-0.5 text-[#F5B942]" />
-              <div>
-                <div className="font-semibold text-amber-200">Database connection required</div>
+              <div className="flex-1 min-w-0">
+                <div className="font-semibold text-amber-200">
+                  {systemInfo.pg_error && !systemInfo.pg_error.includes('not configured')
+                    ? 'Database connection check failed'
+                    : 'Database connection required'}
+                </div>
                 <p className="mt-0.5 text-amber-100/80">
-                  Set <code className="font-mono text-[11px] bg-black/30 px-1 py-0.5 rounded">SUPABASE_DB_URL</code> (Supabase Transaction Pooler, port 6543) in your Vercel Environment Variables or Settings → Secrets, then redeploy.
+                  Set <code className="font-mono text-[11px] bg-black/30 px-1 py-0.5 rounded">SUPABASE_DB_URL</code> (Supabase Transaction Pooler, port 6543) in your Vercel Environment Variables (Production) or Settings → Secrets, then redeploy.
                 </p>
                 {systemInfo.pg_error && (
-                  <p className="mt-1 font-mono text-[10px] text-amber-200/80 break-words">
+                  <p className="mt-1 font-mono text-[10px] text-amber-200/90 break-words">
                     {systemInfo.pg_error}
                   </p>
                 )}
+                <button
+                  type="button"
+                  disabled={retryingDb}
+                  onClick={async () => {
+                    setRetryingDb(true);
+                    try {
+                      await refreshSystemInfo();
+                    } finally {
+                      setRetryingDb(false);
+                    }
+                  }}
+                  className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25 transition disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${retryingDb ? 'animate-spin' : ''}`} />
+                  {retryingDb ? 'Checking connection...' : 'Retry connection'}
+                </button>
               </div>
             </div>
           )}

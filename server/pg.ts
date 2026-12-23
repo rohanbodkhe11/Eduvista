@@ -11,12 +11,45 @@ declare global {
 
 const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
+function normalizeDbUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  let url = raw.trim();
+  if ((url.startsWith('"') && url.endsWith('"')) || (url.startsWith("'") && url.endsWith("'"))) {
+    url = url.slice(1, -1).trim();
+  }
+  return url || null;
+}
+
 export function getPoolConnectionString(): string | null {
-  const url = process.env.SUPABASE_DB_URL?.trim();
-  if (!url) return null;
-  if (url.includes('[YOUR-PASSWORD]') || url.includes('[PROJECT-REF]')) return null;
-  if (!url.startsWith('postgres://') && !url.startsWith('postgresql://')) return null;
-  return url;
+  const candidates = [
+    process.env.SUPABASE_DB_URL,
+    process.env.POSTGRES_URL,
+    process.env.DATABASE_URL,
+  ];
+  for (const raw of candidates) {
+    const url = normalizeDbUrl(raw);
+    if (!url) continue;
+    if (url.includes('[YOUR-PASSWORD]') || url.includes('[PROJECT-REF]')) continue;
+    if (!url.startsWith('postgres://') && !url.startsWith('postgresql://')) continue;
+    return url;
+  }
+  return null;
+}
+
+export function getPoolConfigError(): string {
+  const raw = normalizeDbUrl(
+    process.env.SUPABASE_DB_URL || process.env.POSTGRES_URL || process.env.DATABASE_URL
+  );
+  if (!raw) {
+    return 'SUPABASE_DB_URL is not configured on the server.';
+  }
+  if (raw.includes('[YOUR-PASSWORD]') || raw.includes('[PROJECT-REF]')) {
+    return 'SUPABASE_DB_URL still contains placeholder text ([YOUR-PASSWORD] or [PROJECT-REF]).';
+  }
+  if (!raw.startsWith('postgres://') && !raw.startsWith('postgresql://')) {
+    return 'SUPABASE_DB_URL must start with postgresql:// or postgres://.';
+  }
+  return 'Database connection could not be initialized.';
 }
 
 export function isPgConfigured(): boolean {

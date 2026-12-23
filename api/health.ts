@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { getConnectionMode, isPgConfigured, testPgConnection } from '../server/pg.js';
+import { getConnectionMode, getPoolConfigError, isPgConfigured, testPgConnection } from '../server/pg.js';
 import { isSupabaseAuthConfiguredServer } from '../server/db-service.js';
 
 export default async function handler(_req: IncomingMessage, res: ServerResponse) {
@@ -14,7 +14,7 @@ export default async function handler(_req: IncomingMessage, res: ServerResponse
         ok: false,
         tableCount: 0,
         poolMode: getConnectionMode(),
-        error: 'SUPABASE_DB_URL is not configured on the server.',
+        error: getPoolConfigError(),
       };
 
   const body = {

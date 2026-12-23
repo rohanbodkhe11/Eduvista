@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { CheckCircle2, Loader2, Send, AlertCircle } from 'lucide-react';
 import type { InstituteSlug, InstituteThemeConfig } from './siteConfig';
 
@@ -11,12 +11,22 @@ interface PublicCourseOption {
 interface EnquiryFormProps {
   slug: InstituteSlug;
   config: InstituteThemeConfig;
+  instituteName?: string;
   courses: PublicCourseOption[];
   sourcePage: 'admissions' | 'contact' | 'home';
   defaultCourse?: string;
 }
 
-export function EnquiryForm({ slug, config, courses, sourcePage, defaultCourse = '' }: EnquiryFormProps) {
+export function EnquiryForm({
+  slug,
+  config,
+  instituteName,
+  courses,
+  sourcePage,
+  defaultCourse = '',
+}: EnquiryFormProps) {
+  const uid = useId();
+  const displayName = instituteName || config.displayName;
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
@@ -26,6 +36,14 @@ export function EnquiryForm({ slug, config, courses, sourcePage, defaultCourse =
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refId, setRefId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (defaultCourse) {
+      setCourseInterest(defaultCourse);
+    } else if (!courseInterest && courses[0]?.name) {
+      setCourseInterest(courses[0].name);
+    }
+  }, [defaultCourse, courses, courseInterest]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -37,8 +55,8 @@ export function EnquiryForm({ slug, config, courses, sourcePage, defaultCourse =
       return;
     }
     const digits = phone.replace(/\D/g, '');
-    if (digits.length < 8) {
-      setError('Please enter a valid mobile number (at least 8 digits).');
+    if (digits.length < 10) {
+      setError('Please enter a valid 10-digit mobile number.');
       return;
     }
     if (email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
@@ -80,80 +98,110 @@ export function EnquiryForm({ slug, config, courses, sourcePage, defaultCourse =
 
   if (refId) {
     return (
-      <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-6 sm:p-8 text-center">
-        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-600 text-white">
-          <CheckCircle2 className="h-6 w-6" />
+      <div className="clay-surface-tint p-6 sm:p-8 text-center" role="status" aria-live="polite">
+        <div
+          className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl text-white"
+          style={{
+            background: 'linear-gradient(145deg, #10B981, #047857)',
+            boxShadow: '6px 8px 16px rgba(5, 150, 105, 0.28), inset 0 2px 3px rgba(255, 255, 255, 0.35)',
+          }}
+        >
+          <CheckCircle2 className="h-7 w-7" />
         </div>
-        <h3 className="mt-4 text-lg font-bold text-emerald-900">Enquiry Submitted Successfully</h3>
-        <p className="mt-2 text-sm text-emerald-800 max-w-md mx-auto">
-          Your enquiry has been recorded with {config.displayName}. Our academic counselor will reach out shortly.
+        <h3 className="mt-4 text-xl font-bold text-[#101B3D]">Enquiry Submitted Successfully</h3>
+        <p className="mt-2 text-sm text-[#465572] max-w-md mx-auto leading-relaxed">
+          Your admission enquiry has been recorded with <strong className="text-[#101B3D]">{displayName}</strong>. Our academic counselor will contact you shortly.
         </p>
-        <div className="mt-4 text-xs font-mono font-semibold text-emerald-900">
+        <div className="mt-4 inline-block clay-inset px-4 py-2 text-xs font-mono font-semibold text-[#101B3D]">
           Reference ID: {refId}
         </div>
-        <button
-          type="button"
-          onClick={() => setRefId(null)}
-          className="mt-5 inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-xs font-semibold text-white transition hover:opacity-90"
-          style={{ backgroundColor: config.navBg }}
-        >
-          Submit Another Enquiry
-        </button>
+        <div className="mt-6">
+          <button
+            type="button"
+            onClick={() => setRefId(null)}
+            className="clay-btn clay-btn-primary w-full sm:w-auto"
+          >
+            Submit Another Enquiry
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-4">
+    <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5" noValidate>
+      <div className="text-xs text-[#465572]">
+        Enquiring for <strong className="text-[#101B3D]">{displayName}</strong>
+      </div>
+
       {error && (
-        <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
-          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs sm:text-sm text-rose-800 shadow-inner"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-600" />
           <span>{error}</span>
         </div>
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div>
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Student Full Name *</label>
+        <div className="min-w-0">
+          <label htmlFor={`${uid}-name`} className="block text-xs font-semibold text-[#101B3D] mb-1.5">
+            Student Full Name *
+          </label>
           <input
+            id={`${uid}-name`}
             type="text"
             required
+            autoComplete="name"
             value={fullName}
             onChange={(e) => setFullName(e.target.value)}
             placeholder="Enter student name"
-            className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20"
+            className="clay-input"
           />
         </div>
-        <div>
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Mobile Number *</label>
+        <div className="min-w-0">
+          <label htmlFor={`${uid}-phone`} className="block text-xs font-semibold text-[#101B3D] mb-1.5">
+            Mobile Number *
+          </label>
           <input
+            id={`${uid}-phone`}
             type="tel"
             required
+            inputMode="tel"
+            autoComplete="tel"
             value={phone}
             onChange={(e) => setPhone(e.target.value)}
-            placeholder="+91 10-digit number"
-            className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20"
+            placeholder="10-digit mobile number"
+            className="clay-input"
           />
         </div>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div>
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Email Address (Optional)</label>
+        <div className="min-w-0">
+          <label htmlFor={`${uid}-email`} className="block text-xs font-semibold text-[#101B3D] mb-1.5">
+            Email Address (Optional)
+          </label>
           <input
+            id={`${uid}-email`}
             type="email"
+            autoComplete="email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="student@example.com"
-            className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20"
+            className="clay-input"
           />
         </div>
-        <div>
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Current Class</label>
+        <div className="min-w-0">
+          <label htmlFor={`${uid}-class`} className="block text-xs font-semibold text-[#101B3D] mb-1.5">
+            Current Class
+          </label>
           <select
+            id={`${uid}-class`}
             value={studentClass}
             onChange={(e) => setStudentClass(e.target.value)}
-            className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20"
+            className="clay-input"
           >
             <option>Class 10 Appearing / Passed</option>
             <option>Class 11 Science</option>
@@ -163,12 +211,15 @@ export function EnquiryForm({ slug, config, courses, sourcePage, defaultCourse =
         </div>
       </div>
 
-      <div>
-        <label className="block text-xs font-semibold text-slate-700 mb-1.5">Course Interested In</label>
+      <div className="min-w-0">
+        <label htmlFor={`${uid}-course`} className="block text-xs font-semibold text-[#101B3D] mb-1.5">
+          Course Interested In
+        </label>
         <select
+          id={`${uid}-course`}
           value={courseInterest}
           onChange={(e) => setCourseInterest(e.target.value)}
-          className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20"
+          className="clay-input"
         >
           {courses.length === 0 ? (
             <option value="MHT-CET (PCMB) + HSC">MHT-CET (PCMB) + HSC</option>
@@ -183,25 +234,27 @@ export function EnquiryForm({ slug, config, courses, sourcePage, defaultCourse =
         </select>
       </div>
 
-      <div>
-        <label className="block text-xs font-semibold text-slate-700 mb-1.5">Questions or Preferred Batch Timing</label>
+      <div className="min-w-0">
+        <label htmlFor={`${uid}-message`} className="block text-xs font-semibold text-[#101B3D] mb-1.5">
+          Questions or Preferred Batch Timing
+        </label>
         <textarea
+          id={`${uid}-message`}
           rows={3}
           value={message}
           onChange={(e) => setMessage(e.target.value)}
           placeholder="Tell us your preferred morning/evening batch or any admission question..."
-          className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20"
+          className="clay-input resize-y min-h-[96px]"
         />
       </div>
 
       <button
         type="submit"
         disabled={submitting}
-        className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg px-6 py-2.5 text-sm font-semibold text-white transition hover:opacity-95 disabled:opacity-60"
-        style={{ backgroundColor: config.activeTabBg }}
+        className="clay-btn clay-btn-gold w-full sm:w-auto px-7 disabled:opacity-60"
       >
         {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-        {submitting ? 'Submitting Enquiry...' : 'Submit Admission Enquiry'}
+        <span>{submitting ? 'Submitting Enquiry...' : 'Submit Admission Enquiry'}</span>
       </button>
     </form>
   );

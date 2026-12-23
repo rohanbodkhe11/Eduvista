@@ -1,6 +1,8 @@
-// Centralized API client holding any explicit Bearer token in memory
-// and sending credentials so the HttpOnly session cookie persists across refreshes.
+// Centralized API client holding the current tab's Bearer token in memory.
+// In tab-scoped mode, sends credentials: 'omit' when a Bearer token is used
+// so a shared HttpOnly cookie from another browser tab can never bleed into this tab.
 let authToken: string | null = null;
+let tabScopedMode = true;
 let onUnauthorized: (() => void) | null = null;
 
 export function setAuthToken(token: string | null) {
@@ -9,6 +11,10 @@ export function setAuthToken(token: string | null) {
 
 export function getAuthToken(): string | null {
   return authToken;
+}
+
+export function setTabScopedMode(enabled: boolean) {
+  tabScopedMode = enabled;
 }
 
 export function setUnauthorizedHandler(fn: () => void) {
@@ -31,15 +37,19 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
   const { suppressUnauthorized = false, ...fetchOptions } = options;
   const headers = new Headers(fetchOptions.headers || {});
   headers.set('X-Requested-With', 'EduVista');
+  if (tabScopedMode) {
+    headers.set('X-EduVista-Tab-Mode', '1');
+  }
   if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
   if (!(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
+  const credentials: RequestCredentials = tabScopedMode ? 'omit' : 'include';
   const res = await fetch(path, {
     ...fetchOptions,
     headers,
-    credentials: 'include',
+    credentials,
   });
   const contentType = res.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
@@ -51,13 +61,11 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
     } catch {
       payload = {};
     }
-  } else {
-    if (res.ok) {
-      throw new ApiError(
-        `API routing error: ${path} returned non-JSON content (${res.status}). Ensure Vercel serverless API routes under /api are deployed.`,
-        res.status
-      );
-    }
+  } else if (res.ok) {
+    throw new ApiError(
+      `API routing error: ${path} returned non-JSON content (${res.status}). Ensure Vercel serverless API routes under /api are deployed.`,
+      res.status
+    );
   }
 
   if (!res.ok) {
@@ -78,12 +86,23 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
   return payload as T;
 }
 
-export async function apiFetchBlob(path: string): Promise<{ blob: Blob; contentType: string; filename: string | null }> {
+export async function apiFetchBlob(
+  path: string,
+  signal?: AbortSignal
+): Promise<{ blob: Blob; contentType: string; filename: string | null }> {
   const headers = new Headers();
   headers.set('X-Requested-With', 'EduVista');
+  if (tabScopedMode) {
+    headers.set('X-EduVista-Tab-Mode', '1');
+  }
   if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
 
-  const res = await fetch(path, { method: 'GET', headers, credentials: 'include' });
+  const res = await fetch(path, {
+    method: 'GET',
+    headers,
+    credentials: tabScopedMode ? 'omit' : 'include',
+    signal,
+  });
   if (!res.ok) {
     if (res.status === 401 && onUnauthorized) {
       onUnauthorized();

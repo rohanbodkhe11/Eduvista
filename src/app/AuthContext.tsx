@@ -1,13 +1,21 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { AuthUser, SystemModeInfo } from '../types/erp';
-import { apiRequest, setAuthToken, setUnauthorizedHandler } from '../services/api';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { apiRequest, setAuthToken, setTabScopedMode, setUnauthorizedHandler } from '../services/api';
+import { getTabSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
+import {
+  clearCurrentTabAuthStorage,
+  getTabPgToken,
+  initTabSession,
+  setTabPgToken,
+} from '../lib/tabSession';
+import { queryCache } from '../services/queryCache';
 
 interface AuthContextValue {
   user: AuthUser | null;
   systemInfo: SystemModeInfo | null;
   loading: boolean;
   sessionExpired: boolean;
+  tabId: string;
   signIn: (email: string, password: string, rememberMe?: boolean) => Promise<void>;
   bootstrapAdmin: (data: { full_name: string; email: string; password: string }) => Promise<void>;
   signOut: () => Promise<void>;
@@ -22,10 +30,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [systemInfo, setSystemInfo] = useState<SystemModeInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [tabId, setTabId] = useState('');
+
+  const applyUser = useCallback((nextUser: AuthUser | null) => {
+    queryCache.setScope(nextUser?.id || null);
+    setUser(nextUser);
+  }, []);
 
   const refreshSystemInfo = useCallback(async () => {
     try {
-      const info = await apiRequest<SystemModeInfo>('/api/system/info');
+      const info = await apiRequest<SystemModeInfo>('/api/system/info', { suppressUnauthorized: true });
       setSystemInfo(info);
     } catch {
       setSystemInfo({
@@ -42,93 +56,154 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    setTabScopedMode(true);
     setUnauthorizedHandler(() => {
+      clearCurrentTabAuthStorage();
       setAuthToken(null);
+      queryCache.clearAll();
+      queryCache.setScope(null);
       setUser(null);
       setSessionExpired(true);
     });
 
     (async () => {
-      await refreshSystemInfo();
-      // If real Supabase Auth is active, check for existing authenticated session
-      if (isSupabaseConfigured && supabase) {
-        const { data } = await supabase.auth.getSession();
-        if (data.session?.access_token) {
-          setAuthToken(data.session.access_token);
-          try {
-            const me = await apiRequest<{ user: AuthUser }>('/api/auth/me', { suppressUnauthorized: true });
-            setUser(me.user);
-            setLoading(false);
-            return;
-          } catch {
-            setAuthToken(null);
+      const resolvedTabId = await initTabSession();
+      if (!active) return;
+      setTabId(resolvedTabId);
+
+      // Load system info in parallel with checking THIS tab's session only
+      const infoPromise = refreshSystemInfo();
+
+      // 1. Supabase Auth mode (tab-scoped sessionStorage key)
+      if (isSupabaseConfigured) {
+        const sb = getTabSupabaseClient();
+        if (sb) {
+          const { data } = await sb.auth.getSession();
+          if (data.session?.access_token) {
+            setAuthToken(data.session.access_token);
+            try {
+              const me = await apiRequest<{ user: AuthUser }>('/api/auth/me', { suppressUnauthorized: true });
+              await infoPromise;
+              if (active && me?.user) {
+                applyUser(me.user);
+                setLoading(false);
+                return;
+              }
+            } catch {
+              setAuthToken(null);
+              clearCurrentTabAuthStorage(resolvedTabId);
+            }
           }
         }
       }
-      // Restore server-backed HttpOnly session cookie across refreshes until explicit logout
-      try {
-        const me = await apiRequest<{ user: AuthUser }>('/api/auth/me', { suppressUnauthorized: true });
-        if (me?.user) {
-          setUser(me.user);
-        }
-      } catch {
-        // Not signed in yet
-      }
-      setLoading(false);
-    })();
-  }, [refreshSystemInfo]);
 
-  const signIn = useCallback(async (email: string, password: string, rememberMe = false) => {
-    setSessionExpired(false);
-    if (isSupabaseConfigured && supabase) {
-      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error || !data.session) throw new Error(error?.message || 'Invalid credentials');
-      setAuthToken(data.session.access_token);
-      try {
-        const me = await apiRequest<{ user: AuthUser }>('/api/auth/me');
-        setUser(me.user);
-        return;
-      } catch (err) {
-        await supabase.auth.signOut();
-        setAuthToken(null);
-        throw err instanceof Error ? err : new Error('Failed to verify session with the server.');
+      // 2. PostgreSQL tab-scoped session token (stored strictly in this tab's sessionStorage)
+      const tabToken = getTabPgToken(resolvedTabId);
+      if (tabToken) {
+        setAuthToken(tabToken);
+        try {
+          const me = await apiRequest<{ user: AuthUser }>('/api/auth/me', { suppressUnauthorized: true });
+          await infoPromise;
+          if (active && me?.user) {
+            applyUser(me.user);
+            setLoading(false);
+            return;
+          }
+        } catch {
+          setTabPgToken(null, resolvedTabId);
+          setAuthToken(null);
+        }
       }
-    }
-    const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password, rememberMe }),
-    });
-    setAuthToken(res.token);
-    setUser(res.user);
-  }, []);
+
+      await infoPromise;
+      if (active) setLoading(false);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [applyUser, refreshSystemInfo]);
+
+  const signIn = useCallback(
+    async (email: string, password: string, rememberMe = false) => {
+      setSessionExpired(false);
+      const currentTabId = await initTabSession();
+      setTabId(currentTabId);
+      setTabScopedMode(true);
+
+      if (isSupabaseConfigured) {
+        const sb = getTabSupabaseClient();
+        if (sb) {
+          const { data, error } = await sb.auth.signInWithPassword({ email, password });
+          if (error || !data.session) throw new Error(error?.message || 'Invalid credentials');
+          setAuthToken(data.session.access_token);
+          try {
+            const me = await apiRequest<{ user: AuthUser }>('/api/auth/me');
+            queryCache.clearAll();
+            applyUser(me.user);
+            return;
+          } catch (err) {
+            await sb.auth.signOut({ scope: 'local' }).catch(() => {});
+            clearCurrentTabAuthStorage(currentTabId);
+            setAuthToken(null);
+            throw err instanceof Error ? err : new Error('Failed to verify session with the server.');
+          }
+        }
+      }
+
+      const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password, rememberMe, tabScoped: true, tabId: currentTabId }),
+      });
+      setTabPgToken(res.token, currentTabId);
+      setAuthToken(res.token);
+      queryCache.clearAll();
+      applyUser(res.user);
+    },
+    [applyUser]
+  );
 
   const bootstrapAdmin = useCallback(
     async (data: { full_name: string; email: string; password: string }) => {
+      const currentTabId = await initTabSession();
+      setTabId(currentTabId);
+      setTabScopedMode(true);
       const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/bootstrap', {
         method: 'POST',
-        body: JSON.stringify(data),
+        body: JSON.stringify({ ...data, tabScoped: true, tabId: currentTabId }),
       });
+      setTabPgToken(res.token, currentTabId);
       setAuthToken(res.token);
-      setUser(res.user);
+      queryCache.clearAll();
+      applyUser(res.user);
       await refreshSystemInfo();
     },
-    [refreshSystemInfo]
+    [applyUser, refreshSystemInfo]
   );
 
   const signOut = useCallback(async () => {
+    const currentTabId = tabId || (await initTabSession());
     try {
-      if (isSupabaseConfigured && supabase) {
-        await supabase.auth.signOut();
+      if (isSupabaseConfigured) {
+        const sb = getTabSupabaseClient();
+        if (sb) {
+          // scope: 'local' logs out ONLY this browser tab without revoking other tabs' sessions
+          await sb.auth.signOut({ scope: 'local' });
+        }
       } else {
-        await apiRequest('/api/auth/logout', { method: 'POST' });
+        await apiRequest('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
       }
     } catch {
       // ignore network failure during logout
     }
+    clearCurrentTabAuthStorage(currentTabId);
     setAuthToken(null);
+    queryCache.clearAll();
+    queryCache.setScope(null);
     setUser(null);
     setSessionExpired(false);
-  }, []);
+  }, [tabId]);
 
   return (
     <AuthContext.Provider
@@ -137,6 +212,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         systemInfo,
         loading,
         sessionExpired,
+        tabId,
         signIn,
         bootstrapAdmin,
         signOut,

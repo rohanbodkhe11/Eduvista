@@ -36,6 +36,17 @@ import { registerFeeUpgradeRoutes } from './fee-upgrade-routes.js';
 import { registerExamsTestsRoutes } from './exams-tests-routes.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
 import {
+  ensurePerformanceIndexes,
+  getServerCache,
+  invalidateServerCache,
+  setServerCache,
+} from './perf-indexes.js';
+import {
+  ensureStudyMaterialFolderSchema,
+  normalizeCategory,
+  registerStudyMaterialFolderRoutes,
+} from './study-materials-routes.js';
+import {
   ALLOWED_MATERIAL_MIMES,
   deleteFromSupabaseStorage,
   downloadFromSupabaseStorage,
@@ -45,6 +56,9 @@ import {
 import type { AppRole, AuthUser, DashboardSummary } from '../src/types/erp.js';
 
 let cachedQuestionCols: { textCol: 'question_text' | 'stem'; orderCol: 'option_order' | 'sort_order' } | null = null;
+let perfIndexesStarted = false;
+let upgradeSchemaChecked = false;
+let payrollSchemaChecked = false;
 let publicEnquiriesReady = false;
 let syllabusInitPromise: Promise<unknown> | null = null;
 
@@ -260,9 +274,16 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     }
 
     const pool = requirePool();
+    if (!perfIndexesStarted) {
+      perfIndexesStarted = true;
+      void ensurePerformanceIndexes(pool);
+    }
 
-    // Ensure additive upgrade columns exist gracefully before reading account_status
-    await ensureUpgradeSchema(pool).catch(() => {});
+    // Ensure additive upgrade columns exist once per server process
+    if (!upgradeSchemaChecked) {
+      await ensureUpgradeSchema(pool).catch(() => {});
+      upgradeSchemaChecked = true;
+    }
 
     // 1. Check custom hashed PostgreSQL session token
     const tHash = hashToken(token);
@@ -302,7 +323,9 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
         pool
           .query('UPDATE app_sessions SET expires_at = $1 WHERE token_hash = $2', [nextExpiry, tHash])
           .catch(() => {});
-        setSessionCookie(req, res, token, nextExpiry);
+        if (viaCookie && req.headers['x-eduvista-tab-mode'] !== '1') {
+          setSessionCookie(req, res, token, nextExpiry);
+        }
       }
 
       req.user = {
@@ -656,7 +679,10 @@ apiApp.post('/api/auth/bootstrap', asyncHandler(async (req, res) => {
     [hashToken(rawToken), acc.id, expiresAt]
   );
   clearPublicSiteCache();
-  setSessionCookie(req, res, rawToken, expiresAt);
+  const isTabScoped = Boolean(req.body?.tabScoped) || req.headers['x-eduvista-tab-mode'] === '1';
+  if (!isTabScoped) {
+    setSessionCookie(req, res, rawToken, expiresAt);
+  }
   await logAuditPg(pool, { id: acc.id, role: acc.role }, 'SUPERADMIN_INITIALIZED', 'app_accounts', acc.id, null, { email: acc.email });
   res.status(201).json({ token: rawToken, expiresAt: expiresAt.toISOString(), user: acc });
 }));
@@ -715,7 +741,10 @@ apiApp.post('/api/auth/login', asyncHandler(async (req, res) => {
   ]);
   await pool.query('UPDATE app_accounts SET last_login_at = now() WHERE id = $1', [acc.id]);
   await logAuditPg(pool, { id: acc.id, role: acc.role }, 'LOGIN_SUCCESS', 'auth', acc.id);
-  setSessionCookie(req, res, rawToken, expiresAt);
+  const isTabScoped = Boolean(req.body?.tabScoped) || req.headers['x-eduvista-tab-mode'] === '1';
+  if (!isTabScoped) {
+    setSessionCookie(req, res, rawToken, expiresAt);
+  }
   res.json({
     token: rawToken,
     expiresAt: expiresAt.toISOString(),
@@ -751,7 +780,9 @@ apiApp.post('/api/auth/logout', asyncHandler(async (req, res) => {
       await logAuditPg(pool, { id: String(accId), role: 'user' }, 'LOGOUT', 'auth', String(accId)).catch(() => {});
     }
   }
-  clearSessionCookie(req, res);
+  if (!bearer && cookieToken) {
+    clearSessionCookie(req, res);
+  }
   res.json({ ok: true });
 }));
 
@@ -765,6 +796,7 @@ apiApp.get('/api/auth/me', requireAuth, asyncHandler(async (req, res) => {
 // DASHBOARD SUMMARY (100% real SQL aggregations — strictly scoped)
 // ---------------------------------------------------------------------------
 apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) => {
+  const t0 = Date.now();
   const pool = requirePool();
   const user = req.user!;
   const instParam = typeof req.query.instituteId === 'string' && req.query.instituteId !== 'all' ? req.query.instituteId : null;
@@ -775,6 +807,17 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
     }
     if (!canAccessInstitute(user, instParam)) {
       res.status(403).json({ error: 'Unauthorized institute filter.' });
+      return;
+    }
+  }
+
+  const isFinance = user.role === 'superadmin' || user.role === 'owner';
+  const cacheKey = `dashboard:${user.role}:${user.id}:${instParam || 'all'}`;
+  if (req.query.refresh !== '1') {
+    const cached = getServerCache<DashboardSummary>(cacheKey);
+    if (cached) {
+      res.setHeader('Server-Timing', `dashboard;dur=${Date.now() - t0};desc="cache"`);
+      res.json(cached);
       return;
     }
   }
@@ -797,59 +840,78 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
     return;
   }
 
-  const [
-    instCountRes, ownerCountRes, teacherCountRes, stuCountRes, userCountRes,
-    courseCountRes, examCountRes, attTodayRes, feeSumRes, payrollRes,
-    storageRes, bwRes, settingsRes, breakdownRes, courseDistRes, monthlyRes, trendRes,
-  ] = await Promise.all([
-    pool.query('SELECT count(*)::int AS c FROM institutes WHERE is_active = true AND id = ANY($1::uuid[])', [allowedInstIds]),
-    pool.query("SELECT count(*)::int AS c FROM app_accounts WHERE role = 'owner'"),
-    pool.query(`SELECT count(distinct ta.teacher_id)::int AS c FROM teacher_assignments ta WHERE ta.institute_id = ANY($1::uuid[]) AND ta.is_active = true`, [targetIds]),
-    pool.query(`SELECT count(*)::int AS c FROM students WHERE institute_id = ANY($1::uuid[]) AND status = 'active'`, [targetIds]),
-    pool.query(`SELECT count(*)::int AS c FROM app_accounts WHERE status = 'active'`),
-    pool.query('SELECT count(*)::int AS c FROM courses WHERE is_active = true'),
-    pool.query(`SELECT count(*)::int AS c FROM quizzes WHERE is_published = true OR status = 'published'`),
-    user.role === 'student' && user.student_id
-      ? pool.query(
-          `SELECT
-             count(*) FILTER (WHERE ar.status = 'present')::int AS present,
-             count(*) FILTER (WHERE ar.status = 'absent')::int AS absent,
-             count(*) FILTER (WHERE ar.status = 'late')::int AS late
-           FROM attendance_records ar
-           JOIN attendance_sessions s ON s.id = ar.session_id
-           WHERE ar.student_id = $1 AND s.session_date = current_date`,
-          [user.student_id]
-        )
-      : pool.query(
-          `SELECT
-             count(*) FILTER (WHERE ar.status = 'present')::int AS present,
-             count(*) FILTER (WHERE ar.status = 'absent')::int AS absent,
-             count(*) FILTER (WHERE ar.status = 'late')::int AS late
-           FROM attendance_records ar
-           JOIN attendance_sessions s ON s.id = ar.session_id
-           WHERE s.institute_id = ANY($1::uuid[]) AND s.session_date = current_date`,
-          [targetIds]
-        ),
-    pool.query(
-      `SELECT coalesce(sum(total_paid),0)::numeric AS collected, coalesce(sum(balance_due),0)::numeric AS pending
-       FROM student_fee_accounts WHERE institute_id = ANY($1::uuid[])`,
-      [targetIds]
-    ),
-    pool.query(
-      `SELECT coalesce(sum(amount_paid),0)::numeric AS paid FROM staff_payment_records WHERE institute_id = ANY($1::uuid[])`,
-      [targetIds]
-    ),
-    pool.query('SELECT coalesce(sum(size_bytes),0)::bigint AS used FROM file_metadata'),
-    pool.query(`SELECT coalesce(sum(bytes_delta),0)::bigint AS bw FROM storage_usage_logs WHERE event_type IN ('download','signed_url') AND created_at >= now() - interval '30 days'`),
-    pool.query('SELECT storage_quota_bytes, bandwidth_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1'),
+  // Consolidated from 18 separate round-trips down to 5 parallel batched queries!
+  const kpiPromise = user.role === 'student' && user.student_id
+    ? pool.query(
+        `SELECT
+           (SELECT count(*)::int FROM institutes WHERE is_active = true AND id = ANY($1::uuid[])) AS total_institutes,
+           (SELECT count(*)::int FROM app_accounts WHERE role = 'owner') AS total_owners,
+           (SELECT count(distinct ta.teacher_id)::int FROM teacher_assignments ta WHERE ta.institute_id = ANY($2::uuid[]) AND ta.is_active = true) AS total_teachers,
+           (SELECT count(*)::int FROM students WHERE institute_id = ANY($2::uuid[]) AND status = 'active') AS total_students,
+           (SELECT count(*)::int FROM app_accounts WHERE status = 'active') AS active_users,
+           (SELECT count(*)::int FROM courses WHERE is_active = true) AS total_courses,
+           (SELECT count(*)::int FROM quizzes WHERE is_published = true OR status = 'published') AS active_exams,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE ar.student_id = $3 AND s.session_date = current_date AND ar.status = 'present'), 0) AS present,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE ar.student_id = $3 AND s.session_date = current_date AND ar.status = 'absent'), 0) AS absent,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE ar.student_id = $3 AND s.session_date = current_date AND ar.status = 'late'), 0) AS late,
+           0::numeric AS collected,
+           0::numeric AS pending,
+           0::numeric AS payroll_paid,
+           coalesce((SELECT sum(size_bytes)::bigint FROM file_metadata), 0) AS storage_used,
+           coalesce((SELECT sum(bytes_delta)::bigint FROM storage_usage_logs WHERE event_type IN ('download','signed_url') AND created_at >= now() - interval '30 days'), 0) AS bw_30d,
+           coalesce((SELECT storage_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1), 1073741824) AS storage_quota,
+           coalesce((SELECT bandwidth_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1), 2147483648) AS bw_quota`,
+        [allowedInstIds, targetIds, user.student_id]
+      )
+    : pool.query(
+        `SELECT
+           (SELECT count(*)::int FROM institutes WHERE is_active = true AND id = ANY($1::uuid[])) AS total_institutes,
+           (SELECT count(*)::int FROM app_accounts WHERE role = 'owner') AS total_owners,
+           (SELECT count(distinct ta.teacher_id)::int FROM teacher_assignments ta WHERE ta.institute_id = ANY($2::uuid[]) AND ta.is_active = true) AS total_teachers,
+           (SELECT count(*)::int FROM students WHERE institute_id = ANY($2::uuid[]) AND status = 'active') AS total_students,
+           (SELECT count(*)::int FROM app_accounts WHERE status = 'active') AS active_users,
+           (SELECT count(*)::int FROM courses WHERE is_active = true) AS total_courses,
+           (SELECT count(*)::int FROM quizzes WHERE is_published = true OR status = 'published') AS active_exams,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'present'), 0) AS present,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'absent'), 0) AS absent,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'late'), 0) AS late,
+           coalesce((SELECT sum(total_paid)::numeric FROM student_fee_accounts WHERE institute_id = ANY($2::uuid[])), 0) AS collected,
+           coalesce((SELECT sum(balance_due)::numeric FROM student_fee_accounts WHERE institute_id = ANY($2::uuid[])), 0) AS pending,
+           coalesce((SELECT sum(amount_paid)::numeric FROM staff_payment_records WHERE institute_id = ANY($2::uuid[])), 0) AS payroll_paid,
+           coalesce((SELECT sum(size_bytes)::bigint FROM file_metadata), 0) AS storage_used,
+           coalesce((SELECT sum(bytes_delta)::bigint FROM storage_usage_logs WHERE event_type IN ('download','signed_url') AND created_at >= now() - interval '30 days'), 0) AS bw_30d,
+           coalesce((SELECT storage_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1), 1073741824) AS storage_quota,
+           coalesce((SELECT bandwidth_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1), 2147483648) AS bw_quota`,
+        [allowedInstIds, targetIds]
+      );
+
+  const [kpiRes, breakdownRes, courseDistRes, monthlyRes, trendRes] = await Promise.all([
+    kpiPromise,
     pool.query(
       `SELECT i.id AS institute_id, i.name, i.location,
-         (SELECT count(*)::int FROM students s WHERE s.institute_id = i.id AND s.status = 'active') AS students,
-         (SELECT coalesce(sum(fa.total_paid),0)::numeric FROM student_fee_accounts fa WHERE fa.institute_id = i.id) AS fee_collected,
-         (SELECT coalesce(sum(fa.balance_due),0)::numeric FROM student_fee_accounts fa WHERE fa.institute_id = i.id) AS fee_pending,
-         (SELECT coalesce(round((count(*) FILTER (WHERE ar.status IN ('present','late'))::numeric / nullif(count(*),0)) * 100, 1), 0)
-            FROM attendance_records ar WHERE ar.institute_id = i.id) AS attendance_rate
-       FROM institutes i WHERE i.id = ANY($1::uuid[]) ORDER BY i.name`,
+         coalesce(stu.cnt, 0)::int AS students,
+         coalesce(fee.collected, 0)::numeric AS fee_collected,
+         coalesce(fee.pending, 0)::numeric AS fee_pending,
+         coalesce(att.rate, 0)::numeric AS attendance_rate
+       FROM institutes i
+       LEFT JOIN (
+         SELECT institute_id, count(*)::int AS cnt
+         FROM students WHERE status = 'active' AND institute_id = ANY($1::uuid[])
+         GROUP BY institute_id
+       ) stu ON stu.institute_id = i.id
+       LEFT JOIN (
+         SELECT institute_id, sum(total_paid)::numeric AS collected, sum(balance_due)::numeric AS pending
+         FROM student_fee_accounts WHERE institute_id = ANY($1::uuid[])
+         GROUP BY institute_id
+       ) fee ON fee.institute_id = i.id
+       LEFT JOIN (
+         SELECT institute_id,
+                round((count(*) FILTER (WHERE status IN ('present','late'))::numeric / nullif(count(*), 0)) * 100, 1) AS rate
+         FROM attendance_records WHERE institute_id = ANY($1::uuid[])
+         GROUP BY institute_id
+       ) att ON att.institute_id = i.id
+       WHERE i.id = ANY($1::uuid[])
+       ORDER BY i.name`,
       [allowedInstIds]
     ),
     pool.query(
@@ -859,16 +921,18 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
        GROUP BY c.code ORDER BY c.code`,
       [targetIds]
     ),
-    pool.query(
-      `SELECT to_char(date_trunc('month', payment_date), 'Mon YYYY') AS month,
-              coalesce(sum(amount),0)::numeric AS collected,
-              0::numeric AS pending
-       FROM fee_transactions
-       WHERE institute_id = ANY($1::uuid[]) AND payment_date >= current_date - interval '6 months'
-       GROUP BY date_trunc('month', payment_date)
-       ORDER BY date_trunc('month', payment_date)`,
-      [targetIds]
-    ),
+    isFinance
+      ? pool.query(
+          `SELECT to_char(date_trunc('month', payment_date), 'Mon YYYY') AS month,
+                  coalesce(sum(amount),0)::numeric AS collected,
+                  0::numeric AS pending
+           FROM fee_transactions
+           WHERE institute_id = ANY($1::uuid[]) AND payment_date >= current_date - interval '6 months'
+           GROUP BY date_trunc('month', payment_date)
+           ORDER BY date_trunc('month', payment_date)`,
+          [targetIds]
+        )
+      : Promise.resolve({ rows: [] as Array<{ month: string; collected: number; pending: number }> }),
     user.role === 'student' && user.student_id
       ? pool.query(
           `SELECT to_char(s.session_date, 'DD Mon') AS date,
@@ -896,46 +960,50 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
         ),
   ]);
 
-  const present = attTodayRes.rows[0]?.present ?? 0;
-  const absent = attTodayRes.rows[0]?.absent ?? 0;
-  const late = attTodayRes.rows[0]?.late ?? 0;
+  const k = kpiRes.rows[0] || {};
+  const present = Number(k.present ?? 0);
+  const absent = Number(k.absent ?? 0);
+  const late = Number(k.late ?? 0);
   const totalMarked = present + absent + late;
   const rate = totalMarked > 0 ? Math.round(((present + late) / totalMarked) * 1000) / 10 : 0;
-  const isFinance = user.role === 'superadmin' || user.role === 'owner';
 
-  res.json({
-    total_institutes: instCountRes.rows[0]?.c ?? 0,
-    total_owners: ownerCountRes.rows[0]?.c ?? 0,
-    total_teachers: teacherCountRes.rows[0]?.c ?? 0,
-    total_students: stuCountRes.rows[0]?.c ?? 0,
-    active_users: userCountRes.rows[0]?.c ?? 0,
-    total_courses: courseCountRes.rows[0]?.c ?? 0,
-    active_exams: examCountRes.rows[0]?.c ?? 0,
-    new_admissions: stuCountRes.rows[0]?.c ?? 0,
+  const payload: DashboardSummary = {
+    total_institutes: Number(k.total_institutes ?? 0),
+    total_owners: Number(k.total_owners ?? 0),
+    total_teachers: Number(k.total_teachers ?? 0),
+    total_students: Number(k.total_students ?? 0),
+    active_users: Number(k.active_users ?? 0),
+    total_courses: Number(k.total_courses ?? 0),
+    active_exams: Number(k.active_exams ?? 0),
+    new_admissions: Number(k.total_students ?? 0),
     today_present: present,
     today_absent: absent,
     today_late: late,
     attendance_rate: rate,
-    total_fee_collection: isFinance ? Number(feeSumRes.rows[0]?.collected ?? 0) : 0,
-    pending_fees: isFinance ? Number(feeSumRes.rows[0]?.pending ?? 0) : 0,
-    total_payroll_paid: isFinance ? Number(payrollRes.rows[0]?.paid ?? 0) : 0,
-    storage_used_bytes: Number(storageRes.rows[0]?.used ?? 0),
-    storage_quota_bytes: Number(settingsRes.rows[0]?.storage_quota_bytes ?? 1073741824),
-    bandwidth_30d_bytes: Number(bwRes.rows[0]?.bw ?? 0),
-    bandwidth_quota_bytes: Number(settingsRes.rows[0]?.bandwidth_quota_bytes ?? 2147483648),
+    total_fee_collection: isFinance ? Number(k.collected ?? 0) : 0,
+    pending_fees: isFinance ? Number(k.pending ?? 0) : 0,
+    total_payroll_paid: isFinance ? Number(k.payroll_paid ?? 0) : 0,
+    storage_used_bytes: Number(k.storage_used ?? 0),
+    storage_quota_bytes: Number(k.storage_quota ?? 1073741824),
+    bandwidth_30d_bytes: Number(k.bw_30d ?? 0),
+    bandwidth_quota_bytes: Number(k.bw_quota ?? 2147483648),
     institute_breakdown: breakdownRes.rows.map((r) => ({
       institute_id: r.institute_id,
       name: r.name,
       location: r.location,
-      students: r.students,
+      students: Number(r.students),
       fee_collected: isFinance ? Number(r.fee_collected) : 0,
       fee_pending: isFinance ? Number(r.fee_pending) : 0,
       attendance_rate: Number(r.attendance_rate),
     })),
     course_distribution: courseDistRes.rows,
     monthly_collection: isFinance ? monthlyRes.rows.map((r) => ({ month: r.month, collected: Number(r.collected), pending: Number(r.pending) })) : [],
-    attendance_trend: trendRes.rows.map((r) => ({ date: r.date, present: r.present, absent: r.absent, rate: Number(r.rate) })),
-  } satisfies DashboardSummary);
+    attendance_trend: trendRes.rows.map((r) => ({ date: r.date, present: Number(r.present), absent: Number(r.absent), rate: Number(r.rate) })),
+  };
+
+  setServerCache(cacheKey, payload, 20_000);
+  res.setHeader('Server-Timing', `dashboard;dur=${Date.now() - t0};desc="db"`);
+  res.json(payload);
 }));
 
 // ---------------------------------------------------------------------------
@@ -1035,34 +1103,40 @@ apiApp.get('/api/academics', requireAuth, asyncHandler(async (req, res) => {
   await ensureSyllabusSyncedOnce(pool);
   const batchesQuery = instParam
     ? pool.query(
-        `SELECT b.*, ay.label AS academic_year,
-                coalesce((SELECT count(*)::int FROM enrollments e WHERE e.batch_id = b.id AND e.status = 'active'), 0) AS enrolled_count
+        `SELECT b.id, b.institute_id, b.course_id, b.name, b.capacity, b.is_active,
+                ay.label AS academic_year,
+                coalesce(ec.cnt, 0)::int AS enrolled_count
          FROM batches b
          LEFT JOIN academic_years ay ON ay.id = b.academic_year_id
+         LEFT JOIN (SELECT batch_id, count(*)::int AS cnt FROM enrollments WHERE status = 'active' GROUP BY batch_id) ec ON ec.batch_id = b.id
          WHERE b.institute_id = $1 ORDER BY b.name`,
         [instParam]
       )
     : user.role === 'superadmin'
     ? pool.query(
-        `SELECT b.*, ay.label AS academic_year,
-                coalesce((SELECT count(*)::int FROM enrollments e WHERE e.batch_id = b.id AND e.status = 'active'), 0) AS enrolled_count
+        `SELECT b.id, b.institute_id, b.course_id, b.name, b.capacity, b.is_active,
+                ay.label AS academic_year,
+                coalesce(ec.cnt, 0)::int AS enrolled_count
          FROM batches b
          LEFT JOIN academic_years ay ON ay.id = b.academic_year_id
+         LEFT JOIN (SELECT batch_id, count(*)::int AS cnt FROM enrollments WHERE status = 'active' GROUP BY batch_id) ec ON ec.batch_id = b.id
          ORDER BY b.name`
       )
     : pool.query(
-        `SELECT b.*, ay.label AS academic_year,
-                coalesce((SELECT count(*)::int FROM enrollments e WHERE e.batch_id = b.id AND e.status = 'active'), 0) AS enrolled_count
+        `SELECT b.id, b.institute_id, b.course_id, b.name, b.capacity, b.is_active,
+                ay.label AS academic_year,
+                coalesce(ec.cnt, 0)::int AS enrolled_count
          FROM batches b
          LEFT JOIN academic_years ay ON ay.id = b.academic_year_id
+         LEFT JOIN (SELECT batch_id, count(*)::int AS cnt FROM enrollments WHERE status = 'active' GROUP BY batch_id) ec ON ec.batch_id = b.id
          WHERE b.institute_id = ANY($1::uuid[]) ORDER BY b.name`,
         [user.institute_ids]
       );
 
   const [courses, subjects, chapters, batches, syllabusPdfs] = await Promise.all([
-    pool.query('SELECT * FROM courses ORDER BY created_at ASC, code ASC'),
-    pool.query('SELECT * FROM subjects ORDER BY sort_order ASC, name ASC'),
-    pool.query('SELECT * FROM chapters ORDER BY chapter_number ASC, name ASC'),
+    pool.query('SELECT id, code, name, exam_target, description, default_fee, is_active FROM courses ORDER BY created_at ASC, code ASC'),
+    pool.query('SELECT id, course_id, code, name, sort_order, is_active FROM subjects ORDER BY sort_order ASC, name ASC'),
+    pool.query('SELECT id, subject_id, chapter_number, name FROM chapters ORDER BY chapter_number ASC, name ASC'),
     batchesQuery,
     pool
       .query(
@@ -1348,55 +1422,52 @@ apiApp.get('/api/students', requireAuth, asyncHandler(async (req, res) => {
     conds.push(`(s.full_name ILIKE $${params.length} OR s.admission_number ILIKE $${params.length} OR coalesce(s.phone,'') ILIKE $${params.length})`);
   }
   const showHidden = String(req.query.showHidden || '') === 'true';
-  await ensureUpgradeSchema(pool).catch(() => {});
-
+  const t0 = Date.now();
   const scopeConds = [...conds];
   const scopeWhere = scopeConds.length ? `WHERE ${scopeConds.join(' AND ')}` : '';
-  const hiddenCountRes = await pool.query(
-    `SELECT count(distinct s.id)::int AS cnt
-     FROM students s
-     LEFT JOIN enrollments e ON e.student_id = s.id AND e.status = 'active'
-     ${scopeWhere ? `${scopeWhere} AND coalesce(s.is_hidden, false) = true` : 'WHERE coalesce(s.is_hidden, false) = true'}`,
-    params
-  );
+  const rowConds = showHidden ? [...conds] : [...conds, `coalesce(s.is_hidden, false) = false`];
+  const where = rowConds.length ? `WHERE ${rowConds.join(' AND ')}` : '';
+  const countParams = [...params];
+  const rowParams = [...params, limit, offset];
 
-  if (!showHidden) {
-    conds.push(`coalesce(s.is_hidden, false) = false`);
-  }
-  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
-
-  const totalRes = await pool.query(
-    `SELECT count(distinct s.id)::int AS cnt
-     FROM students s
-     LEFT JOIN enrollments e ON e.student_id = s.id AND e.status = 'active'
-     ${where}`,
-    params
-  );
-
-  params.push(limit, offset);
-  const rowsRes = await pool.query(
-    `SELECT s.id, s.institute_id, s.admission_number, s.student_code, s.full_name, s.date_of_birth, s.gender,
-            coalesce(s.phone, '') AS phone, s.email, s.address, s.target_exam, s.status, s.created_at,
-            coalesce(s.is_hidden, false) AS is_hidden, s.hidden_at,
-            s.class_standard, s.roll_number, s.exam_preferences, s.custom_exam_preferences,
-            s.subject_preferences, s.account_status, s.previous_school, s.previous_academic_details,
-            s.admission_remarks,
-            e.course_id, e.batch_id,
-            coalesce(g.full_name, '') AS guardian_name,
-            coalesce(g.relationship, 'Guardian') AS guardian_relationship,
-            coalesce(g.phone, '') AS guardian_phone,
-            coalesce(a.admission_date, s.created_at::date) AS admission_date,
-            acc.id AS account_id
-     FROM students s
-     LEFT JOIN LATERAL (SELECT * FROM enrollments WHERE student_id = s.id ORDER BY enrolled_at DESC LIMIT 1) e ON true
-     LEFT JOIN LATERAL (SELECT * FROM guardians WHERE student_id = s.id AND is_primary = true LIMIT 1) g ON true
-     LEFT JOIN LATERAL (SELECT * FROM admissions WHERE student_id = s.id ORDER BY admission_date DESC LIMIT 1) a ON true
-     LEFT JOIN LATERAL (SELECT id FROM app_accounts WHERE student_id = s.id LIMIT 1) acc ON true
-     ${where}
-     ORDER BY s.created_at DESC
-     LIMIT $${params.length - 1} OFFSET $${params.length}`,
-    params
-  );
+  // Combine total & hidden counts into 1 aggregate query and execute in parallel with rows!
+  const [countsRes, rowsRes] = await Promise.all([
+    pool.query(
+      `SELECT
+         count(distinct s.id) FILTER (WHERE coalesce(s.is_hidden, false) = true)::int AS hidden_cnt,
+         count(distinct s.id) ${showHidden ? '' : `FILTER (WHERE coalesce(s.is_hidden, false) = false)`}::int AS total_cnt
+       FROM students s
+       LEFT JOIN enrollments e ON e.student_id = s.id AND e.status = 'active'
+       ${scopeWhere}`,
+      countParams
+    ),
+    pool.query(
+      `SELECT s.id, s.institute_id, s.admission_number, s.student_code, s.full_name, s.date_of_birth, s.gender,
+              coalesce(s.phone, '') AS phone, s.email, s.address, s.target_exam, s.status, s.created_at,
+              coalesce(s.is_hidden, false) AS is_hidden, s.hidden_at,
+              s.class_standard, s.roll_number, s.exam_preferences, s.custom_exam_preferences,
+              s.subject_preferences, s.account_status, s.previous_school, s.previous_academic_details,
+              s.admission_remarks,
+              e.course_id, e.batch_id,
+              coalesce(g.full_name, '') AS guardian_name,
+              coalesce(g.relationship, 'Guardian') AS guardian_relationship,
+              coalesce(g.phone, '') AS guardian_phone,
+              coalesce(a.admission_date, s.created_at::date) AS admission_date,
+              acc.id AS account_id
+       FROM students s
+       LEFT JOIN LATERAL (SELECT course_id, batch_id FROM enrollments WHERE student_id = s.id ORDER BY enrolled_at DESC LIMIT 1) e ON true
+       LEFT JOIN LATERAL (SELECT full_name, relationship, phone FROM guardians WHERE student_id = s.id AND is_primary = true LIMIT 1) g ON true
+       LEFT JOIN LATERAL (SELECT admission_date FROM admissions WHERE student_id = s.id ORDER BY admission_date DESC LIMIT 1) a ON true
+       LEFT JOIN LATERAL (SELECT id FROM app_accounts WHERE student_id = s.id LIMIT 1) acc ON true
+       ${where}
+       ORDER BY s.created_at DESC
+       LIMIT $${rowParams.length - 1} OFFSET $${rowParams.length}`,
+      rowParams
+    ),
+  ]);
+  const totalRes = { rows: [{ cnt: countsRes.rows[0]?.total_cnt ?? 0 }] };
+  const hiddenCountRes = { rows: [{ cnt: countsRes.rows[0]?.hidden_cnt ?? 0 }] };
+  res.setHeader('Server-Timing', `students;dur=${Date.now() - t0}`);
 
   const items = rowsRes.rows.map((r) => ({
     id: r.id,
@@ -2007,8 +2078,10 @@ function materialUploadMiddleware(req: Request, res: Response, next: NextFunctio
 }
 
 apiApp.get('/api/materials', requireAuth, asyncHandler(async (req, res) => {
+  const t0 = Date.now();
   const pool = requirePool();
   const user = req.user!;
+  await ensureStudyMaterialFolderSchema(pool);
   const instFilter = typeof req.query.instituteId === 'string' && req.query.instituteId !== 'all' ? req.query.instituteId : null;
   if (instFilter) {
     if (!isValidUuid(instFilter)) {
@@ -2020,26 +2093,44 @@ apiApp.get('/api/materials', requireAuth, asyncHandler(async (req, res) => {
       return;
     }
   }
+  const conds: string[] = [];
+  const params: unknown[] = [];
+  if (instFilter) {
+    params.push(instFilter);
+    conds.push(`EXISTS (SELECT 1 FROM material_visibility mv WHERE mv.material_id = m.id AND mv.institute_id = $${params.length})`);
+  } else if (user.role !== 'superadmin') {
+    params.push(user.institute_ids);
+    conds.push(`EXISTS (SELECT 1 FROM material_visibility mv WHERE mv.material_id = m.id AND mv.institute_id = ANY($${params.length}::uuid[]))`);
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
   const rows = await pool.query(
-    `SELECT m.*,
+    `SELECT m.id, m.course_id, m.subject_id, m.chapter_id, m.title, m.description,
+            m.material_type, m.file_id, m.external_url, m.allow_download, m.is_published,
+            coalesce(m.folder_category, 'Other Materials') AS folder_category,
+            m.exam_type, m.class_standard, coalesce(m.batch_ids, '{}'::uuid[]) AS batch_ids,
+            m.custom_folder_id, m.created_at,
             coalesce(fm.size_bytes, 0)::bigint AS size_bytes,
             fm.storage_bucket, fm.storage_path, fm.original_filename, fm.mime_type,
-            coalesce((SELECT array_agg(mv.institute_id) FROM material_visibility mv WHERE mv.material_id = m.id), '{}') AS institute_ids
+            coalesce(mv_agg.institute_ids, '{}'::uuid[]) AS institute_ids
      FROM study_materials m
      LEFT JOIN file_metadata fm ON fm.id = m.file_id
-     ORDER BY m.created_at DESC`
+     LEFT JOIN (
+       SELECT material_id, array_agg(institute_id) AS institute_ids
+       FROM material_visibility
+       GROUP BY material_id
+     ) mv_agg ON mv_agg.material_id = m.id
+     ${where}
+     ORDER BY m.created_at DESC
+     LIMIT 300`,
+    params
   );
-  let items = rows.rows.map((r) => ({
+  const items = rows.rows.map((r) => ({
     ...r,
     size_bytes: Number(r.size_bytes || 0),
     has_file: Boolean(r.file_id),
     uploaded_by: 'Faculty',
   }));
-  if (instFilter) {
-    items = items.filter((m) => m.institute_ids.includes(instFilter));
-  } else if (user.role !== 'superadmin') {
-    items = items.filter((m) => m.institute_ids.some((id: string) => user.institute_ids.includes(id)));
-  }
+  res.setHeader('Server-Timing', `materials;dur=${Date.now() - t0}`);
   res.json({ items });
 }));
 
@@ -2172,11 +2263,18 @@ apiApp.post('/api/materials/upload', requireAuth, requireRole('superadmin', 'own
       }
     }
 
+    await ensureStudyMaterialFolderSchema(pool);
+    const folderCategory = normalizeCategory(req.body?.folder_category, verified.materialType);
+    const examType = typeof req.body?.exam_type === 'string' && req.body.exam_type.trim() ? req.body.exam_type.trim().slice(0, 60) : null;
+    const classStandard = typeof req.body?.class_standard === 'string' && req.body.class_standard.trim() ? req.body.class_standard.trim().slice(0, 40) : null;
+    const customFolderId = isValidUuid(req.body?.custom_folder_id) ? String(req.body.custom_folder_id) : null;
+    const batchIds = parseInstituteIdsField(req.body?.batch_ids);
+
     const matIns = await client.query(
-      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, file_id, allow_download, is_published)
-       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,$8,true)
+      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, file_id, allow_download, is_published, folder_category, exam_type, class_standard, batch_ids, custom_folder_id)
+       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,$8,true,$9,$10,$11,$12::uuid[],$13)
        RETURNING *`,
-      [courseId, subjectId, chapterId, title, description, verified.materialType, fileRecord.id, allowDownload]
+      [courseId, subjectId, chapterId, title, description, verified.materialType, fileRecord.id, allowDownload, folderCategory, examType, classStandard, batchIds, customFolderId]
     );
     const mat = matIns.rows[0];
     for (const instId of requestedInsts) {
@@ -2230,8 +2328,11 @@ apiApp.get('/api/materials/:id/file', requireAuth, asyncHandler(async (req, res)
   }
   const pool = requirePool();
   const user = req.user!;
+  await ensureStudyMaterialFolderSchema(pool);
   const matRes = await pool.query(
     `SELECT m.id, m.title, m.allow_download, m.file_id,
+            coalesce(m.is_published, true) AS is_published,
+            coalesce(m.batch_ids, '{}'::uuid[]) AS batch_ids,
             fm.storage_bucket, fm.storage_path, fm.original_filename, fm.mime_type, fm.size_bytes,
             coalesce((SELECT array_agg(mv.institute_id) FROM material_visibility mv WHERE mv.material_id = m.id), '{}') AS institute_ids
      FROM study_materials m
@@ -2248,6 +2349,26 @@ apiApp.get('/api/materials/:id/file', requireAuth, asyncHandler(async (req, res)
   if (user.role !== 'superadmin' && !instIds.some((id) => user.institute_ids.includes(id))) {
     res.status(403).json({ error: 'You do not have access to this study material.' });
     return;
+  }
+  if (user.role === 'student') {
+    if (row.is_published === false) {
+      res.status(403).json({ error: 'This study material is not published.' });
+      return;
+    }
+    const matBatches: string[] = Array.isArray(row.batch_ids) ? row.batch_ids : [];
+    if (matBatches.length > 0) {
+      const enRes = user.student_id
+        ? await pool.query(
+            `SELECT batch_id FROM public.enrollments WHERE student_id = $1 AND status = 'active' AND batch_id IS NOT NULL`,
+            [user.student_id]
+          ).catch(() => ({ rows: [] as Array<{ batch_id: string }> }))
+        : { rows: [] as Array<{ batch_id: string }> };
+      const studentBatches = enRes.rows.map((r) => String(r.batch_id));
+      if (!matBatches.some((b) => studentBatches.includes(b))) {
+        res.status(403).json({ error: 'This study material is restricted to a different batch.' });
+        return;
+      }
+    }
   }
   const isDownload = req.query.download === '1' || req.query.download === 'true';
   if (isDownload && user.role === 'student' && row.allow_download === false) {
@@ -2296,7 +2417,7 @@ apiApp.get('/api/materials/:id/file', requireAuth, asyncHandler(async (req, res)
 
 apiApp.post('/api/materials', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
   const pool = requirePool();
-  const { course_id, subject_id, chapter_id, title, description, material_type, external_url, institute_ids } = req.body;
+  const { course_id, subject_id, chapter_id, title, description, material_type, external_url, institute_ids, folder_category, exam_type, class_standard, batch_ids, custom_folder_id } = req.body;
   if (!title || !isValidUuid(subject_id)) {
     res.status(400).json({ error: 'Title and valid subject are required.' });
     return;
@@ -2315,14 +2436,30 @@ apiApp.post('/api/materials', requireAuth, requireRole('superadmin', 'owner', 't
     res.status(400).json({ error: 'Provide a valid http(s) link, or use the file uploader for PDFs and images.' });
     return;
   }
+  await ensureStudyMaterialFolderSchema(pool);
   const safeType = material_type === 'youtube' ? 'youtube' : material_type === 'video' ? 'video' : 'external_link';
+  const safeCategory = normalizeCategory(folder_category, safeType);
+  const safeBatches = Array.isArray(batch_ids) ? batch_ids.filter(isValidUuid) : [];
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const ins = await client.query(
-      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, external_url, is_published)
-       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,true) RETURNING *`,
-      [isValidUuid(course_id) ? course_id : null, subject_id, isValidUuid(chapter_id) ? chapter_id : null, String(title).trim(), description || null, safeType, safeUrl]
+      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, external_url, is_published, folder_category, exam_type, class_standard, batch_ids, custom_folder_id)
+       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,true,$8,$9,$10,$11::uuid[],$12) RETURNING *`,
+      [
+        isValidUuid(course_id) ? course_id : null,
+        subject_id,
+        isValidUuid(chapter_id) ? chapter_id : null,
+        String(title).trim(),
+        description || null,
+        safeType,
+        safeUrl,
+        safeCategory,
+        typeof exam_type === 'string' && exam_type.trim() ? exam_type.trim().slice(0, 60) : null,
+        typeof class_standard === 'string' && class_standard.trim() ? class_standard.trim().slice(0, 40) : null,
+        safeBatches,
+        isValidUuid(custom_folder_id) ? custom_folder_id : null,
+      ]
     );
     const mat = ins.rows[0];
     for (const instId of requestedInsts) {
@@ -2508,6 +2645,7 @@ apiApp.patch('/api/assignments/submissions/:submissionId/evaluate', requireAuth,
 // ATTENDANCE (Institute-isolated & student-private)
 // ---------------------------------------------------------------------------
 apiApp.get('/api/attendance', requireAuth, asyncHandler(async (req, res) => {
+  const t0 = Date.now();
   const pool = requirePool();
   const user = req.user!;
   const instFilter = typeof req.query.instituteId === 'string' && req.query.instituteId !== 'all' ? req.query.instituteId : null;
@@ -2522,22 +2660,54 @@ apiApp.get('/api/attendance', requireAuth, asyncHandler(async (req, res) => {
     }
   }
 
+  // Eliminated N+1 loop (was 51 sequential queries → now 2 total queries!)
   const rows = instFilter
-    ? await pool.query('SELECT * FROM attendance_sessions WHERE institute_id = $1 ORDER BY session_date DESC LIMIT 50', [instFilter])
+    ? await pool.query(
+        `SELECT id, institute_id, course_id, batch_id, subject_id, session_date, slot_label, created_at
+         FROM attendance_sessions WHERE institute_id = $1 ORDER BY session_date DESC LIMIT 50`,
+        [instFilter]
+      )
     : user.role === 'superadmin'
-    ? await pool.query('SELECT * FROM attendance_sessions ORDER BY session_date DESC LIMIT 50')
-    : await pool.query('SELECT * FROM attendance_sessions WHERE institute_id = ANY($1::uuid[]) ORDER BY session_date DESC LIMIT 50', [user.institute_ids]);
+    ? await pool.query(
+        `SELECT id, institute_id, course_id, batch_id, subject_id, session_date, slot_label, created_at
+         FROM attendance_sessions ORDER BY session_date DESC LIMIT 50`
+      )
+    : await pool.query(
+        `SELECT id, institute_id, course_id, batch_id, subject_id, session_date, slot_label, created_at
+         FROM attendance_sessions WHERE institute_id = ANY($1::uuid[]) ORDER BY session_date DESC LIMIT 50`,
+        [user.institute_ids]
+      );
 
-  const items = [];
-  for (const s of rows.rows) {
+  const sessionIds = rows.rows.map((s) => String(s.id));
+  const recordsBySession = new Map<string, Array<{ student_id: string; status: string; remarks: string | null }>>();
+  if (sessionIds.length > 0) {
     const recRes = user.role === 'student'
       ? await pool.query(
-          'SELECT student_id, status, remarks FROM attendance_records WHERE session_id = $1 AND student_id = $2',
-          [s.id, user.student_id || '00000000-0000-0000-0000-000000000000']
+          `SELECT session_id, student_id, status, remarks
+           FROM attendance_records
+           WHERE session_id = ANY($1::uuid[]) AND student_id = $2`,
+          [sessionIds, user.student_id || '00000000-0000-0000-0000-000000000000']
         )
-      : await pool.query('SELECT student_id, status, remarks FROM attendance_records WHERE session_id = $1', [s.id]);
-    items.push({ ...s, marked_by: 'Faculty', records: recRes.rows });
+      : await pool.query(
+          `SELECT session_id, student_id, status, remarks
+           FROM attendance_records
+           WHERE session_id = ANY($1::uuid[])`,
+          [sessionIds]
+        );
+    for (const r of recRes.rows) {
+      const sid = String(r.session_id);
+      const bucket = recordsBySession.get(sid) || [];
+      bucket.push({ student_id: r.student_id, status: r.status, remarks: r.remarks });
+      recordsBySession.set(sid, bucket);
+    }
   }
+
+  const items = rows.rows.map((s) => ({
+    ...s,
+    marked_by: 'Faculty',
+    records: recordsBySession.get(String(s.id)) || [],
+  }));
+  res.setHeader('Server-Timing', `attendance;dur=${Date.now() - t0}`);
   res.json({ items });
 }));
 
@@ -2605,40 +2775,72 @@ apiApp.get('/api/fees', requireAuth, requireRole('superadmin', 'owner', 'student
     }
   }
 
-  const accRes = user.role === 'student'
-    ? await pool.query('SELECT * FROM student_fee_accounts WHERE student_id = $1 ORDER BY created_at DESC', [user.student_id || '00000000-0000-0000-0000-000000000000'])
-    : instFilter
-    ? await pool.query('SELECT * FROM student_fee_accounts WHERE institute_id = $1 ORDER BY created_at DESC', [instFilter])
-    : user.role === 'superadmin'
-    ? await pool.query('SELECT * FROM student_fee_accounts ORDER BY created_at DESC')
-    : await pool.query('SELECT * FROM student_fee_accounts WHERE institute_id = ANY($1::uuid[]) ORDER BY created_at DESC', [user.institute_ids]);
-
-  const txRes = user.role === 'student'
-    ? await pool.query(
-        `SELECT t.*, coalesce(r.receipt_number, '') AS receipt_number
-         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
-         WHERE t.student_id = $1 ORDER BY t.created_at DESC`,
+  const t0 = Date.now();
+  // Run fee accounts & transactions queries in parallel with explicit columns
+  const accPromise = user.role === 'student'
+    ? pool.query(
+        `SELECT id, student_id, institute_id, total_fee, discount_amount, scholarship_amount,
+                net_payable, total_paid, balance_due, next_due_date, created_at
+         FROM student_fee_accounts WHERE student_id = $1 ORDER BY created_at DESC LIMIT 200`,
         [user.student_id || '00000000-0000-0000-0000-000000000000']
       )
     : instFilter
-    ? await pool.query(
-        `SELECT t.*, coalesce(r.receipt_number, '') AS receipt_number
-         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
-         WHERE t.institute_id = $1 ORDER BY t.created_at DESC`,
+    ? pool.query(
+        `SELECT id, student_id, institute_id, total_fee, discount_amount, scholarship_amount,
+                net_payable, total_paid, balance_due, next_due_date, created_at
+         FROM student_fee_accounts WHERE institute_id = $1 ORDER BY created_at DESC LIMIT 500`,
         [instFilter]
       )
     : user.role === 'superadmin'
-    ? await pool.query(
-        `SELECT t.*, coalesce(r.receipt_number, '') AS receipt_number
-         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
-         ORDER BY t.created_at DESC`
+    ? pool.query(
+        `SELECT id, student_id, institute_id, total_fee, discount_amount, scholarship_amount,
+                net_payable, total_paid, balance_due, next_due_date, created_at
+         FROM student_fee_accounts ORDER BY created_at DESC LIMIT 500`
       )
-    : await pool.query(
-        `SELECT t.*, coalesce(r.receipt_number, '') AS receipt_number
-         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
-         WHERE t.institute_id = ANY($1::uuid[]) ORDER BY t.created_at DESC`,
+    : pool.query(
+        `SELECT id, student_id, institute_id, total_fee, discount_amount, scholarship_amount,
+                net_payable, total_paid, balance_due, next_due_date, created_at
+         FROM student_fee_accounts WHERE institute_id = ANY($1::uuid[]) ORDER BY created_at DESC LIMIT 500`,
         [user.institute_ids]
       );
+
+  const txPromise = user.role === 'student'
+    ? pool.query(
+        `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
+                t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
+                coalesce(r.receipt_number, '') AS receipt_number
+         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
+         WHERE t.student_id = $1 ORDER BY t.created_at DESC LIMIT 200`,
+        [user.student_id || '00000000-0000-0000-0000-000000000000']
+      )
+    : instFilter
+    ? pool.query(
+        `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
+                t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
+                coalesce(r.receipt_number, '') AS receipt_number
+         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
+         WHERE t.institute_id = $1 ORDER BY t.created_at DESC LIMIT 500`,
+        [instFilter]
+      )
+    : user.role === 'superadmin'
+    ? pool.query(
+        `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
+                t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
+                coalesce(r.receipt_number, '') AS receipt_number
+         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
+         ORDER BY t.created_at DESC LIMIT 500`
+      )
+    : pool.query(
+        `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
+                t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
+                coalesce(r.receipt_number, '') AS receipt_number
+         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
+         WHERE t.institute_id = ANY($1::uuid[]) ORDER BY t.created_at DESC LIMIT 500`,
+        [user.institute_ids]
+      );
+
+  const [accRes, txRes] = await Promise.all([accPromise, txPromise]);
+  res.setHeader('Server-Timing', `fees;dur=${Date.now() - t0}`);
 
   res.json({
     accounts: accRes.rows.map((a) => ({
@@ -2715,7 +2917,10 @@ registerReceiptRoutes(apiApp, {
 // ---------------------------------------------------------------------------
 apiApp.get('/api/payroll', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
   const pool = requirePool();
-  await ensureStaffPayrollSchema(pool);
+  if (!payrollSchemaChecked) {
+    await ensureStaffPayrollSchema(pool);
+    payrollSchemaChecked = true;
+  }
   const user = req.user!;
   const instFilter = typeof req.query.instituteId === 'string' && req.query.instituteId !== 'all' ? req.query.instituteId : null;
   if (instFilter) {
@@ -2728,13 +2933,16 @@ apiApp.get('/api/payroll', requireAuth, requireRole('superadmin', 'owner', 'teac
       return;
     }
   }
+  const cols = `id, teacher_id, institute_id, period_label, model, units_count, base_amount,
+                advance_amount, deduction_amount, bonus_amount, net_payable, amount_paid,
+                payment_method, payment_date, reference_number, status, created_at`;
   const rows = user.role === 'teacher'
-    ? await pool.query('SELECT * FROM staff_payment_records WHERE teacher_id = $1 ORDER BY period_label DESC', [user.teacher_id || '00000000-0000-0000-0000-000000000000'])
+    ? await pool.query(`SELECT ${cols} FROM staff_payment_records WHERE teacher_id = $1 ORDER BY period_label DESC LIMIT 200`, [user.teacher_id || '00000000-0000-0000-0000-000000000000'])
     : instFilter
-    ? await pool.query('SELECT * FROM staff_payment_records WHERE institute_id = $1 ORDER BY period_label DESC', [instFilter])
+    ? await pool.query(`SELECT ${cols} FROM staff_payment_records WHERE institute_id = $1 ORDER BY period_label DESC LIMIT 500`, [instFilter])
     : user.role === 'superadmin'
-    ? await pool.query('SELECT * FROM staff_payment_records ORDER BY period_label DESC')
-    : await pool.query('SELECT * FROM staff_payment_records WHERE institute_id = ANY($1::uuid[]) ORDER BY period_label DESC', [user.institute_ids]);
+    ? await pool.query(`SELECT ${cols} FROM staff_payment_records ORDER BY period_label DESC LIMIT 500`)
+    : await pool.query(`SELECT ${cols} FROM staff_payment_records WHERE institute_id = ANY($1::uuid[]) ORDER BY period_label DESC LIMIT 500`, [user.institute_ids]);
   res.json({
     items: rows.rows.map((r) => ({
       ...r,
@@ -3589,6 +3797,16 @@ apiApp.post('/api/admin/backups/export', requireAuth, requireRole('superadmin'),
   await logAuditPg(pool, req.user, 'BACKUP_EXPORTED', 'backup_jobs', ins.rows[0].id, null, { checksum });
   res.json({ job: ins.rows[0], payload });
 }));
+
+// Register five-category Study Material folder system routes
+registerStudyMaterialFolderRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  asyncHandler,
+  isValidUuid,
+  canAccessInstitute,
+});
 
 // Safe catch-all JSON 404 for unknown /api/* routes
 apiApp.all('/api/*', (_req, res) => {

@@ -181,14 +181,33 @@ export interface Student {
   created_at: string;
 }
 
+export const DEFAULT_MATERIAL_CATEGORIES = [
+  'Notes',
+  'MCQs',
+  'Question Papers',
+  'Videos',
+  'Other Materials',
+] as const;
+
+export type DefaultMaterialCategory = (typeof DEFAULT_MATERIAL_CATEGORIES)[number];
+
 export interface StudyMaterial {
   id: string;
   course_id: string;
+  course_code?: string;
+  course_name?: string;
   subject_id: string;
+  subject_name?: string;
   chapter_id?: string | null;
+  chapter_name?: string | null;
   title: string;
   description: string;
   material_type: MaterialType;
+  folder_category?: string;
+  exam_type?: string;
+  class_standard?: string | null;
+  batch_ids?: string[];
+  custom_folder_id?: string | null;
   file_id?: string | null;
   original_filename?: string | null;
   mime_type?: string | null;
@@ -203,6 +222,37 @@ export interface StudyMaterial {
   institute_ids: string[];
   uploaded_by: string;
   created_at: string;
+}
+
+export interface StudyMaterialFolder {
+  id: string;
+  name: string;
+  parent_folder_id?: string | null;
+  exam_type?: string | null;
+  course_id?: string | null;
+  subject_id?: string | null;
+  chapter_id?: string | null;
+  category: string;
+  institute_ids: string[];
+  batch_ids: string[];
+  class_standard?: string | null;
+  file_count?: number;
+  created_at: string;
+}
+
+export interface StudyMaterialLibraryResponse {
+  items: StudyMaterial[];
+  folders: StudyMaterialFolder[];
+  default_categories: string[];
+  counts: {
+    total: number;
+    by_exam: Record<string, number>;
+    by_subject: Record<string, number>;
+    by_chapter: Record<string, number>;
+    by_category: Record<string, number>;
+    scoped_category?: Record<string, number>;
+    by_custom_folder: Record<string, number>;
+  };
 }
 
 export interface Assignment {

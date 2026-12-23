@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { MessageSquare, Check, ClipboardCheck, Printer } from 'lucide-react';
 import type { AppRole, AttendanceSession, AttendanceStatus, Batch, Institute, Student } from '../../types/erp';
 import { apiRequest } from '../../services/api';
+import { queryCache } from '../../services/queryCache';
 import { buildWhatsAppLink, formatDate } from '../../utils/format';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { EduVistaDocumentFooter, EduVistaDocumentHeader } from '../../components/brand/EduVistaBrand';
@@ -28,13 +29,34 @@ export function AttendancePage({ role, institutes, selectedInstituteId, batches,
     if (!batchId && batches[0]) setBatchId(batches[0].id);
   }, [batches, batchId]);
 
-  const loadSessions = async () => {
+  const loadSessions = React.useCallback(async (force = false) => {
+    const cacheKey = `attendance:sessions:${selectedInstituteId}`;
+    const hit = queryCache.get<{ items: AttendanceSession[] }>(cacheKey);
+    if (hit) {
+      setSessions(hit.data.items);
+      if (!force && Date.now() - hit.updatedAt < 25_000) return;
+    }
     const res = await apiRequest<{ items: AttendanceSession[] }>(`/api/attendance?instituteId=${selectedInstituteId}`);
+    queryCache.set(cacheKey, res);
     setSessions(res.items);
-  };
+  }, [selectedInstituteId]);
 
   useEffect(() => {
-    loadSessions();
+    const controller = new AbortController();
+    const cacheKey = `attendance:sessions:${selectedInstituteId}`;
+    const hit = queryCache.get<{ items: AttendanceSession[] }>(cacheKey);
+    if (hit) {
+      setSessions(hit.data.items);
+      if (Date.now() - hit.updatedAt < 25_000) return;
+    }
+    apiRequest<{ items: AttendanceSession[] }>(`/api/attendance?instituteId=${selectedInstituteId}`, { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        queryCache.set(cacheKey, res);
+        setSessions(res.items);
+      })
+      .catch(() => {});
+    return () => controller.abort();
   }, [selectedInstituteId]);
 
   useEffect(() => {
@@ -42,15 +64,29 @@ export function AttendancePage({ role, institutes, selectedInstituteId, batches,
       setStudents([]);
       return;
     }
-    (async () => {
-      const res = await apiRequest<{ items: Student[] }>(`/api/students?instituteId=${selectedInstituteId}&limit=50`);
+    const controller = new AbortController();
+    const applyList = (items: Student[]) => {
       const targetBatch = batches.find((b) => b.id === batchId);
-      const list = targetBatch ? res.items.filter((s) => s.batch_id === targetBatch.id) : res.items;
+      const list = targetBatch ? items.filter((s) => s.batch_id === targetBatch.id) : items;
       setStudents(list);
       const init: Record<string, AttendanceStatus> = {};
       list.forEach((s) => { init[s.id] = 'present'; });
       setMarks(init);
-    })();
+    };
+    const cacheKey = `attendance:students:${selectedInstituteId}`;
+    const hit = queryCache.get<{ items: Student[] }>(cacheKey);
+    if (hit) {
+      applyList(hit.data.items);
+      if (Date.now() - hit.updatedAt < 25_000) return;
+    }
+    apiRequest<{ items: Student[] }>(`/api/students?instituteId=${selectedInstituteId}&limit=50`, { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        queryCache.set(cacheKey, res);
+        applyList(res.items);
+      })
+      .catch(() => {});
+    return () => controller.abort();
   }, [batchId, selectedInstituteId, canMark, batches]);
 
   const handleSave = async () => {
@@ -70,7 +106,8 @@ export function AttendancePage({ role, institutes, selectedInstituteId, batches,
         }),
       });
       onNotify(`Attendance saved for ${students.length} students (${formatDate(sessionDate)}).`);
-      loadSessions();
+      queryCache.invalidate('attendance:sessions:');
+      void loadSessions(true);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to save attendance.');
     } finally {

@@ -1,33 +1,61 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2 } from 'lucide-react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
 import { AuthProvider, useAuth } from './app/AuthContext';
 import { LoginPage } from './features/authentication/LoginPage';
 import { AppShell, type NavRoute } from './components/layout/AppShell';
 import { EduVistaLoadingScreen } from './components/brand/EduVistaBrand';
 import { EDUVISTA_BRAND } from './brand/tokens';
-import { DashboardOverview } from './features/dashboard/DashboardOverview';
-import { InstitutesPage } from './features/institutes/InstitutesPage';
-import { StudentsPage } from './features/students/StudentsPage';
-import { TeachersPage } from './features/teachers/TeachersPage';
-import { AcademicsPage } from './features/academics/AcademicsPage';
-import { LmsPage } from './features/lms/LmsPage';
-import { AttendancePage } from './features/attendance/AttendancePage';
-import { FeesPage } from './features/fees/FeesPage';
-import { PayrollPage } from './features/payroll/PayrollPage';
-import { AiQuizPage } from './features/ai-quiz/AiQuizPage';
-import { ExamsPage } from './features/examinations/ExamsPage';
-import { LeaderboardsPage } from './features/examinations/LeaderboardsPage';
-import { NotificationsPage } from './features/notifications/NotificationsPage';
-import { ReportsPage } from './features/reports/ReportsPage';
-import { AdminAndBackupsPage } from './features/superadmin/AdminAndBackupsPage';
-import { InstituteWebsite } from './features/sites/InstituteWebsite';
 import {
   detectInitialRoute,
   type InstituteSlug,
   type SitePage,
 } from './features/sites/siteConfig';
 import { apiRequest } from './services/api';
+import { queryCache } from './services/queryCache';
 import type { Batch, Chapter, Course, DashboardSummary, Institute, NotificationItem, Subject, SyllabusPdf } from './types/erp';
+
+const DashboardOverview = lazy(() => import('./features/dashboard/DashboardOverview').then((m) => ({ default: m.DashboardOverview })));
+const InstitutesPage = lazy(() => import('./features/institutes/InstitutesPage').then((m) => ({ default: m.InstitutesPage })));
+const StudentsPage = lazy(() => import('./features/students/StudentsPage').then((m) => ({ default: m.StudentsPage })));
+const TeachersPage = lazy(() => import('./features/teachers/TeachersPage').then((m) => ({ default: m.TeachersPage })));
+const AcademicsPage = lazy(() => import('./features/academics/AcademicsPage').then((m) => ({ default: m.AcademicsPage })));
+const LmsPage = lazy(() => import('./features/lms/LmsPage').then((m) => ({ default: m.LmsPage })));
+const AttendancePage = lazy(() => import('./features/attendance/AttendancePage').then((m) => ({ default: m.AttendancePage })));
+const FeesPage = lazy(() => import('./features/fees/FeesPage').then((m) => ({ default: m.FeesPage })));
+const PayrollPage = lazy(() => import('./features/payroll/PayrollPage').then((m) => ({ default: m.PayrollPage })));
+const AiQuizPage = lazy(() => import('./features/ai-quiz/AiQuizPage').then((m) => ({ default: m.AiQuizPage })));
+const ExamsPage = lazy(() => import('./features/examinations/ExamsPage').then((m) => ({ default: m.ExamsPage })));
+const LeaderboardsPage = lazy(() => import('./features/examinations/LeaderboardsPage').then((m) => ({ default: m.LeaderboardsPage })));
+const NotificationsPage = lazy(() => import('./features/notifications/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
+const ReportsPage = lazy(() => import('./features/reports/ReportsPage').then((m) => ({ default: m.ReportsPage })));
+const AdminAndBackupsPage = lazy(() => import('./features/superadmin/AdminAndBackupsPage').then((m) => ({ default: m.AdminAndBackupsPage })));
+const InstituteWebsite = lazy(() => import('./features/sites/InstituteWebsite').then((m) => ({ default: m.InstituteWebsite })));
+
+interface WorkspacePayload {
+  institutes: Institute[];
+  courses: Course[];
+  subjects: Subject[];
+  chapters: Chapter[];
+  batches: Batch[];
+  syllabusPdfs: SyllabusPdf[];
+  notifications: NotificationItem[];
+  summary: DashboardSummary | null;
+}
+
+function PageSkeleton() {
+  return (
+    <div className="space-y-4 animate-pulse" aria-busy="true" aria-label="Loading module">
+      <div className="h-8 w-56 max-w-full rounded-lg bg-slate-200 dark:bg-slate-800" />
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div className="h-24 rounded-xl bg-slate-200 dark:bg-slate-800" />
+        <div className="h-24 rounded-xl bg-slate-200 dark:bg-slate-800" />
+        <div className="h-24 rounded-xl bg-slate-200 dark:bg-slate-800" />
+        <div className="h-24 rounded-xl bg-slate-200 dark:bg-slate-800" />
+      </div>
+      <div className="h-56 rounded-xl bg-slate-200 dark:bg-slate-800" />
+    </div>
+  );
+}
 
 function AuthenticatedWorkspace() {
   const { user, systemInfo, signOut } = useAuth();
@@ -45,36 +73,89 @@ function AuthenticatedWorkspace() {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(true);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3800);
   }, []);
 
-  const loadWorkspace = useCallback(async () => {
-    setLoadingSummary(true);
-    try {
-      const [instRes, acadRes, notifRes, sumRes] = await Promise.all([
-        apiRequest<{ items: Institute[] }>('/api/institutes'),
-        apiRequest<{ courses: Course[]; subjects: Subject[]; chapters: Chapter[]; batches: Batch[]; syllabus_pdfs?: SyllabusPdf[] }>(`/api/academics?instituteId=${selectedInstituteId}`),
-        apiRequest<{ items: NotificationItem[] }>('/api/notifications'),
-        apiRequest<DashboardSummary>(`/api/dashboard/summary?instituteId=${selectedInstituteId}`),
-      ]);
-      setInstitutes(instRes.items);
-      setCourses(acadRes.courses);
-      setSubjects(acadRes.subjects);
-      setChapters(acadRes.chapters);
-      setBatches(acadRes.batches);
-      setSyllabusPdfs(acadRes.syllabus_pdfs || []);
-      setNotifications(notifRes.items);
-      setSummary(sumRes);
-    } finally {
-      setLoadingSummary(false);
-    }
-  }, [selectedInstituteId]);
+  const applyWorkspace = useCallback((data: WorkspacePayload) => {
+    setInstitutes(data.institutes);
+    setCourses(data.courses);
+    setSubjects(data.subjects);
+    setChapters(data.chapters);
+    setBatches(data.batches);
+    setSyllabusPdfs(data.syllabusPdfs);
+    setNotifications(data.notifications);
+    setSummary(data.summary);
+  }, []);
+
+  const loadWorkspace = useCallback(
+    async (force = false) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      const cacheKey = `workspace:${selectedInstituteId}`;
+      const hit = queryCache.get<WorkspacePayload>(cacheKey);
+      if (hit) {
+        applyWorkspace(hit.data);
+        if (!force && Date.now() - hit.updatedAt < 30_000) {
+          setLoadingSummary(false);
+          setWorkspaceError(null);
+          return;
+        }
+      } else {
+        setLoadingSummary(true);
+      }
+
+      setWorkspaceError(null);
+      try {
+        const qs = `instituteId=${encodeURIComponent(selectedInstituteId)}`;
+        const [instRes, acadRes, notifRes, sumRes] = await Promise.all([
+          apiRequest<{ items: Institute[] }>('/api/institutes', { signal: controller.signal }),
+          apiRequest<{ courses: Course[]; subjects: Subject[]; chapters: Chapter[]; batches: Batch[]; syllabus_pdfs?: SyllabusPdf[] }>(
+            `/api/academics?${qs}`,
+            { signal: controller.signal }
+          ),
+          apiRequest<{ items: NotificationItem[] }>('/api/notifications', { signal: controller.signal }),
+          apiRequest<DashboardSummary>(`/api/dashboard/summary?${qs}`, { signal: controller.signal }),
+        ]);
+        if (controller.signal.aborted) return;
+        const payload: WorkspacePayload = {
+          institutes: instRes.items,
+          courses: acadRes.courses,
+          subjects: acadRes.subjects,
+          chapters: acadRes.chapters,
+          batches: acadRes.batches,
+          syllabusPdfs: acadRes.syllabus_pdfs || [],
+          notifications: notifRes.items,
+          summary: sumRes,
+        };
+        queryCache.set(cacheKey, payload);
+        applyWorkspace(payload);
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+        setWorkspaceError(err instanceof Error ? err.message : 'Unable to load workspace data.');
+      } finally {
+        if (!controller.signal.aborted) setLoadingSummary(false);
+      }
+    },
+    [selectedInstituteId, applyWorkspace]
+  );
 
   useEffect(() => {
-    loadWorkspace();
+    void loadWorkspace(false);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [loadWorkspace]);
+
+  const handleRefreshWorkspace = useCallback(async () => {
+    queryCache.invalidate('workspace:');
+    await loadWorkspace(true);
   }, [loadWorkspace]);
 
   if (!user) return null;
@@ -87,15 +168,15 @@ function AuthenticatedWorkspace() {
   const renderPage = () => {
     switch (route) {
       case 'institutes':
-        return <InstitutesPage institutes={institutes} onRefresh={loadWorkspace} onNotify={notify} />;
+        return <InstitutesPage institutes={institutes} onRefresh={handleRefreshWorkspace} onNotify={notify} />;
       case 'students':
         return <StudentsPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} courses={courses} batches={batches} onNotify={notify} globalSearch={globalSearch} />;
       case 'teachers':
         return <TeachersPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} />;
       case 'academics':
-        return <AcademicsPage role={user.role} institutes={institutes} courses={courses} subjects={subjects} chapters={chapters} batches={batches} syllabusPdfs={syllabusPdfs} onRefresh={loadWorkspace} onNotify={notify} />;
+        return <AcademicsPage role={user.role} institutes={institutes} courses={courses} subjects={subjects} chapters={chapters} batches={batches} syllabusPdfs={syllabusPdfs} onRefresh={handleRefreshWorkspace} onNotify={notify} />;
       case 'lms':
-        return <LmsPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} courses={courses} subjects={subjects} onNotify={notify} />;
+        return <LmsPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} courses={courses} subjects={subjects} chapters={chapters} batches={batches} onNotify={notify} />;
       case 'attendance':
         return <AttendancePage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} batches={batches} onNotify={notify} />;
       case 'fees':
@@ -109,7 +190,7 @@ function AuthenticatedWorkspace() {
       case 'leaderboards':
         return <LeaderboardsPage institutes={institutes} selectedInstituteId={selectedInstituteId} />;
       case 'notifications':
-        return <NotificationsPage role={user.role} notifications={notifications} onRefresh={loadWorkspace} onNotify={notify} />;
+        return <NotificationsPage role={user.role} notifications={notifications} onRefresh={handleRefreshWorkspace} onNotify={notify} />;
       case 'reports':
         return <ReportsPage summary={summary} />;
       case 'admin':
@@ -147,12 +228,28 @@ function AuthenticatedWorkspace() {
       globalSearch={globalSearch}
       onGlobalSearch={setGlobalSearch}
     >
-      {renderPage()}
+      {workspaceError && (
+        <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span className="break-words">{workspaceError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleRefreshWorkspace()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-rose-900/40 px-3 py-1.5 font-semibold hover:bg-rose-100 dark:hover:bg-rose-900/70 shrink-0"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Retry
+          </button>
+        </div>
+      )}
+
+      <Suspense fallback={<PageSkeleton />}>{renderPage()}</Suspense>
 
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-900 dark:bg-white px-4 py-2.5 text-xs font-medium text-white dark:text-slate-900 shadow-xl">
+        <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 z-50 flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-900 dark:bg-white px-4 py-2.5 text-xs font-medium text-white dark:text-slate-900 shadow-xl">
           <CheckCircle2 className="h-4 w-4 text-emerald-400 dark:text-emerald-600 shrink-0" />
-          <span>{toast}</span>
+          <span className="break-words">{toast}</span>
         </div>
       )}
     </AppShell>
@@ -191,12 +288,14 @@ function RootRouter() {
 
   if (routeState.mode === 'site' && routeState.slug) {
     return (
-      <InstituteWebsite
-        slug={routeState.slug}
-        initialPage={routeState.page}
-        onOpenErpLogin={openErpLogin}
-        onSwitchSite={openInstituteSite}
-      />
+      <Suspense fallback={<EduVistaLoadingScreen message="Loading campus site..." subtext="Preparing EduVista page..." />}>
+        <InstituteWebsite
+          slug={routeState.slug}
+          initialPage={routeState.page}
+          onOpenErpLogin={openErpLogin}
+          onSwitchSite={openInstituteSite}
+        />
+      </Suspense>
     );
   }
 

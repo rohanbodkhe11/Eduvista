@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Plus, Download, MessageSquare, X, Search, GraduationCap, Printer, Mail, ShieldOff, RotateCcw, CheckCircle2, AlertTriangle, KeyRound, Copy, Link2, Eye, EyeOff, Trash2 } from 'lucide-react';
 import type { AppRole, Batch, Course, Institute, Student } from '../../types/erp';
 import { apiFetchBlob, apiRequest } from '../../services/api';
+import { queryCache, useDebouncedValue } from '../../services/queryCache';
 import { buildWhatsAppLink, formatDate } from '../../utils/format';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { EduVistaDocumentFooter, EduVistaDocumentHeader } from '../../components/brand/EduVistaBrand';
@@ -87,24 +88,55 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
 
   const canManage = role === 'superadmin' || role === 'owner';
 
-  const load = async () => {
-    setLoading(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const rawSearch = search || globalSearch;
+  const debouncedSearch = useDebouncedValue(rawSearch, 280);
+  const abortRef = React.useRef<AbortController | null>(null);
+
+  const load = React.useCallback(async (force = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const q = encodeURIComponent(debouncedSearch);
+    const cacheKey = `students:${selectedInstituteId}:${courseFilter}:${q}:${page}:${showHidden ? '1' : '0'}`;
+    const hit = queryCache.get<{ items: Student[]; total: number; hidden_count?: number }>(cacheKey);
+    if (hit) {
+      setStudents(hit.data.items);
+      setTotal(hit.data.total);
+      setHiddenCount(Number(hit.data.hidden_count || 0));
+      if (!force && Date.now() - hit.updatedAt < 25_000) {
+        setLoading(false);
+        setLoadError(null);
+        return;
+      }
+    } else {
+      setLoading(true);
+    }
+
+    setLoadError(null);
     try {
-      const q = encodeURIComponent(search || globalSearch);
       const res = await apiRequest<{ items: Student[]; total: number; hidden_count?: number }>(
-        `/api/students?instituteId=${selectedInstituteId}&courseId=${courseFilter}&search=${q}&page=${page}&limit=10&showHidden=${showHidden ? 'true' : 'false'}`
+        `/api/students?instituteId=${selectedInstituteId}&courseId=${courseFilter}&search=${q}&page=${page}&limit=10&showHidden=${showHidden ? 'true' : 'false'}`,
+        { signal: controller.signal }
       );
+      if (controller.signal.aborted) return;
+      queryCache.set(cacheKey, res);
       setStudents(res.items);
       setTotal(res.total);
       setHiddenCount(Number(res.hidden_count || 0));
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+      setLoadError(err instanceof Error ? err.message : 'Unable to load students.');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  };
+  }, [selectedInstituteId, courseFilter, debouncedSearch, page, showHidden]);
 
   useEffect(() => {
-    load();
-  }, [selectedInstituteId, courseFilter, search, globalSearch, page, showHidden]);
+    void load(false);
+    return () => abortRef.current?.abort();
+  }, [load]);
 
   const handleToggleVisibility = async (student: Student, hide: boolean) => {
     try {
@@ -113,7 +145,8 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
         body: JSON.stringify({ is_hidden: hide }),
       });
       onNotify(hide ? `${student.full_name} hidden from the active list.` : `${student.full_name} restored to the active list.`);
-      load();
+      queryCache.invalidate('students:');
+      void load(true);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update visibility.');
     }
@@ -127,7 +160,8 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
       await apiRequest(`/api/students/${deleteTarget.id}?permanent=true`, { method: 'DELETE' });
       onNotify(`Permanently deleted ${deleteTarget.full_name}.`);
       setDeleteTarget(null);
-      load();
+      queryCache.invalidate('students:');
+      void load(true);
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : 'Unable to delete student.');
     } finally {
@@ -247,7 +281,8 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
       setRollNumber(''); setCustomExam(''); setSubjectsText(''); setPreviousSchool('');
       setRemarks(''); setGuardianName(''); setGuardianPhone('');
       onNotify(`Admission saved (${res.admission_number}). Email status: ${res.email_result?.status || 'skipped'}.`);
-      load();
+      queryCache.invalidate('students:');
+      void load(true);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Admission failed.');
     } finally {
@@ -273,11 +308,13 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
           body: JSON.stringify({ reason: 'Revoked from Student Admissions Registry' }),
         });
         onNotify(`Account revoked for ${student.full_name}. All active sessions cleared.`);
-        load();
+        queryCache.invalidate('students:');
+        void load(true);
       } else {
         await apiRequest(`/api/admin/accounts/${student.account_id}/restore`, { method: 'POST' });
         onNotify(`Account restored for ${student.full_name}.`);
-        load();
+        queryCache.invalidate('students:');
+        void load(true);
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Account action failed.');
@@ -330,7 +367,8 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
           ...(activateMode === 'set_password' ? { password: activatePassword } : {}),
         }),
       });
-      await load();
+      queryCache.invalidate('students:');
+      await load(true);
       if (activateMode === 'set_password') {
         setLastProvision((prev) =>
           prev?.student?.id === activateTarget.id
@@ -493,6 +531,19 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
           </button>
         )}
       </div>
+
+      {loadError && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={() => void load(true)}
+            className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-rose-900/40 px-3 py-1.5 font-semibold self-start sm:self-auto"
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Retry
+          </button>
+        </div>
+      )}
 
       {/* Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">

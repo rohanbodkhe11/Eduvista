@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { AppRole, FeeAccount, Institute, PaymentMethod, Student } from '../../types/erp';
 import { apiRequest } from '../../services/api';
+import { queryCache } from '../../services/queryCache';
 import { buildWhatsAppLink, downloadCsv, formatDate, formatINR } from '../../utils/format';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { EduVistaDocumentFooter, EduVistaDocumentHeader } from '../../components/brand/EduVistaBrand';
@@ -108,21 +109,55 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
   const [cfgLogo, setCfgLogo] = useState('');
   const [cfgSaving, setCfgSaving] = useState(false);
 
-  const load = useCallback(async () => {
-    const [fRes, rRes, sRes, stRes] = await Promise.all([
-      apiRequest<{ accounts: FeeAccount[] }>(`/api/fees?instituteId=${selectedInstituteId}`),
-      apiRequest<{ items: FeeReceiptRecord[] }>(`/api/receipts?instituteId=${selectedInstituteId}`),
-      apiRequest<{ items: Student[] }>(`/api/students?instituteId=${selectedInstituteId}&limit=100`).catch(() => ({ items: [] })),
-      apiRequest<FeesStatus>('/api/fees/status').catch(() => null),
-    ]);
-    setAccounts(fRes.accounts || []);
-    setReceipts(rRes.items || []);
-    setStudents(sRes.items || []);
-    if (stRes) setGatewayStatus(stRes);
+  const abortRef = React.useRef<AbortController | null>(null);
+
+  const load = useCallback(async (force = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const cacheKey = `fees:${selectedInstituteId}`;
+    const hit = queryCache.get<{
+      accounts: FeeAccount[];
+      receipts: FeeReceiptRecord[];
+      students: Student[];
+      gatewayStatus: FeesStatus | null;
+    }>(cacheKey);
+    if (hit) {
+      setAccounts(hit.data.accounts);
+      setReceipts(hit.data.receipts);
+      setStudents(hit.data.students);
+      if (hit.data.gatewayStatus) setGatewayStatus(hit.data.gatewayStatus);
+      if (!force && Date.now() - hit.updatedAt < 25_000) return;
+    }
+
+    try {
+      const [fRes, rRes, sRes, stRes] = await Promise.all([
+        apiRequest<{ accounts: FeeAccount[] }>(`/api/fees?instituteId=${selectedInstituteId}`, { signal: controller.signal }),
+        apiRequest<{ items: FeeReceiptRecord[] }>(`/api/receipts?instituteId=${selectedInstituteId}`, { signal: controller.signal }),
+        apiRequest<{ items: Student[] }>(`/api/students?instituteId=${selectedInstituteId}&limit=100`, { signal: controller.signal }).catch(() => ({ items: [] })),
+        apiRequest<FeesStatus>('/api/fees/status', { signal: controller.signal }).catch(() => null),
+      ]);
+      if (controller.signal.aborted) return;
+      const payload = {
+        accounts: fRes.accounts || [],
+        receipts: rRes.items || [],
+        students: sRes.items || [],
+        gatewayStatus: stRes,
+      };
+      queryCache.set(cacheKey, payload);
+      setAccounts(payload.accounts);
+      setReceipts(payload.receipts);
+      setStudents(payload.students);
+      if (stRes) setGatewayStatus(stRes);
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+    }
   }, [selectedInstituteId]);
 
   useEffect(() => {
-    load();
+    void load(false);
+    return () => abortRef.current?.abort();
   }, [load]);
 
   useEffect(() => {
@@ -182,7 +217,8 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
       setPayAccount(null);
       setActiveReceipt({ record: res.receipt, justPaid: !res.duplicate });
       onNotify(`Payment confirmed. Receipt ${res.receipt.receipt_number} generated.`);
-      await load();
+      queryCache.invalidate('fees:');
+      await load(true);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Payment failed.');
     } finally {
@@ -239,7 +275,8 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
             setPayAccount(null);
             setActiveReceipt({ record: verified.receipt, justPaid: !verified.duplicate });
             onNotify(`Razorpay payment verified! Receipt ${verified.receipt.receipt_number} generated.`);
-            await load();
+            queryCache.invalidate('fees:');
+            await load(true);
           } catch (err) {
             onNotify(err instanceof Error ? err.message : 'Payment verification failed.');
           } finally {
@@ -282,7 +319,8 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
       setRefundAmount('');
       setRefundReason('');
       setRefundRef('');
-      await load();
+      queryCache.invalidate('fees:');
+      await load(true);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Refund failed.');
     } finally {

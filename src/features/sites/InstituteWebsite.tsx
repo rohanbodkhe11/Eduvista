@@ -26,6 +26,11 @@ import {
   Layers,
   Laptop,
   Images,
+  FileText,
+  ChevronLeft,
+  ChevronRight,
+  Pause,
+  Play,
 } from 'lucide-react';
 import {
   INSTITUTE_SITE_CONFIGS,
@@ -45,12 +50,20 @@ import {
 } from './siteMedia';
 import {
   AnimatedPhotoMarquee,
-  HeroMediaSlideshow,
   MediaGallerySection,
   MediaLightbox,
   Reveal,
   VideoGallerySection,
 } from './SiteMediaShowcase';
+import { OwnerSpeaksSection } from './OwnerSpeaksSection';
+import {
+  CourseSyllabusPanel,
+  type PublicBatchItem,
+  type PublicChapterItem,
+  type PublicCourseItem,
+  type PublicSubjectItem,
+  type PublicSyllabusPdfItem,
+} from './CourseSyllabusPanel';
 import { formatINR } from '../../utils/format';
 
 interface PublicSiteData {
@@ -73,33 +86,11 @@ interface PublicSiteData {
     location: string;
     slug: string;
   }>;
-  courses: Array<{
-    id: string;
-    code: string;
-    name: string;
-    exam_target: string | null;
-    description: string | null;
-    default_fee: number;
-  }>;
-  subjects: Array<{
-    id: string;
-    course_id: string | null;
-    code: string | null;
-    name: string;
-  }>;
-  chapters: Array<{
-    id: string;
-    subject_id: string;
-    chapter_number: number;
-    name: string;
-  }>;
-  batches: Array<{
-    id: string;
-    course_id: string;
-    name: string;
-    schedule_summary: string | null;
-    capacity: number;
-  }>;
+  courses: PublicCourseItem[];
+  subjects: PublicSubjectItem[];
+  chapters: PublicChapterItem[];
+  batches: PublicBatchItem[];
+  syllabus_pdfs?: PublicSyllabusPdfItem[];
   faculty: Array<{
     id: string;
     full_name: string;
@@ -118,9 +109,9 @@ interface InstituteWebsiteProps {
 
 const NAV_ITEMS: Array<{ key: SitePage; label: string }> = [
   { key: 'home', label: 'Home' },
-  { key: 'about', label: 'About Us' },
-  { key: 'admissions', label: 'Admissions' },
+  { key: 'about', label: 'About' },
   { key: 'courses', label: 'Courses' },
+  { key: 'admissions', label: 'Admissions' },
   { key: 'contact', label: 'Contact' },
 ];
 
@@ -146,9 +137,13 @@ export function InstituteWebsite({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [expandedCourseId, setExpandedCourseId] = useState<string | null>(null);
+  const [modalCourseId, setModalCourseId] = useState<string | null>(null);
   const [selectedEnquiryCourse, setSelectedEnquiryCourse] = useState<string>('');
   const [aboutImgFailed, setAboutImgFailed] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
+  const [heroSlideIdx, setHeroSlideIdx] = useState(0);
+  const [heroPaused, setHeroPaused] = useState(false);
+  const [heroImgFailed, setHeroImgFailed] = useState<Record<number, boolean>>({});
   const [lightboxState, setLightboxState] = useState<{ items: SitePhotoItem[]; index: number } | null>(null);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
@@ -164,22 +159,23 @@ export function InstituteWebsite({
     setActivePage(initialPage);
   }, [initialPage, slug]);
 
-  // Prevent background scrolling when mobile menu or lightbox is open
+  // Prevent background scrolling when mobile menu, lightbox, or syllabus modal is open
   useEffect(() => {
-    if (!mobileMenuOpen && !lightboxState) return;
+    if (!mobileMenuOpen && !lightboxState && !modalCourseId) return;
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prev;
     };
-  }, [mobileMenuOpen, lightboxState]);
+  }, [mobileMenuOpen, lightboxState, modalCourseId]);
 
-  // Keyboard Escape handling for mobile drawer and search popover
+  // Keyboard Escape handling for mobile drawer, search popover, and syllabus modal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setMobileMenuOpen(false);
         setSearchOpen(false);
+        setModalCourseId(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -278,7 +274,9 @@ export function InstituteWebsite({
   const subjects = siteData?.subjects || [];
   const chapters = siteData?.chapters || [];
   const batches = siteData?.batches || [];
+  const syllabusPdfs = siteData?.syllabus_pdfs || [];
   const faculty = siteData?.faculty || [];
+  const modalCourse = modalCourseId ? courses.find((c) => c.id === modalCourseId) || null : null;
 
   const phoneHref = instPhone ? `tel:${instPhone.replace(/\s+/g, '')}` : '';
   const waDigits = instPhone ? normalizeWhatsAppDigits(instPhone) : '';
@@ -347,6 +345,23 @@ export function InstituteWebsite({
     [config.heroImage, instName, instLocation, academicYear, allPhotos]
   );
 
+  useEffect(() => {
+    setHeroSlideIdx(0);
+    setHeroImgFailed({});
+  }, [slug]);
+
+  useEffect(() => {
+    if (heroPaused || activePage !== 'home' || heroSlides.length <= 1) return;
+    const timer = window.setInterval(() => {
+      setHeroSlideIdx((cur) => (cur + 1) % heroSlides.length);
+    }, 5500);
+    return () => window.clearInterval(timer);
+  }, [heroPaused, activePage, heroSlides.length]);
+
+  const currentHeroSlide = heroSlides[heroSlideIdx] || heroSlides[0];
+  const instCode = siteData?.institute.code || config.monogram;
+  const heroTagline = 'MHT-CET (PCMB) · HSC Board · NEET · JEE';
+
   const openSingleLightbox = (src: string, title: string, subtitle = '') => {
     const idx = allPhotos.findIndex((p) => p.src === src);
     if (idx >= 0) {
@@ -365,157 +380,200 @@ export function InstituteWebsite({
   return (
     <div className="min-h-screen flex flex-col clay-canvas text-[#101B3D] w-full max-w-full">
       {/* ------------------------------------------------------------------ */}
-      {/* SINGLE STICKY CLAY HEADER (Full coaching class name always visible) */}
-      {/* Never truncates with ellipsis, never hides when mobile menu opens.  */}
+      {/* 3-TIER INSTITUTIONAL HEADER (Matches Sahyadri Reference Layout)    */}
+      {/* 1) Top Utility Bar -> 2) Branding Header -> 3) Navy Nav Bar        */}
       {/* ------------------------------------------------------------------ */}
-      <header className="no-print sticky top-0 z-50 clay-header w-full">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-4 min-h-[64px]">
-          {/* Zone 1: Logo + FULL Coaching Class Name (always visible even at 320px) */}
-          <button
-            type="button"
-            onClick={() => navigatePage('home')}
-            className="text-left min-w-0 flex-1 lg:flex-none focus-visible:outline-2 focus-visible:outline-[#2563EB] focus-visible:outline-offset-2 rounded-xl"
-            aria-label={`${instName} Home`}
-          >
-            <InstituteLogo config={config} name={instName} location={instLocation} />
-          </button>
+      <header className="no-print sticky top-0 lg:static z-50 w-full bg-white shadow-[0_2px_10px_rgba(16,42,107,0.06)]">
+        {/* TIER 1: Top Utility Bar */}
+        <div className="w-full bg-[#102A6B] lg:bg-white">
+          <div className="max-w-[1440px] mx-auto flex items-center justify-end">
+            <div className="relative w-full lg:w-auto bg-[#102A6B] text-white px-3 sm:px-5 lg:pl-8 lg:pr-8 py-1.5 sm:py-2 flex flex-wrap items-center justify-between lg:justify-end gap-x-3 sm:gap-x-4 gap-y-1.5 text-[11px] sm:text-xs">
+              {/* Slanted left edge matching reference screenshot without clipping dropdowns */}
+              <span
+                aria-hidden="true"
+                className="hidden lg:block absolute top-0 bottom-0 -left-7 w-8 bg-[#102A6B] pointer-events-none"
+                style={{ clipPath: 'polygon(100% 0, 100% 100%, 0 0)' }}
+              />
+              <div className="flex flex-wrap items-center gap-x-3 sm:gap-x-4 gap-y-1 min-w-0">
+                {phoneHref && (
+                  <a
+                    href={phoneHref}
+                    className="inline-flex items-center gap-1.5 font-medium text-white/95 hover:text-[#F5B942] transition whitespace-nowrap tabular-nums"
+                  >
+                    <Phone className="h-3 w-3 shrink-0 text-[#93C5FD]" />
+                    <span>{instPhone}</span>
+                  </a>
+                )}
+                {instEmail && (
+                  <a
+                    href={`mailto:${instEmail}`}
+                    className="hidden sm:inline-flex items-center gap-1.5 font-medium text-white/95 hover:text-[#F5B942] transition truncate max-w-[200px] md:max-w-none"
+                  >
+                    <Mail className="h-3 w-3 shrink-0 text-[#93C5FD]" />
+                    <span>{instEmail}</span>
+                  </a>
+                )}
+              </div>
 
-          {/* Zone 2: Desktop 5-page Navigation (clean tactile buttons) */}
-          <nav className="hidden lg:flex items-center gap-1 xl:gap-2 shrink-0" aria-label="Main navigation">
-            {NAV_ITEMS.map((item) => {
-              const isActive = activePage === item.key;
-              return (
+              <div className="flex items-center gap-2 sm:gap-3 shrink-0">
                 <button
-                  key={item.key}
                   type="button"
-                  onClick={() => navigatePage(item.key)}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`min-h-[42px] px-3.5 xl:px-4 rounded-xl text-sm font-semibold whitespace-nowrap transition-all duration-150 focus-visible:outline-2 focus-visible:outline-[#2563EB] ${
-                    isActive
-                      ? 'text-white shadow-md'
-                      : 'text-[#24324E] hover:text-[#101B3D] hover:bg-white/75'
-                  }`}
-                  style={
-                    isActive
-                      ? {
-                          background: `linear-gradient(145deg, ${config.navBg}, ${config.utilityBg})`,
-                          boxShadow:
-                            '4px 6px 12px rgba(16, 27, 61, 0.2), inset 0 1.5px 2px rgba(255, 255, 255, 0.25)',
-                        }
-                      : undefined
-                  }
+                  onClick={handlePortalLogin}
+                  className="font-semibold text-white hover:text-[#F5B942] transition whitespace-nowrap"
                 >
-                  {item.label}
+                  ERP
                 </button>
-              );
-            })}
-          </nav>
+                <span aria-hidden="true" className="hidden sm:inline text-white/35">
+                  |
+                </span>
+                <button
+                  type="button"
+                  onClick={handlePortalLogin}
+                  className="hidden sm:inline font-semibold text-white/95 hover:text-[#F5B942] transition whitespace-nowrap"
+                >
+                  Student
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePortalLogin}
+                  className="hidden sm:inline font-semibold text-white/95 hover:text-[#F5B942] transition whitespace-nowrap"
+                >
+                  Staff
+                </button>
 
-          {/* Zone 3: Desktop Search Toggle + Primary Portal Login */}
-          <div className="hidden lg:flex items-center gap-2.5 shrink-0">
-            <div className="relative" ref={searchContainerRef}>
-              <button
-                type="button"
-                onClick={() => setSearchOpen((v) => !v)}
-                aria-label="Search courses and pages"
-                aria-expanded={searchOpen}
-                className="clay-btn clay-btn-light h-11 w-11 !p-0 !rounded-xl shrink-0"
-              >
-                {searchOpen ? <X className="h-4 w-4" /> : <Search className="h-4 w-4" />}
-              </button>
-              {searchOpen && (
-                <div className="absolute right-0 mt-3 w-80 clay-surface p-3 z-50">
-                  <div className="relative">
-                    <Search className="h-4 w-4 text-[#465572] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      autoFocus
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search courses or pages..."
-                      className="clay-input !pl-9 !pr-8 !py-2 !min-h-[42px] text-sm"
-                    />
-                    {searchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setSearchQuery('')}
-                        aria-label="Clear search"
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#465572] hover:text-[#101B3D]"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    )}
-                  </div>
-                  {searchQuery.trim() && (
-                    <div className="mt-2 max-h-64 overflow-y-auto divide-y divide-slate-200/70">
-                      {searchResults.courses.length === 0 && searchResults.pages.length === 0 ? (
-                        <div className="px-2 py-3 text-xs text-[#465572]">No matching courses or pages found.</div>
-                      ) : (
-                        <>
-                          {searchResults.courses.map((c) => (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => navigatePage('courses')}
-                              className="w-full px-2.5 py-2.5 text-left hover:bg-[#EDF2FA] rounded-lg transition"
-                            >
-                              <div className="text-xs font-semibold text-[#101B3D]">{c.name}</div>
-                              <div className="text-[11px] text-[#465572]">{c.exam_target || c.code}</div>
-                            </button>
-                          ))}
-                          {searchResults.pages.map((p) => (
-                            <button
-                              key={p.key}
-                              type="button"
-                              onClick={() => navigatePage(p.key)}
-                              className="w-full px-2.5 py-2.5 text-left text-xs font-semibold text-[#2563EB] hover:bg-[#EDF2FA] rounded-lg transition"
-                            >
-                              Go to {p.label} →
-                            </button>
-                          ))}
-                        </>
-                      )}
+                {/* Desktop Live Search Field inside Utility Bar */}
+                <div className="relative hidden lg:block ml-1" ref={searchContainerRef}>
+                  <Search className="h-3.5 w-3.5 text-slate-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onFocus={() => setSearchOpen(true)}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
+                      setSearchOpen(true);
+                    }}
+                    placeholder="Search..."
+                    aria-label="Search courses and pages"
+                    className="h-7 w-44 xl:w-52 rounded-full bg-white/10 border border-white/25 pl-8 pr-7 text-xs text-white placeholder:text-slate-300 focus:outline-none focus:border-[#F5B942] focus:bg-white/15 transition"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Clear search"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-300 hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  {searchOpen && searchQuery.trim() && (
+                    <div className="absolute right-0 mt-2 w-80 clay-surface p-2.5 z-[60] text-[#101B3D]">
+                      <div className="max-h-64 overflow-y-auto divide-y divide-slate-200/70">
+                        {searchResults.courses.length === 0 && searchResults.pages.length === 0 ? (
+                          <div className="px-2.5 py-3 text-xs text-[#465572]">
+                            No matching courses or pages found.
+                          </div>
+                        ) : (
+                          <>
+                            {searchResults.courses.map((c) => (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onClick={() => navigatePage('courses')}
+                                className="w-full px-2.5 py-2 text-left hover:bg-[#EDF2FA] rounded-lg transition"
+                              >
+                                <div className="text-xs font-semibold text-[#101B3D]">{c.name}</div>
+                                <div className="text-[11px] text-[#465572]">
+                                  {c.exam_target || c.code}
+                                </div>
+                              </button>
+                            ))}
+                            {searchResults.pages.map((p) => (
+                              <button
+                                key={p.key}
+                                type="button"
+                                onClick={() => navigatePage(p.key)}
+                                className="w-full px-2.5 py-2 text-left text-xs font-semibold text-[#163A8F] hover:bg-[#EDF2FA] rounded-lg transition"
+                              >
+                                Go to {p.label} →
+                              </button>
+                            ))}
+                          </>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
-              )}
+              </div>
             </div>
-
-            <button
-              type="button"
-              onClick={handlePortalLogin}
-              className="clay-btn clay-btn-primary whitespace-nowrap shrink-0"
-            >
-              <LogIn className="h-4 w-4 shrink-0" />
-              <span>ERP Login</span>
-            </button>
           </div>
-
-          {/* Mobile Hamburger Button (44×44 touch target, never pushes brand off-screen) */}
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen((v) => !v)}
-            className="lg:hidden clay-btn clay-btn-light !min-h-[44px] !h-11 !w-11 !p-0 !rounded-xl shrink-0"
-            aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
-            aria-expanded={mobileMenuOpen}
-            aria-controls="mobile-site-menu"
-          >
-            {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-          </button>
         </div>
 
-        {/* Mobile Slide-In Navigation Panel (keeps header & full class name visible above!) */}
+        {/* TIER 2: Main Branding Row (Logo + Full Name Left, Institute Code & Verify Portal Right) */}
+        <div className="bg-white border-b border-slate-100">
+          <div className="max-w-[1360px] mx-auto px-3 sm:px-6 lg:px-8 py-3 sm:py-4 flex items-center justify-between gap-3 sm:gap-5">
+            <button
+              type="button"
+              onClick={() => navigatePage('home')}
+              className="text-left min-w-0 flex-1 focus-visible:outline-2 focus-visible:outline-[#163A8F] focus-visible:outline-offset-2 rounded-xl"
+              aria-label={`${instName} Home`}
+            >
+              <InstituteLogo
+                config={config}
+                name={instName}
+                location={instLocation}
+                uppercase
+                tagline={heroTagline}
+              />
+            </button>
+
+            {/* Right Institutional Info Block (Desktop / Tablet) */}
+            <div className="hidden md:flex items-center gap-4 lg:gap-5 shrink-0">
+              <div className="text-right">
+                <div className="text-[10px] font-bold tracking-[0.12em] uppercase text-[#64748B]">
+                  Institute
+                </div>
+                <div className="mt-0.5 text-xs lg:text-sm font-bold text-[#102A6B] whitespace-nowrap tabular-nums">
+                  Code: {instCode} <span aria-hidden="true">·</span> {instLocation}
+                </div>
+              </div>
+              <div aria-hidden="true" className="h-9 w-px bg-slate-200" />
+              <button
+                type="button"
+                onClick={handlePortalLogin}
+                className="inline-flex items-center gap-2 min-h-[40px] px-4 rounded-xl border border-slate-200 bg-white hover:bg-[#F1F5FD] hover:border-[#163A8F]/35 text-xs lg:text-sm font-semibold text-[#102A6B] shadow-[0_2px_8px_rgba(16,42,107,0.06)] transition whitespace-nowrap"
+              >
+                <ShieldCheck className="h-4 w-4 text-[#163A8F] shrink-0" />
+                <span>Verify Portal</span>
+              </button>
+            </div>
+
+            {/* Mobile Hamburger Button (44×44 min touch target) */}
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className="lg:hidden clay-btn clay-btn-light !min-h-[44px] !h-11 !w-11 !p-0 !rounded-xl shrink-0"
+              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={mobileMenuOpen}
+              aria-controls="mobile-site-menu"
+            >
+              {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile Slide-In Navigation Panel (keeps full institute name visible above) */}
         {mobileMenuOpen && (
           <>
             <div
-              className="lg:hidden fixed inset-x-0 bottom-0 top-[68px] bg-[#0B1430]/40 backdrop-blur-[2px] z-40"
+              className="lg:hidden fixed inset-x-0 bottom-0 top-[96px] bg-[#0B1430]/45 backdrop-blur-[2px] z-40"
               onClick={() => setMobileMenuOpen(false)}
               aria-hidden="true"
             />
             <nav
               id="mobile-site-menu"
               aria-label="Mobile navigation"
-              className="lg:hidden relative z-50 clay-drawer-enter bg-[#EEF3FA] border-t border-white/80 max-h-[calc(100dvh-72px)] overflow-y-auto px-4 pt-3 pb-6 shadow-2xl space-y-4"
+              className="lg:hidden relative z-50 clay-drawer-enter bg-[#EEF3FA] border-t border-white/80 max-h-[calc(100dvh-100px)] overflow-y-auto px-4 pt-3 pb-6 shadow-2xl space-y-4"
             >
               {/* Mobile Search */}
               <div className="relative">
@@ -560,7 +618,7 @@ export function InstituteWebsite({
                           key={p.key}
                           type="button"
                           onClick={() => navigatePage(p.key)}
-                          className="w-full min-h-[44px] px-3 py-2 text-left text-xs font-semibold text-[#2563EB]"
+                          className="w-full min-h-[44px] px-3 py-2 text-left text-xs font-semibold text-[#163A8F]"
                         >
                           Go to {p.label} →
                         </button>
@@ -570,7 +628,7 @@ export function InstituteWebsite({
                 </div>
               )}
 
-              {/* 5 Navigation Links */}
+              {/* 5 Real Navigation Links */}
               <div className="space-y-2">
                 {NAV_ITEMS.map((item) => {
                   const isActive = activePage === item.key;
@@ -580,26 +638,25 @@ export function InstituteWebsite({
                       type="button"
                       onClick={() => navigatePage(item.key)}
                       aria-current={isActive ? 'page' : undefined}
-                      className={`w-full min-h-[48px] flex items-center justify-between rounded-2xl px-4 py-3 text-sm font-semibold transition ${
+                      className={`w-full min-h-[48px] flex items-center justify-between rounded-xl px-4 py-3 text-sm font-semibold transition ${
                         isActive
-                          ? 'text-white'
-                          : 'clay-surface-sm text-[#101B3D]'
+                          ? 'bg-[#E08A1E] text-white shadow-md'
+                          : 'clay-surface-sm text-[#102A6B]'
                       }`}
-                      style={
-                        isActive
-                          ? {
-                              background: `linear-gradient(145deg, ${config.navBg}, ${config.utilityBg})`,
-                              boxShadow:
-                                '5px 8px 16px rgba(16, 27, 61, 0.22), inset 0 2px 3px rgba(255, 255, 255, 0.24)',
-                            }
-                          : undefined
-                      }
                     >
                       <span>{item.label}</span>
                       <ArrowRight className="h-4 w-4 shrink-0 opacity-85" />
                     </button>
                   );
                 })}
+                <button
+                  type="button"
+                  onClick={() => navigatePage('admissions')}
+                  className="clay-btn clay-btn-primary w-full !rounded-xl"
+                >
+                  <span>Apply Now</span>
+                  <ArrowRight className="h-4 w-4 shrink-0" />
+                </button>
               </div>
 
               {/* Portal Login & Direct Contact Actions */}
@@ -610,7 +667,7 @@ export function InstituteWebsite({
                   className="clay-btn clay-btn-gold w-full"
                 >
                   <LogIn className="h-4 w-4" />
-                  <span>Student / Teacher Login</span>
+                  <span>Student / Staff ERP Login</span>
                 </button>
                 <div className="grid grid-cols-2 gap-2.5">
                   {phoneHref ? (
@@ -681,8 +738,47 @@ export function InstituteWebsite({
         )}
       </header>
 
+      {/* TIER 3: Full-Width Solid Royal Navy Navigation Bar (Desktop, Sticky) */}
+      <nav
+        aria-label="Main navigation"
+        className="no-print hidden lg:block sticky top-0 z-40 w-full bg-[#163A8F] border-y border-white/10 shadow-[0_6px_18px_rgba(16,42,107,0.18)]"
+      >
+        <div className="max-w-[1360px] mx-auto px-6 lg:px-8 flex items-center justify-between min-h-[48px]">
+          <div className="flex items-center">
+            {NAV_ITEMS.map((item, idx) => {
+              const isActive = activePage === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => navigatePage(item.key)}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`min-h-[48px] px-6 text-sm font-semibold whitespace-nowrap transition-colors border-r border-white/15 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#F5B942] ${
+                    idx === 0 ? 'border-l border-white/15' : ''
+                  } ${
+                    isActive
+                      ? 'bg-[#E08A1E] text-white'
+                      : 'text-white/95 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => navigatePage('admissions')}
+            className="rounded-full border border-white/40 bg-white/10 hover:bg-[#E08A1E] hover:border-[#E08A1E] text-white text-xs sm:text-sm font-semibold px-6 py-2 transition whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#F5B942]"
+          >
+            Apply Now
+          </button>
+        </div>
+      </nav>
+
       {/* ------------------------------------------------------------------ */}
-      {/* MAIN CONTENT (5 Responsive Claymorphism Pages)                      */}
+      {/* MAIN CONTENT (5 Responsive Pages, Exact Reference Structure)       */}
       {/* ------------------------------------------------------------------ */}
       <main className="flex-1 w-full">
         {loadError && (
@@ -696,79 +792,156 @@ export function InstituteWebsite({
         {/* ========================= PAGE 1: HOME ========================= */}
         {activePage === 'home' && (
           <div className="space-y-12 sm:space-y-16 lg:space-y-20 pb-14 sm:pb-20">
-            {/* Hero Section — Prominent Coaching Class Name + Official Banner Artwork */}
-            <section className="max-w-[1360px] mx-auto px-3 sm:px-6 lg:px-8 pt-6 sm:pt-10 lg:pt-12">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
-                {/* Left Branding & Primary Action Card */}
-                <div className="lg:col-span-5 clay-surface p-6 sm:p-8 flex flex-col justify-center min-w-0">
-                  <div className="text-xs sm:text-sm font-semibold text-[#6D5DF6]">
-                    Admissions Open {academicYear} <span aria-hidden="true">·</span> {instLocation}
-                  </div>
-                  <h1
-                    className="mt-2 font-extrabold text-[#101B3D] leading-[1.12] tracking-tight break-words"
-                    style={{
-                      fontFamily: '"Plus Jakarta Sans", "Inter", sans-serif',
-                      fontSize: 'clamp(1.65rem, 3.1vw, 2.75rem)',
-                    }}
-                  >
-                    {instName}
-                  </h1>
-                  <p className="mt-3 text-sm sm:text-base text-[#465572] leading-relaxed">
-                    {config.heroSubtitle}
-                  </p>
-                  <div className="mt-4 text-xs sm:text-sm font-semibold text-[#2563EB]">
-                    MHT-CET (PCMB) <span aria-hidden="true">·</span> HSC Board <span aria-hidden="true">·</span> NEET <span aria-hidden="true">·</span> JEE
-                  </div>
+            {/* Full-Width Background Hero with Dark Overlay & Left-Aligned Content */}
+            <section
+              className="relative w-full overflow-hidden bg-[#0A183A]"
+              onMouseEnter={() => setHeroPaused(true)}
+              onMouseLeave={() => setHeroPaused(false)}
+            >
+              {/* Animated Edge-to-Edge Background Slideshow */}
+              <div className="absolute inset-0">
+                {currentHeroSlide && !heroImgFailed[heroSlideIdx] ? (
+                  <img
+                    key={`${currentHeroSlide.src}-${heroSlideIdx}`}
+                    src={currentHeroSlide.src}
+                    alt={currentHeroSlide.title}
+                    loading="eager"
+                    decoding="async"
+                    onError={() =>
+                      setHeroImgFailed((prev) => ({ ...prev, [heroSlideIdx]: true }))
+                    }
+                    className={`w-full h-full object-cover object-center clay-slide-enter ${
+                      heroPaused ? '' : 'clay-kenburns'
+                    }`}
+                  />
+                ) : (
+                  <div className="w-full h-full bg-gradient-to-br from-[#0A183A] via-[#13317C] to-[#0D2152]" />
+                )}
+                {/* Rich left-to-right navy gradient overlay matching reference readability */}
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-0"
+                  style={{
+                    background:
+                      'linear-gradient(90deg, rgba(10, 24, 58, 0.90) 0%, rgba(10, 24, 58, 0.72) 48%, rgba(10, 24, 58, 0.30) 100%)',
+                  }}
+                />
+              </div>
 
-                  <div className="mt-6 flex flex-col sm:flex-row flex-wrap gap-3">
+              {/* Left-Aligned Hero Content (Exact Order from Reference Screenshot) */}
+              <div className="relative z-10 max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 min-h-[450px] sm:min-h-[510px] lg:min-h-[560px] py-14 sm:py-16 lg:py-20 flex flex-col justify-center">
+                <div className="max-w-3xl">
+                  {/* 1. Two Crisp White Pill-Shaped CTA Buttons */}
+                  <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
                       onClick={() => navigatePage('admissions')}
-                      className="clay-btn clay-btn-gold w-full sm:w-auto px-6"
+                      className="inline-flex items-center gap-2 min-h-[44px] rounded-full bg-white hover:bg-[#FFF7ED] text-[#102A6B] px-5 sm:px-6 py-2.5 text-xs sm:text-sm font-bold shadow-[0_8px_22px_rgba(0,0,0,0.22)] transition focus-visible:outline-2 focus-visible:outline-[#F5B942]"
                     >
-                      <span>Admissions Enquiry</span>
+                      <span>Admissions Enquiry {academicYear}</span>
                       <ArrowRight className="h-4 w-4 shrink-0" />
                     </button>
                     <button
                       type="button"
-                      onClick={handlePortalLogin}
-                      className="clay-btn clay-btn-primary w-full sm:w-auto px-5"
-                    >
-                      <LogIn className="h-4 w-4 shrink-0" />
-                      <span>Student / Teacher Login</span>
-                    </button>
-                  </div>
-
-                  <div className="mt-5 pt-4 border-t border-slate-200/80 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[#465572]">
-                    {phoneHref && (
-                      <a href={phoneHref} className="inline-flex items-center gap-1.5 font-semibold text-[#101B3D] hover:text-[#2563EB] min-h-[36px]">
-                        <Phone className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" />
-                        <span className="tabular-nums">{instPhone}</span>
-                      </a>
-                    )}
-                    <button
-                      type="button"
                       onClick={() => navigatePage('courses')}
-                      className="inline-flex items-center gap-1.5 font-semibold text-[#2563EB] hover:underline min-h-[36px]"
+                      className="inline-flex items-center gap-2 min-h-[44px] rounded-full bg-white hover:bg-[#EFF6FF] text-[#102A6B] px-5 sm:px-6 py-2.5 text-xs sm:text-sm font-bold shadow-[0_8px_22px_rgba(0,0,0,0.22)] transition focus-visible:outline-2 focus-visible:outline-[#F5B942]"
                     >
-                      <BookOpen className="h-3.5 w-3.5 shrink-0" />
-                      <span>Browse Courses & Fees</span>
+                      <span>Courses &amp; Syllabus</span>
+                      <ArrowRight className="h-4 w-4 shrink-0" />
                     </button>
                   </div>
+
+                  {/* 2. Large Bold Uppercase Institute Name */}
+                  <h1
+                    className="mt-6 sm:mt-7 font-extrabold uppercase text-white leading-[1.08] tracking-tight break-words drop-shadow-[0_2px_10px_rgba(0,0,0,0.35)]"
+                    style={{
+                      fontFamily: '"Plus Jakarta Sans", "Inter", sans-serif',
+                      fontSize: 'clamp(1.85rem, 4.4vw, 3.55rem)',
+                    }}
+                  >
+                    {instName}
+                  </h1>
+
+                  {/* 3. Concise Supporting Description Below */}
+                  <p className="mt-4 sm:mt-5 max-w-xl text-sm sm:text-base lg:text-lg text-slate-100 leading-relaxed drop-shadow-[0_1px_6px_rgba(0,0,0,0.35)]">
+                    {config.heroSubtitle}
+                  </p>
                 </div>
 
-                {/* Right Animated Hero Banner & Real Class Photo Slideshow */}
-                <div className="lg:col-span-7 flex flex-col min-w-0">
-                  <HeroMediaSlideshow
-                    slides={heroSlides}
-                    instituteName={instName}
-                    onZoom={(src, title) => openSingleLightbox(src, title)}
-                  />
-                </div>
+                {/* Unobtrusive Hero Slideshow Controls along the bottom edge */}
+                {heroSlides.length > 1 && (
+                  <div className="absolute inset-x-0 bottom-4 sm:bottom-5 max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-1.5 overflow-x-auto">
+                      {heroSlides.map((s, idx) => (
+                        <button
+                          key={s.src}
+                          type="button"
+                          onClick={() => setHeroSlideIdx(idx)}
+                          aria-label={`Show slide ${idx + 1}: ${s.title}`}
+                          aria-current={idx === heroSlideIdx ? 'true' : undefined}
+                          className={`h-2 rounded-full transition-all duration-200 shrink-0 ${
+                            idx === heroSlideIdx
+                              ? 'w-7 bg-[#E08A1E]'
+                              : 'w-2 bg-white/50 hover:bg-white/80'
+                          }`}
+                        />
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0 pr-0 sm:pr-12">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setHeroSlideIdx((cur) => (cur - 1 + heroSlides.length) % heroSlides.length)
+                        }
+                        aria-label="Previous hero slide"
+                        className="h-8 w-8 rounded-full bg-black/40 hover:bg-black/65 text-white flex items-center justify-center backdrop-blur-xs transition"
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setHeroPaused((p) => !p)}
+                        aria-label={heroPaused ? 'Play hero slideshow' : 'Pause hero slideshow'}
+                        className="h-8 w-8 rounded-full bg-black/40 hover:bg-black/65 text-white flex items-center justify-center backdrop-blur-xs transition"
+                      >
+                        {heroPaused ? (
+                          <Play className="h-3.5 w-3.5" />
+                        ) : (
+                          <Pause className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setHeroSlideIdx((cur) => (cur + 1) % heroSlides.length)
+                        }
+                        aria-label="Next hero slide"
+                        className="h-8 w-8 rounded-full bg-black/40 hover:bg-black/65 text-white flex items-center justify-center backdrop-blur-xs transition"
+                      >
+                        <ChevronRight className="h-4 w-4" />
+                      </button>
+                      {currentHeroSlide && !heroImgFailed[heroSlideIdx] && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openSingleLightbox(currentHeroSlide.src, currentHeroSlide.title)
+                          }
+                          aria-label={`Zoom photo: ${currentHeroSlide.title}`}
+                          className="h-8 w-8 rounded-full bg-black/40 hover:bg-black/65 text-white flex items-center justify-center backdrop-blur-xs transition"
+                        >
+                          <ZoomIn className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
+            </section>
 
-              {/* 4-Column Live Campus Highlights Row */}
-              <div className="mt-6 sm:mt-8 grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5">
+            {/* 4-Column Live Campus Highlights Row */}
+            <section className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 -mt-6 sm:-mt-8">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5">
                 {[
                   {
                     value: loading ? '—' : String(courses.length),
@@ -815,6 +988,9 @@ export function InstituteWebsite({
                 ))}
               </div>
             </section>
+
+            {/* Owner Speaks — Prof. Anil Karangle */}
+            <OwnerSpeaksSection onZoom={openSingleLightbox} />
 
             {/* Section 2: Video Highlights (Both Uploaded Real Classroom & Counselling Videos) */}
             <VideoGallerySection videos={UPLOADED_VIDEOS} instituteName={instName} />
@@ -888,7 +1064,17 @@ export function InstituteWebsite({
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 sm:gap-6">
                   {courses.map((course) => {
-                    const courseSubs = subjects.filter((s) => s.course_id === course.id);
+                    const courseSubs = subjects.filter(
+                      (s) => s.course_id === course.id && !s.name.includes('/')
+                    );
+                    const subNamesPreview =
+                      course.code.toUpperCase() === 'HSC-12'
+                        ? 'PCM / PCB / PCMB streams'
+                        : course.code.toUpperCase() === 'MHT-CET'
+                        ? 'PCM / PCB streams'
+                        : courseSubs.length > 0
+                        ? `${courseSubs.length} subjects`
+                        : '';
                     return (
                       <article
                         key={course.id}
@@ -896,10 +1082,10 @@ export function InstituteWebsite({
                       >
                         <div className="text-xs font-medium text-[#465572]">
                           <span>{course.exam_target || course.code}</span>
-                          {courseSubs.length > 0 && (
+                          {subNamesPreview && (
                             <>
                               <span aria-hidden="true"> · </span>
-                              <span>{courseSubs.length} subjects</span>
+                              <span>{subNamesPreview}</span>
                             </>
                           )}
                         </div>
@@ -910,18 +1096,33 @@ export function InstituteWebsite({
                           {course.description ||
                             'Structured classroom lectures, study notes, weekly tests, and digital LMS tracking.'}
                         </p>
-                        <div className="mt-5 pt-4 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-3">
-                          <span className="text-sm font-mono font-bold text-[#101B3D] tabular-nums">
-                            {course.default_fee > 0 ? `${formatINR(course.default_fee)} / yr` : 'Fee on enquiry'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => navigatePage('admissions', course.name)}
-                            className="clay-btn clay-btn-royal !min-h-[40px] !py-2 !px-4 text-xs"
-                          >
-                            <span>Enquire</span>
-                            <ArrowRight className="h-3.5 w-3.5" />
-                          </button>
+                        <div className="mt-5 pt-4 border-t border-slate-200/80 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-[#465572]">Course Fee</span>
+                            <span className="text-base font-mono font-bold text-[#101B3D] tabular-nums">
+                              {Number(course.default_fee) > 0
+                                ? `${formatINR(Number(course.default_fee))} / yr`
+                                : 'Fee on enquiry'}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setModalCourseId(course.id)}
+                              className="clay-btn clay-btn-light !min-h-[42px] !py-2 !px-3.5 text-xs flex-1"
+                            >
+                              <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                              <span>Syllabus &amp; Batches</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => navigatePage('admissions', course.name)}
+                              className="clay-btn clay-btn-royal !min-h-[42px] !py-2 !px-4 text-xs shrink-0"
+                            >
+                              <span>Enquire</span>
+                              <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                            </button>
+                          </div>
                         </div>
                       </article>
                     );
@@ -1133,6 +1334,9 @@ export function InstituteWebsite({
               </div>
             </div>
 
+            {/* Owner Speaks — Prof. Anil Karangle */}
+            <OwnerSpeaksSection onZoom={openSingleLightbox} />
+
             <section>
               <h2 className="text-2xl sm:text-3xl font-extrabold text-[#101B3D] mb-6">Academic Approach</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
@@ -1325,8 +1529,6 @@ export function InstituteWebsite({
             ) : (
               <div className="space-y-5">
                 {courses.map((course) => {
-                  const courseSubs = subjects.filter((s) => s.course_id === course.id);
-                  const courseBatches = batches.filter((b) => b.course_id === course.id);
                   const isOpen = expandedCourseId === course.id;
                   return (
                     <div key={course.id} className="clay-surface overflow-hidden">
@@ -1334,6 +1536,12 @@ export function InstituteWebsite({
                         <div className="min-w-0 flex-1">
                           <div className="text-xs font-medium text-[#465572]">
                             {course.code} <span aria-hidden="true">·</span> {course.exam_target || 'Competitive Track'}
+                            {course.code.toUpperCase() === 'HSC-12' && (
+                              <span> · PCM / PCB / PCMB</span>
+                            )}
+                            {course.code.toUpperCase() === 'MHT-CET' && (
+                              <span> · PCM / PCB</span>
+                            )}
                           </div>
                           <h2 className="mt-1 text-lg sm:text-xl font-bold text-[#101B3D] break-words">{course.name}</h2>
                           <p className="mt-1.5 text-sm text-[#465572] leading-relaxed">
@@ -1344,76 +1552,43 @@ export function InstituteWebsite({
 
                         <div className="flex flex-col sm:flex-row md:flex-col items-start sm:items-center md:items-end gap-3 shrink-0">
                           <div className="text-base sm:text-lg font-bold font-mono text-[#101B3D] tabular-nums">
-                            {course.default_fee > 0 ? formatINR(course.default_fee) : 'Contact for fee'}
+                            {Number(course.default_fee) > 0 ? formatINR(Number(course.default_fee)) : 'Contact for fee'}
                           </div>
                           <div className="flex flex-wrap items-center gap-2 no-print w-full sm:w-auto">
                             <button
                               type="button"
                               onClick={() => setExpandedCourseId(isOpen ? null : course.id)}
                               aria-expanded={isOpen}
-                              className="clay-btn clay-btn-light !min-h-[42px] !py-2 !px-3.5 text-xs flex-1 sm:flex-none"
+                              className="clay-btn clay-btn-light !min-h-[44px] !py-2 !px-4 text-xs flex-1 sm:flex-none"
                             >
                               <span>{isOpen ? 'Hide Details' : 'Syllabus & Batches'}</span>
-                              {isOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                              {isOpen ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
                             </button>
                             <button
                               type="button"
                               onClick={() => navigatePage('admissions', course.name)}
-                              className="clay-btn clay-btn-gold !min-h-[42px] !py-2 !px-4 text-xs flex-1 sm:flex-none"
+                              className="clay-btn clay-btn-gold !min-h-[44px] !py-2 !px-4 text-xs flex-1 sm:flex-none"
                             >
                               <span>Apply</span>
-                              <ArrowRight className="h-3.5 w-3.5" />
+                              <ArrowRight className="h-3.5 w-3.5 shrink-0" />
                             </button>
                           </div>
                         </div>
                       </div>
 
                       {isOpen && (
-                        <div className="border-t border-slate-200/70 bg-[#EEF3FA]/70 p-5 sm:p-6 grid grid-cols-1 md:grid-cols-2 gap-6">
-                          <div>
-                            <h3 className="text-xs font-bold text-[#465572] mb-3">Subjects Included</h3>
-                            {courseSubs.length === 0 ? (
-                              <p className="text-xs text-[#465572]">Subjects will be listed once configured by the institute.</p>
-                            ) : (
-                              <ul className="space-y-2">
-                                {courseSubs.map((sub) => {
-                                  const chCount = chapters.filter((ch) => ch.subject_id === sub.id).length;
-                                  return (
-                                    <li
-                                      key={sub.id}
-                                      className="clay-surface-sm flex items-center justify-between gap-2 px-4 py-2.5 text-xs sm:text-sm"
-                                    >
-                                      <span className="font-semibold text-[#101B3D] min-w-0 break-words">{sub.name}</span>
-                                      <span className="text-[#465572] tabular-nums shrink-0">
-                                        {chCount > 0 ? `${chCount} chapters` : sub.code || 'Core'}
-                                      </span>
-                                    </li>
-                                  );
-                                })}
-                              </ul>
-                            )}
-                          </div>
-                          <div>
-                            <h3 className="text-xs font-bold text-[#465572] mb-3">Batches at {instLocation}</h3>
-                            {courseBatches.length === 0 ? (
-                              <p className="text-xs text-[#465572]">
-                                No active batches published yet. Enquire for upcoming schedules.
-                              </p>
-                            ) : (
-                              <ul className="space-y-2">
-                                {courseBatches.map((b) => (
-                                  <li key={b.id} className="clay-surface-sm px-4 py-3 text-xs sm:text-sm">
-                                    <div className="font-semibold text-[#101B3D]">{b.name}</div>
-                                    <div className="mt-1 text-[#465572] flex items-center gap-1.5">
-                                      <Clock className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" />
-                                      <span>{b.schedule_summary || 'Schedule announced at orientation'}</span>
-                                    </div>
-                                  </li>
-                                ))}
-                              </ul>
-                            )}
-                          </div>
-                        </div>
+                        <CourseSyllabusPanel
+                          course={course}
+                          subjects={subjects}
+                          chapters={chapters}
+                          batches={batches}
+                          syllabusPdfs={syllabusPdfs}
+                          instituteLocation={instLocation}
+                          defaultAcademicYear={academicYear}
+                          onClose={() => setExpandedCourseId(null)}
+                          onApply={(courseName) => navigatePage('admissions', courseName)}
+                          variant="inline"
+                        />
                       )}
                     </div>
                   );
@@ -1617,38 +1792,61 @@ export function InstituteWebsite({
       </footer>
 
       {/* ------------------------------------------------------------------ */}
-      {/* FLOATING WHATSAPP, CALL & SCROLL-TO-TOP BUTTONS (46px clay FABs)   */}
-      {/* Uses real DB phone only; never invents fake phone numbers.          */}
+      {/* RIGHT-EDGE VERTICAL QUICK ACTIONS RAIL (Matches Reference)         */}
+      {/* ------------------------------------------------------------------ */}
+      <div
+        className="no-print fixed right-0 top-1/2 -translate-y-1/2 z-40 hidden sm:flex flex-col rounded-l-xl overflow-hidden shadow-[0_10px_28px_rgba(16,42,107,0.3)]"
+        aria-label="Quick actions"
+      >
+        <button
+          type="button"
+          onClick={() => navigatePage('admissions')}
+          title="Admissions Enquiry"
+          aria-label="Admissions Enquiry"
+          className="h-11 w-11 bg-[#2563EB] hover:bg-[#1D4ED8] text-white flex items-center justify-center border-b border-white/15 transition"
+        >
+          <FileText className="h-4.5 w-4.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => navigatePage('courses')}
+          title="Courses & Syllabus"
+          aria-label="Courses and Syllabus"
+          className="h-11 w-11 bg-[#1E3A8A] hover:bg-[#102A6B] text-white flex items-center justify-center border-b border-white/15 transition"
+        >
+          <BookOpen className="h-4.5 w-4.5" />
+        </button>
+        <button
+          type="button"
+          onClick={handlePortalLogin}
+          title="ERP / Student Login"
+          aria-label="ERP and Student Login"
+          className="h-11 w-11 bg-[#E08A1E] hover:bg-[#C67614] text-white flex items-center justify-center transition"
+        >
+          <LogIn className="h-4.5 w-4.5" />
+        </button>
+      </div>
+
+      {/* ------------------------------------------------------------------ */}
+      {/* BOTTOM-RIGHT CIRCULAR FABS (Amber Chat + Royal Blue Back-to-Top)   */}
+      {/* Uses real DB phone/WhatsApp only; never invents fake numbers.      */}
       {/* ------------------------------------------------------------------ */}
       <div className="no-print fixed bottom-4 right-3 sm:bottom-5 sm:right-5 z-40 flex flex-col gap-2.5 items-center">
-        {showScrollTop && (
-          <button
-            type="button"
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            aria-label="Scroll to top"
-            className="clay-fab text-white"
-            style={{
-              background: 'linear-gradient(145deg, #1E336E, #101B3D)',
-              boxShadow:
-                '5px 8px 16px rgba(16, 27, 61, 0.3), inset 0 2px 3px rgba(147, 197, 253, 0.25)',
-            }}
-          >
-            <ArrowUp className="h-5 w-5" />
-          </button>
-        )}
-        {phoneHref ? (
+        {waHref ? (
           <a
-            href={phoneHref}
-            aria-label={`Call ${instName}`}
-            title={`Call ${instPhone}`}
+            href={waHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Message ${instName} on WhatsApp`}
+            title="Contact / WhatsApp"
             className="clay-fab text-white"
             style={{
-              background: 'linear-gradient(145deg, #3B82F6, #1D4ED8)',
+              background: 'linear-gradient(145deg, #F09D2A, #D97706)',
               boxShadow:
-                '5px 8px 16px rgba(37, 99, 235, 0.34), inset 0 2px 3px rgba(255, 255, 255, 0.35)',
+                '0 8px 20px rgba(217, 119, 6, 0.38), inset 0 2px 3px rgba(255, 255, 255, 0.32)',
             }}
           >
-            <Phone className="h-5 w-5" />
+            <MessageCircle className="h-5 w-5" />
           </a>
         ) : (
           <button
@@ -1658,32 +1856,62 @@ export function InstituteWebsite({
             title="Contact Campus"
             className="clay-fab text-white"
             style={{
-              background: 'linear-gradient(145deg, #3B82F6, #1D4ED8)',
+              background: 'linear-gradient(145deg, #F09D2A, #D97706)',
               boxShadow:
-                '5px 8px 16px rgba(37, 99, 235, 0.34), inset 0 2px 3px rgba(255, 255, 255, 0.35)',
-            }}
-          >
-            <Phone className="h-5 w-5" />
-          </button>
-        )}
-        {waHref && (
-          <a
-            href={waHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={`Message ${instName} on WhatsApp`}
-            title="Chat on WhatsApp"
-            className="clay-fab text-white"
-            style={{
-              background: 'linear-gradient(145deg, #22C55E, #15803D)',
-              boxShadow:
-                '5px 8px 16px rgba(21, 128, 61, 0.34), inset 0 2px 3px rgba(255, 255, 255, 0.32)',
+                '0 8px 20px rgba(217, 119, 6, 0.38), inset 0 2px 3px rgba(255, 255, 255, 0.32)',
             }}
           >
             <MessageCircle className="h-5 w-5" />
-          </a>
+          </button>
+        )}
+        {showScrollTop && (
+          <button
+            type="button"
+            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+            aria-label="Scroll to top"
+            title="Back to top"
+            className="clay-fab text-white"
+            style={{
+              background: 'linear-gradient(145deg, #2563EB, #1D4ED8)',
+              boxShadow:
+                '0 8px 20px rgba(29, 78, 216, 0.38), inset 0 2px 3px rgba(255, 255, 255, 0.3)',
+            }}
+          >
+            <ArrowUp className="h-5 w-5" />
+          </button>
         )}
       </div>
+
+      {/* ------------------------------------------------------------------ */}
+      {/* COURSE SYLLABUS & BATCHES MODAL (Launched from Home course cards)  */}
+      {/* ------------------------------------------------------------------ */}
+      {modalCourse && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${modalCourse.name} Syllabus and Batches`}
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#0B1430]/55 backdrop-blur-xs p-2.5 sm:p-5 overflow-y-auto"
+          onClick={() => setModalCourseId(null)}
+        >
+          <div
+            className="clay-surface w-full max-w-4xl max-h-[90dvh] overflow-y-auto p-4 sm:p-7 my-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <CourseSyllabusPanel
+              course={modalCourse}
+              subjects={subjects}
+              chapters={chapters}
+              batches={batches}
+              syllabusPdfs={syllabusPdfs}
+              instituteLocation={instLocation}
+              defaultAcademicYear={academicYear}
+              onClose={() => setModalCourseId(null)}
+              onApply={(courseName) => navigatePage('admissions', courseName)}
+              variant="modal"
+            />
+          </div>
+        </div>
+      )}
 
       {/* ------------------------------------------------------------------ */}
       {/* TOUCH & KEYBOARD FRIENDLY CAROUSEL LIGHTBOX MODAL                  */}

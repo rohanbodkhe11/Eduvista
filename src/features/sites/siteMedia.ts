@@ -157,8 +157,8 @@ export const UPLOADED_PHOTOS: SitePhotoItem[] = [
   {
     id: 'evt-podium-front',
     src: '/assets/aistudio/WhatsApp_Image_2026-12-22_at_6.42.27_PM_8380bdf2.jpeg',
-    title: 'Motivational Faculty Address',
-    subtitle: 'Guiding students on discipline, time management, and exam mindset.',
+    title: 'Prof. Anil Karangle — Address at Podium',
+    subtitle: 'Speaking at our campus event.',
     category: 'events',
     campus: 'shared',
   },

@@ -21,6 +21,8 @@ import { registerQuestionBankRoutes } from './question-bank-routes.js';
 import { issueFeePaymentAndReceipt, registerReceiptRoutes } from './receipt-routes.js';
 import { ensureStaffPayrollSchema, registerPayrollRoutes } from './payroll-routes.js';
 import { ensureQuizEngineSchema } from './quiz-schema.js';
+import { ensureSyllabusSchema, syncOfficialSyllabi } from './syllabus-seed.js';
+import { registerSyllabusRoutes } from './syllabus-routes.js';
 import {
   ALLOWED_MATERIAL_MIMES,
   deleteFromSupabaseStorage,
@@ -32,6 +34,17 @@ import type { AppRole, AuthUser, DashboardSummary } from '../src/types/erp.js';
 
 let cachedQuestionCols: { textCol: 'question_text' | 'stem'; orderCol: 'option_order' | 'sort_order' } | null = null;
 let publicEnquiriesReady = false;
+let syllabusInitPromise: Promise<unknown> | null = null;
+
+function ensureSyllabusSyncedOnce(pool: ReturnType<typeof requirePool>): Promise<unknown> {
+  if (!syllabusInitPromise) {
+    syllabusInitPromise = syncOfficialSyllabi(pool, { onlyIfNoChapters: true }).catch((err) => {
+      console.error('[EduVista Syllabus Sync Error]', sanitizePgError(err));
+      syllabusInitPromise = null;
+    });
+  }
+  return syllabusInitPromise;
+}
 
 async function getQuestionSchema(pool: ReturnType<typeof requirePool>) {
   if (cachedQuestionCols) return cachedQuestionCols;
@@ -415,17 +428,25 @@ apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
     return;
   }
   const pool = requirePool();
-  const [instRes, coursesRes, subjectsRes, chaptersRes] = await Promise.all([
+  await ensureSyllabusSyncedOnce(pool);
+  const [instRes, coursesRes, subjectsRes, chaptersRes, syllabusPdfsRes] = await Promise.all([
     pool.query(
       'SELECT id, code, name, location, address, contact_phone, email, website, academic_year, is_active FROM institutes WHERE is_active = true ORDER BY created_at ASC'
     ),
     pool.query(
-      'SELECT id, code, name, exam_target, description, default_fee, is_active FROM courses WHERE is_active = true ORDER BY created_at ASC, code ASC'
+      'SELECT id, code, name, exam_target, description, default_fee, academic_year, syllabus_note, is_active FROM courses WHERE is_active = true ORDER BY created_at ASC, code ASC'
     ),
     pool.query(
-      'SELECT id, course_id, code, name, sort_order FROM subjects WHERE coalesce(is_active, true) = true ORDER BY sort_order ASC, name ASC'
+      'SELECT id, course_id, code, name, sort_order, streams, subject_group FROM subjects WHERE coalesce(is_active, true) = true ORDER BY sort_order ASC, name ASC'
     ),
-    pool.query('SELECT id, subject_id, chapter_number, name FROM chapters ORDER BY chapter_number ASC, name ASC'),
+    pool.query(
+      'SELECT id, subject_id, chapter_number, name, class_level, section_group, weightage_marks FROM chapters ORDER BY chapter_number ASC, name ASC'
+    ),
+    pool
+      .query(
+        'SELECT id, course_id, title, academic_year, original_filename, size_bytes, created_at FROM course_syllabus_pdfs ORDER BY created_at DESC'
+      )
+      .catch(() => ({ rows: [] })),
   ]);
 
   const institute = instRes.rows.find((i) => matchInstituteSlug(i) === slug) || null;
@@ -438,7 +459,13 @@ apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
   const [batchesRes, facultyRes] = await Promise.all([
     pool
       .query(
-        'SELECT id, course_id, name, schedule_summary, capacity FROM batches WHERE institute_id = $1 AND is_active = true ORDER BY name ASC',
+        `SELECT b.id, b.course_id, b.name, b.stream, b.schedule_summary, b.start_date, b.capacity, b.faculty_name,
+                ay.label AS academic_year,
+                coalesce((SELECT count(*)::int FROM enrollments e WHERE e.batch_id = b.id AND e.status = 'active'), 0) AS enrolled_count
+         FROM batches b
+         LEFT JOIN academic_years ay ON ay.id = b.academic_year_id
+         WHERE b.institute_id = $1 AND b.is_active = true
+         ORDER BY b.name ASC`,
         [institute.id]
       )
       .catch(() => ({ rows: [] })),
@@ -466,8 +493,12 @@ apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
     courses: coursesRes.rows,
     subjects: subjectsRes.rows,
     chapters: chaptersRes.rows,
-    batches: batchesRes.rows,
+    batches: batchesRes.rows.map((b) => ({
+      ...b,
+      available_seats: b.capacity != null ? Math.max(0, Number(b.capacity) - Number(b.enrolled_count || 0)) : null,
+    })),
     faculty: facultyRes.rows,
+    syllabus_pdfs: syllabusPdfsRes.rows,
   };
   publicSiteCache.set(slug, { data: payload, expiresAt: Date.now() + 60_000 });
   res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
@@ -967,19 +998,51 @@ apiApp.get('/api/academics', requireAuth, asyncHandler(async (req, res) => {
       return;
     }
   }
+  await ensureSyllabusSyncedOnce(pool);
   const batchesQuery = instParam
-    ? pool.query('SELECT * FROM batches WHERE institute_id = $1 ORDER BY name', [instParam])
+    ? pool.query(
+        `SELECT b.*, ay.label AS academic_year,
+                coalesce((SELECT count(*)::int FROM enrollments e WHERE e.batch_id = b.id AND e.status = 'active'), 0) AS enrolled_count
+         FROM batches b
+         LEFT JOIN academic_years ay ON ay.id = b.academic_year_id
+         WHERE b.institute_id = $1 ORDER BY b.name`,
+        [instParam]
+      )
     : user.role === 'superadmin'
-    ? pool.query('SELECT * FROM batches ORDER BY name')
-    : pool.query('SELECT * FROM batches WHERE institute_id = ANY($1::uuid[]) ORDER BY name', [user.institute_ids]);
+    ? pool.query(
+        `SELECT b.*, ay.label AS academic_year,
+                coalesce((SELECT count(*)::int FROM enrollments e WHERE e.batch_id = b.id AND e.status = 'active'), 0) AS enrolled_count
+         FROM batches b
+         LEFT JOIN academic_years ay ON ay.id = b.academic_year_id
+         ORDER BY b.name`
+      )
+    : pool.query(
+        `SELECT b.*, ay.label AS academic_year,
+                coalesce((SELECT count(*)::int FROM enrollments e WHERE e.batch_id = b.id AND e.status = 'active'), 0) AS enrolled_count
+         FROM batches b
+         LEFT JOIN academic_years ay ON ay.id = b.academic_year_id
+         WHERE b.institute_id = ANY($1::uuid[]) ORDER BY b.name`,
+        [user.institute_ids]
+      );
 
-  const [courses, subjects, chapters, batches] = await Promise.all([
-    pool.query('SELECT * FROM courses ORDER BY code'),
-    pool.query('SELECT * FROM subjects ORDER BY sort_order, name'),
-    pool.query('SELECT * FROM chapters ORDER BY chapter_number, name'),
+  const [courses, subjects, chapters, batches, syllabusPdfs] = await Promise.all([
+    pool.query('SELECT * FROM courses ORDER BY created_at ASC, code ASC'),
+    pool.query('SELECT * FROM subjects ORDER BY sort_order ASC, name ASC'),
+    pool.query('SELECT * FROM chapters ORDER BY chapter_number ASC, name ASC'),
     batchesQuery,
+    pool
+      .query(
+        'SELECT id, course_id, title, academic_year, original_filename, size_bytes, created_at FROM course_syllabus_pdfs ORDER BY created_at DESC'
+      )
+      .catch(() => ({ rows: [] })),
   ]);
-  res.json({ courses: courses.rows, subjects: subjects.rows, chapters: chapters.rows, batches: batches.rows });
+  res.json({
+    courses: courses.rows,
+    subjects: subjects.rows,
+    chapters: chapters.rows,
+    batches: batches.rows,
+    syllabus_pdfs: syllabusPdfs.rows,
+  });
 }));
 
 apiApp.post('/api/academics/courses', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
@@ -1013,7 +1076,8 @@ apiApp.patch('/api/academics/courses/:id', requireAuth, requireRole('superadmin'
     return;
   }
   const pool = requirePool();
-  const { code, name, exam_target, description, default_fee, is_active } = req.body;
+  await ensureSyllabusSchema(pool);
+  const { code, name, exam_target, description, default_fee, is_active, academic_year, syllabus_note } = req.body;
   const upd = await pool.query(
     `UPDATE courses
      SET code = coalesce($1, code),
@@ -1022,8 +1086,10 @@ apiApp.patch('/api/academics/courses/:id', requireAuth, requireRole('superadmin'
          description = coalesce($4, description),
          default_fee = coalesce($5, default_fee),
          is_active = coalesce($6, is_active),
+         academic_year = case when $7::boolean then $8 else academic_year end,
+         syllabus_note = case when $9::boolean then $10 else syllabus_note end,
          updated_at = now()
-     WHERE id = $7 RETURNING *`,
+     WHERE id = $11 RETURNING *`,
     [
       code ? String(code).trim().toUpperCase() : null,
       name ? String(name).trim() : null,
@@ -1031,6 +1097,10 @@ apiApp.patch('/api/academics/courses/:id', requireAuth, requireRole('superadmin'
       description ?? null,
       default_fee !== undefined && default_fee !== '' ? Number(default_fee) : null,
       typeof is_active === 'boolean' ? is_active : null,
+      Object.prototype.hasOwnProperty.call(req.body, 'academic_year'),
+      academic_year ? String(academic_year).trim() : null,
+      Object.prototype.hasOwnProperty.call(req.body, 'syllabus_note'),
+      syllabus_note ? String(syllabus_note).trim() : null,
       req.params.id,
     ]
   );
@@ -1070,15 +1140,19 @@ apiApp.delete('/api/academics/courses/:id', requireAuth, requireRole('superadmin
 
 apiApp.post('/api/academics/subjects', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
-  const { course_id, code, name } = req.body;
+  await ensureSyllabusSchema(pool);
+  const { course_id, code, name, streams, subject_group } = req.body;
   if (!code || !name) {
     res.status(400).json({ error: 'Subject code and name are required.' });
     return;
   }
+  const cleanStreams = Array.isArray(streams)
+    ? Array.from(new Set(streams.map((s: unknown) => String(s || '').trim().toUpperCase()).filter((s: string) => ['PCM', 'PCB', 'PCMB'].includes(s))))
+    : [];
   const ins = await pool.query(
-    `INSERT INTO subjects (course_id, code, name, is_active)
-     VALUES ($1,$2,$3,true) RETURNING *`,
-    [isValidUuid(course_id) ? course_id : null, String(code).trim().toUpperCase(), String(name).trim()]
+    `INSERT INTO subjects (course_id, code, name, streams, subject_group, is_active)
+     VALUES ($1,$2,$3,$4::text[],$5,true) RETURNING *`,
+    [isValidUuid(course_id) ? course_id : null, String(code).trim().toUpperCase(), String(name).trim(), cleanStreams, subject_group ? String(subject_group).trim() : null]
   );
   clearPublicSiteCache();
   res.status(201).json({ item: ins.rows[0] });
@@ -1101,7 +1175,8 @@ apiApp.delete('/api/academics/subjects/:id', requireAuth, requireRole('superadmi
 
 apiApp.post('/api/academics/chapters', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
   const pool = requirePool();
-  const { subject_id, chapter_number, name, weightage_marks } = req.body;
+  await ensureSyllabusSchema(pool);
+  const { subject_id, chapter_number, name, weightage_marks, class_level, section_group } = req.body;
   if (!isValidUuid(subject_id) || !name || !String(name).trim()) {
     res.status(400).json({ error: 'Valid subject and chapter name are required.' });
     return;
@@ -1112,9 +1187,16 @@ apiApp.post('/api/academics/chapters', requireAuth, requireRole('superadmin', 'o
   );
   const num = Number(chapter_number) > 0 ? Number(chapter_number) : nextNumRes.rows[0].next_num;
   const ins = await pool.query(
-    `INSERT INTO chapters (subject_id, chapter_number, name, weightage_marks)
-     VALUES ($1,$2,$3,$4) RETURNING *`,
-    [subject_id, num, String(name).trim(), weightage_marks ? Number(weightage_marks) : null]
+    `INSERT INTO chapters (subject_id, chapter_number, name, weightage_marks, class_level, section_group)
+     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [
+      subject_id,
+      num,
+      String(name).trim(),
+      weightage_marks ? Number(weightage_marks) : null,
+      class_level ? String(class_level).trim() : null,
+      section_group ? String(section_group).trim() : null,
+    ]
   );
   clearPublicSiteCache();
   res.status(201).json({ item: ins.rows[0] });
@@ -1122,7 +1204,8 @@ apiApp.post('/api/academics/chapters', requireAuth, requireRole('superadmin', 'o
 
 apiApp.post('/api/academics/batches', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
-  const { institute_id, course_id, name, schedule_summary, capacity } = req.body;
+  await ensureSyllabusSchema(pool);
+  const { institute_id, course_id, name, stream, schedule_summary, start_date, capacity, faculty_name } = req.body;
   if (!isValidUuid(institute_id) || !isValidUuid(course_id) || !name) {
     res.status(400).json({ error: 'Valid institute, course, and batch name are required.' });
     return;
@@ -1133,14 +1216,35 @@ apiApp.post('/api/academics/batches', requireAuth, requireRole('superadmin', 'ow
   }
   const ayId = await getCurrentAcademicYearId(pool);
   const ins = await pool.query(
-    `INSERT INTO batches (institute_id, course_id, academic_year_id, name, schedule_summary, capacity)
-     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [institute_id, course_id, ayId, String(name).trim(), schedule_summary || 'Mon–Sat · Morning', Number(capacity || 60)]
+    `INSERT INTO batches (institute_id, course_id, academic_year_id, name, stream, schedule_summary, start_date, capacity, faculty_name)
+     VALUES ($1,$2,$3,$4,$5,$6,$7::date,$8,$9) RETURNING *`,
+    [
+      institute_id,
+      course_id,
+      ayId,
+      String(name).trim(),
+      stream ? String(stream).trim().toUpperCase() : null,
+      schedule_summary ? String(schedule_summary).trim() : null,
+      start_date ? String(start_date).trim() : null,
+      Number(capacity || 60),
+      faculty_name ? String(faculty_name).trim() : null,
+    ]
   );
   clearPublicSiteCache();
   await logAuditPg(pool, req.user, 'BATCH_CREATED', 'batches', ins.rows[0].id, institute_id, { name });
   res.status(201).json({ item: ins.rows[0] });
 }));
+
+registerSyllabusRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+  clearPublicSiteCache,
+  upload,
+});
 
 // ---------------------------------------------------------------------------
 // STUDENTS & ADMISSIONS (Real PostgreSQL, paginated & isolated)

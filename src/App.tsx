@@ -27,7 +27,7 @@ import {
   type SitePage,
 } from './features/sites/siteConfig';
 import { apiRequest } from './services/api';
-import type { Batch, Chapter, Course, DashboardSummary, Institute, NotificationItem, Subject } from './types/erp';
+import type { Batch, Chapter, Course, DashboardSummary, Institute, NotificationItem, Subject, SyllabusPdf } from './types/erp';
 
 function AuthenticatedWorkspace() {
   const { user, systemInfo, signOut } = useAuth();
@@ -41,6 +41,7 @@ function AuthenticatedWorkspace() {
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
+  const [syllabusPdfs, setSyllabusPdfs] = useState<SyllabusPdf[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(true);
@@ -55,7 +56,7 @@ function AuthenticatedWorkspace() {
     try {
       const [instRes, acadRes, notifRes, sumRes] = await Promise.all([
         apiRequest<{ items: Institute[] }>('/api/institutes'),
-        apiRequest<{ courses: Course[]; subjects: Subject[]; chapters: Chapter[]; batches: Batch[] }>(`/api/academics?instituteId=${selectedInstituteId}`),
+        apiRequest<{ courses: Course[]; subjects: Subject[]; chapters: Chapter[]; batches: Batch[]; syllabus_pdfs?: SyllabusPdf[] }>(`/api/academics?instituteId=${selectedInstituteId}`),
         apiRequest<{ items: NotificationItem[] }>('/api/notifications'),
         apiRequest<DashboardSummary>(`/api/dashboard/summary?instituteId=${selectedInstituteId}`),
       ]);
@@ -64,6 +65,7 @@ function AuthenticatedWorkspace() {
       setSubjects(acadRes.subjects);
       setChapters(acadRes.chapters);
       setBatches(acadRes.batches);
+      setSyllabusPdfs(acadRes.syllabus_pdfs || []);
       setNotifications(notifRes.items);
       setSummary(sumRes);
     } finally {
@@ -91,7 +93,7 @@ function AuthenticatedWorkspace() {
       case 'teachers':
         return <TeachersPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} />;
       case 'academics':
-        return <AcademicsPage role={user.role} institutes={institutes} courses={courses} subjects={subjects} chapters={chapters} batches={batches} onRefresh={loadWorkspace} onNotify={notify} />;
+        return <AcademicsPage role={user.role} institutes={institutes} courses={courses} subjects={subjects} chapters={chapters} batches={batches} syllabusPdfs={syllabusPdfs} onRefresh={loadWorkspace} onNotify={notify} />;
       case 'lms':
         return <LmsPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} courses={courses} subjects={subjects} onNotify={notify} />;
       case 'attendance':

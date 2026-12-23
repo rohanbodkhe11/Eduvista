@@ -56,6 +56,8 @@ export interface Course {
   exam_target: string;
   description: string;
   default_fee: number;
+  academic_year?: string | null;
+  syllabus_note?: string | null;
   is_active: boolean;
 }
 
@@ -65,6 +67,8 @@ export interface Subject {
   code: string;
   name: string;
   sort_order: number;
+  streams?: string[];
+  subject_group?: string | null;
 }
 
 export interface Chapter {
@@ -72,7 +76,9 @@ export interface Chapter {
   subject_id: string;
   chapter_number: number;
   name: string;
-  weightage_marks?: number;
+  class_level?: string | null;
+  section_group?: string | null;
+  weightage_marks?: number | null;
 }
 
 export interface Batch {
@@ -80,10 +86,25 @@ export interface Batch {
   institute_id: string;
   course_id: string;
   name: string;
-  academic_year: string;
-  schedule_summary: string;
+  stream?: string | null;
+  academic_year?: string | null;
+  schedule_summary?: string | null;
+  start_date?: string | null;
   capacity: number;
+  enrolled_count?: number;
+  available_seats?: number | null;
+  faculty_name?: string | null;
   is_active: boolean;
+}
+
+export interface SyllabusPdf {
+  id: string;
+  course_id: string;
+  title: string;
+  academic_year?: string | null;
+  original_filename: string;
+  size_bytes: number;
+  created_at: string;
 }
 
 export interface Teacher {

@@ -1,9 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Banknote,
+  Bell,
   CreditCard,
   Download,
   FileText,
+  Layers,
   Loader2,
+  Mail,
   MessageSquare,
   Printer,
   RotateCcw,
@@ -22,6 +26,7 @@ import {
   downloadRefundPdfFile,
   type FeeReceiptRecord,
 } from './ReceiptModal';
+import { CashRequestsPanel, FeeStructuresPanel, RemindersPanel } from './FeesUpgradePanels';
 
 interface FeesPageProps {
   role: AppRole;
@@ -64,7 +69,7 @@ function loadRazorpayCheckoutScript(): Promise<boolean> {
 
 export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: FeesPageProps) {
   const isStaff = role === 'superadmin' || role === 'owner';
-  const [tab, setTab] = useState<'accounts' | 'history' | 'settings'>(role === 'student' ? 'history' : 'accounts');
+  const [tab, setTab] = useState<'accounts' | 'history' | 'cash_requests' | 'structures' | 'reminders' | 'settings'>(role === 'student' ? 'accounts' : 'accounts');
 
   const [accounts, setAccounts] = useState<FeeAccount[]>([]);
   const [receipts, setReceipts] = useState<FeeReceiptRecord[]>([]);
@@ -244,6 +249,10 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
         modal: {
           ondismiss: () => {
             setSaving(false);
+            apiRequest('/api/fees/razorpay/cancel', {
+              method: 'POST',
+              body: JSON.stringify({ razorpay_order_id: order.order_id }),
+            }).catch(() => {});
             onNotify('Payment cancelled. No receipt was issued.');
           },
         },
@@ -418,14 +427,37 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
         >
           <FileText className="h-3.5 w-3.5" /> Payment History & Receipts ({receipts.length})
         </button>
+        <button
+          type="button"
+          onClick={() => setTab('cash_requests')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg ${tab === 'cash_requests' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs' : 'text-slate-600 dark:text-slate-300'}`}
+        >
+          <Banknote className="h-3.5 w-3.5" /> Cash Requests
+        </button>
         {isStaff && (
-          <button
-            type="button"
-            onClick={() => setTab('settings')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg ${tab === 'settings' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs' : 'text-slate-600 dark:text-slate-300'}`}
-          >
-            <Settings2 className="h-3.5 w-3.5" /> Receipt Prefixes
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() => setTab('structures')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg ${tab === 'structures' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs' : 'text-slate-600 dark:text-slate-300'}`}
+            >
+              <Layers className="h-3.5 w-3.5" /> Fee Structures
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('reminders')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg ${tab === 'reminders' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs' : 'text-slate-600 dark:text-slate-300'}`}
+            >
+              <Bell className="h-3.5 w-3.5" /> Reminders
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('settings')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg ${tab === 'settings' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs' : 'text-slate-600 dark:text-slate-300'}`}
+            >
+              <Settings2 className="h-3.5 w-3.5" /> Receipt Prefixes
+            </button>
+          </>
         )}
       </div>
 
@@ -478,14 +510,33 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
                               </button>
                             )}
                             {isStaff && stu && acc.balance_due > 0 && (
-                              <a
-                                href={buildWhatsAppLink(stu.guardian.phone, `Fee reminder for ${stu.full_name} at ${instName(acc.institute_id)}: Pending balance ${formatINR(acc.balance_due)}.`)}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
-                              >
-                                <MessageSquare className="h-3.5 w-3.5" /> Remind
-                              </a>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    try {
+                                      const r = await apiRequest<{ ok: boolean; email_result?: { status: string; error?: string | null } }>(
+                                        '/api/fees/reminders/send-manual',
+                                        { method: 'POST', body: JSON.stringify({ fee_account_id: acc.id }) }
+                                      );
+                                      onNotify(r.ok ? 'Fee reminder email sent.' : `Email not sent (${r.email_result?.status}): ${r.email_result?.error || ''}`);
+                                    } catch (err) {
+                                      onNotify(err instanceof Error ? err.message : 'Email reminder failed.');
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-violet-600 hover:underline"
+                                >
+                                  <Mail className="h-3.5 w-3.5" /> Email
+                                </button>
+                                <a
+                                  href={buildWhatsAppLink(stu.guardian.phone, `Fee reminder for ${stu.full_name} at ${instName(acc.institute_id)}: Pending balance ${formatINR(acc.balance_due)}.`)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
+                                >
+                                  <MessageSquare className="h-3.5 w-3.5" /> Remind
+                                </a>
+                              </>
                             )}
                           </td>
                         </tr>
@@ -599,6 +650,27 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
             </div>
           )}
         </div>
+      )}
+
+      {/* TAB 2b: CASH PAYMENT REQUESTS */}
+      {tab === 'cash_requests' && (
+        <CashRequestsPanel
+          role={role}
+          accounts={accounts}
+          selectedInstituteId={selectedInstituteId}
+          onNotify={onNotify}
+          onConfirmed={load}
+        />
+      )}
+
+      {/* TAB 2c: FEE STRUCTURES */}
+      {tab === 'structures' && isStaff && (
+        <FeeStructuresPanel institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={onNotify} />
+      )}
+
+      {/* TAB 2d: AUTOMATED FEE REMINDERS */}
+      {tab === 'reminders' && isStaff && (
+        <RemindersPanel institutes={institutes} onNotify={onNotify} />
       )}
 
       {/* TAB 3: INSTITUTE RECEIPT PREFIX SETTINGS */}

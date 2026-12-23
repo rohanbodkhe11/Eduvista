@@ -23,6 +23,9 @@ import { ensureStaffPayrollSchema, registerPayrollRoutes } from './payroll-route
 import { ensureQuizEngineSchema } from './quiz-schema.js';
 import { ensureSyllabusSchema, syncOfficialSyllabi } from './syllabus-seed.js';
 import { registerSyllabusRoutes } from './syllabus-routes.js';
+import { ensureUpgradeSchema } from './upgrade-schema.js';
+import { registerProvisioningRoutes } from './provisioning-routes.js';
+import { registerFeeUpgradeRoutes } from './fee-upgrade-routes.js';
 import {
   ALLOWED_MATERIAL_MIMES,
   deleteFromSupabaseStorage,
@@ -249,10 +252,14 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
 
     const pool = requirePool();
 
+    // Ensure additive upgrade columns exist gracefully before reading account_status
+    await ensureUpgradeSchema(pool).catch(() => {});
+
     // 1. Check custom hashed PostgreSQL session token
     const tHash = hashToken(token);
     const sessRes = await pool.query(
       `SELECT a.id, a.email, a.full_name, a.phone, a.role, a.status,
+              coalesce(a.account_status, a.status::text) AS account_status,
               a.institute_ids, a.teacher_id, a.student_id, a.last_login_at, s.expires_at
        FROM app_sessions s
        JOIN app_accounts a ON a.id = s.account_id
@@ -266,6 +273,12 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
         await pool.query('DELETE FROM app_sessions WHERE token_hash = $1', [tHash]);
         if (viaCookie) clearSessionCookie(req, res);
         res.status(401).json({ error: 'Session expired. Please sign in again.' });
+        return;
+      }
+      if (row.account_status === 'revoked') {
+        await pool.query('DELETE FROM app_sessions WHERE account_id = $1', [row.id]).catch(() => {});
+        if (viaCookie) clearSessionCookie(req, res);
+        res.status(403).json({ error: 'Your account has been revoked by an administrator. Contact your institute office.' });
         return;
       }
       if (row.status !== 'active') {
@@ -652,13 +665,30 @@ apiApp.post('/api/auth/login', asyncHandler(async (req, res) => {
     return;
   }
   const email = parsed.data.email.toLowerCase();
+  await ensureUpgradeSchema(pool).catch(() => {});
   const accRes = await pool.query(
-    `SELECT id, email, full_name, phone, role, status, institute_ids, teacher_id, student_id, password_salt, password_hash
+    `SELECT id, email, full_name, phone, role, status,
+            coalesce(account_status, status::text) AS account_status,
+            institute_ids, teacher_id, student_id, password_salt, password_hash
      FROM app_accounts WHERE email = $1`,
     [email]
   );
   const acc = accRes.rows[0];
-  if (!acc || !verifyPassword(parsed.data.password, acc.password_salt, acc.password_hash)) {
+  if (!acc) {
+    await logAuditPg(pool, undefined, 'LOGIN_FAILED', 'auth', email, null, { email });
+    res.status(401).json({ error: 'Invalid email or password.' });
+    return;
+  }
+  if (acc.account_status === 'revoked') {
+    await logAuditPg(pool, undefined, 'LOGIN_BLOCKED_REVOKED', 'auth', acc.id, null, { email });
+    res.status(403).json({ error: 'Your account has been revoked by an administrator. Contact your institute office.' });
+    return;
+  }
+  if (acc.account_status === 'pending_activation') {
+    res.status(403).json({ error: 'Your account is pending activation. Please click the activation link in your welcome email or ask your administrator to resend the invitation.' });
+    return;
+  }
+  if (!verifyPassword(parsed.data.password, acc.password_salt, acc.password_hash)) {
     await logAuditPg(pool, undefined, 'LOGIN_FAILED', 'auth', email, null, { email });
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
@@ -720,12 +750,7 @@ apiApp.get('/api/auth/me', requireAuth, asyncHandler(async (req, res) => {
   res.json({ user: req.user });
 }));
 
-apiApp.post('/api/auth/forgot-password', (_req, res) => {
-  res.json({
-    ok: true,
-    message: 'If an account matches that email, password reset instructions will be dispatched through your configured authentication email provider.',
-  });
-});
+// Forgot password handled by registerProvisioningRoutes (checks revoked status & sends via Resend)
 
 // ---------------------------------------------------------------------------
 // DASHBOARD SUMMARY (100% real SQL aggregations — strictly scoped)
@@ -1246,6 +1271,26 @@ registerSyllabusRoutes(apiApp, {
   upload,
 });
 
+registerProvisioningRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+  getCurrentAcademicYearId,
+});
+
+registerFeeUpgradeRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+  getCurrentAcademicYearId,
+});
+
 // ---------------------------------------------------------------------------
 // STUDENTS & ADMISSIONS (Real PostgreSQL, paginated & isolated)
 // ---------------------------------------------------------------------------
@@ -1303,19 +1348,25 @@ apiApp.get('/api/students', requireAuth, asyncHandler(async (req, res) => {
     params
   );
 
+  await ensureUpgradeSchema(pool).catch(() => {});
   params.push(limit, offset);
   const rowsRes = await pool.query(
-    `SELECT s.id, s.institute_id, s.admission_number, s.full_name, s.date_of_birth, s.gender,
+    `SELECT s.id, s.institute_id, s.admission_number, s.student_code, s.full_name, s.date_of_birth, s.gender,
             coalesce(s.phone, '') AS phone, s.email, s.address, s.target_exam, s.status, s.created_at,
+            s.class_standard, s.roll_number, s.exam_preferences, s.custom_exam_preferences,
+            s.subject_preferences, s.account_status, s.previous_school, s.previous_academic_details,
+            s.admission_remarks,
             e.course_id, e.batch_id,
             coalesce(g.full_name, '') AS guardian_name,
             coalesce(g.relationship, 'Guardian') AS guardian_relationship,
             coalesce(g.phone, '') AS guardian_phone,
-            coalesce(a.admission_date, s.created_at::date) AS admission_date
+            coalesce(a.admission_date, s.created_at::date) AS admission_date,
+            acc.id AS account_id
      FROM students s
      LEFT JOIN LATERAL (SELECT * FROM enrollments WHERE student_id = s.id ORDER BY enrolled_at DESC LIMIT 1) e ON true
      LEFT JOIN LATERAL (SELECT * FROM guardians WHERE student_id = s.id AND is_primary = true LIMIT 1) g ON true
      LEFT JOIN LATERAL (SELECT * FROM admissions WHERE student_id = s.id ORDER BY admission_date DESC LIMIT 1) a ON true
+     LEFT JOIN LATERAL (SELECT id FROM app_accounts WHERE student_id = s.id LIMIT 1) acc ON true
      ${where}
      ORDER BY s.created_at DESC
      LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -1326,6 +1377,17 @@ apiApp.get('/api/students', requireAuth, asyncHandler(async (req, res) => {
     id: r.id,
     institute_id: r.institute_id,
     admission_number: r.admission_number,
+    student_code: r.student_code || null,
+    account_id: r.account_id || null,
+    account_status: r.account_status || 'pending_activation',
+    class_standard: r.class_standard || null,
+    roll_number: r.roll_number || null,
+    exam_preferences: Array.isArray(r.exam_preferences) ? r.exam_preferences : [],
+    custom_exam_preferences: Array.isArray(r.custom_exam_preferences) ? r.custom_exam_preferences : [],
+    subject_preferences: Array.isArray(r.subject_preferences) ? r.subject_preferences : [],
+    previous_school: r.previous_school || null,
+    previous_academic_details: r.previous_academic_details || null,
+    admission_remarks: r.admission_remarks || null,
     full_name: r.full_name,
     date_of_birth: r.date_of_birth,
     gender: r.gender,
@@ -1503,19 +1565,30 @@ apiApp.get('/api/teachers', requireAuth, requireRole('superadmin', 'owner', 'tea
       return;
     }
   }
+  await ensureUpgradeSchema(pool).catch(() => {});
   const rows = await pool.query(
     `SELECT t.*,
             coalesce((SELECT array_agg(distinct ta.institute_id) FROM teacher_assignments ta WHERE ta.teacher_id = t.id AND ta.is_active = true), '{}') AS institute_ids,
-            coalesce((SELECT array_agg(distinct tba.batch_id) FROM teacher_batch_assignments tba WHERE tba.teacher_id = t.id), '{}') AS batch_ids
+            coalesce((SELECT array_agg(distinct tba.batch_id) FROM teacher_batch_assignments tba WHERE tba.teacher_id = t.id), '{}') AS batch_ids,
+            (SELECT id FROM app_accounts WHERE teacher_id = t.id LIMIT 1) AS account_id
      FROM teachers t
      ORDER BY t.full_name`
   );
   let items = rows.rows.map((r) => ({
     id: r.id,
+    account_id: r.account_id || null,
+    account_status: r.account_status || 'pending_activation',
     employee_code: r.employee_code,
     full_name: r.full_name,
     email: r.email,
     phone: r.phone || '',
+    designation: r.designation || '',
+    department: r.department || '',
+    employment_type: r.employment_type || '',
+    joining_date: r.joining_date || null,
+    date_of_birth: r.date_of_birth || null,
+    address: r.address || '',
+    assigned_classes: Array.isArray(r.assigned_classes) ? r.assigned_classes : [],
     qualification: r.qualification || '',
     specialization: r.specialization || '',
     experience_years: Number(r.experience_years || 0),

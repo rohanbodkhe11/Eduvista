@@ -110,10 +110,19 @@ export interface SyllabusPdf {
 export interface Teacher {
   id: string;
   user_id?: string | null;
+  account_id?: string | null;
+  account_status?: string;
   employee_code: string;
   full_name: string;
   email: string;
   phone: string;
+  date_of_birth?: string | null;
+  address?: string;
+  designation?: string;
+  department?: string;
+  joining_date?: string | null;
+  employment_type?: string;
+  assigned_classes?: string[];
   qualification: string;
   specialization: string;
   experience_years: number;
@@ -136,8 +145,18 @@ export interface Guardian {
 export interface Student {
   id: string;
   user_id?: string | null;
+  account_id?: string | null;
+  account_status?: string;
+  student_code?: string | null;
   institute_id: string;
   admission_number: string;
+  class_standard?: string | null;
+  roll_number?: string | null;
+  exam_preferences?: string[];
+  custom_exam_preferences?: string[];
+  subject_preferences?: string[];
+  previous_academic_details?: string | null;
+  admission_remarks?: string | null;
   full_name: string;
   date_of_birth?: string;
   gender?: 'male' | 'female' | 'other';

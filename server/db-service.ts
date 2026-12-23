@@ -91,6 +91,18 @@ export async function resolveSupabaseJwtUser(pool: Pool, jwt: string): Promise<A
       throw err;
     }
 
+    const userEmail = (prof?.email || data.user.email || '').toLowerCase();
+    if (userEmail) {
+      const accCheck = await pool
+        .query(`SELECT account_status, status FROM public.app_accounts WHERE email = $1 OR supabase_auth_id = $2 LIMIT 1`, [userEmail, uid])
+        .catch(() => ({ rows: [] }));
+      if (accCheck.rows[0]?.account_status === 'revoked') {
+        const err = new Error('This account has been revoked by an administrator. Access is blocked.');
+        (err as Error & { status?: number }).status = 403;
+        throw err;
+      }
+    }
+
     const role = (roleRes.rows[0]?.role as AppRole | undefined) || 'student';
     const instituteIds = memRes.rows.map((r) => String(r.institute_id));
 

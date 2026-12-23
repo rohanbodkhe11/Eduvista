@@ -24,8 +24,9 @@ import { EduVistaLogo } from '../../components/brand/EduVistaBrand';
 import { EDUVISTA_BRAND } from '../../brand/tokens';
 
 import { INSTITUTE_SITE_CONFIGS, INSTITUTE_SLUGS, type InstituteSlug } from '../sites/siteConfig';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 
-type AuthView = 'login' | 'forgot' | 'bootstrap';
+type AuthView = 'login' | 'forgot' | 'bootstrap' | 'activate';
 
 const LOGIN_VISUAL = '/src/assets/images/academy_login_visual_1797870077479.jpg';
 
@@ -43,12 +44,33 @@ export function LoginPage({ onOpenInstituteSite }: { onOpenInstituteSite?: (slug
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [actionToken, setActionToken] = useState<string | null>(null);
+  const [tokenMode, setTokenMode] = useState<'activate' | 'reset'>('activate');
   const [rememberMe, setRememberMe] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const act = params.get('activate');
+    const rst = params.get('reset-token');
+    if (act) {
+      setActionToken(act);
+      setTokenMode('activate');
+      setView('activate');
+      setViewTouched(true);
+    } else if (rst) {
+      setActionToken(rst);
+      setTokenMode('reset');
+      setView('activate');
+      setViewTouched(true);
+    }
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,13 +124,58 @@ export function LoginPage({ onOpenInstituteSite }: { onOpenInstituteSite?: (slug
     }
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ message: string }>('/api/auth/forgot-password', {
+      // Check revoked status server-side first
+      await apiRequest('/api/auth/check-recovery-eligibility', {
         method: 'POST',
         body: JSON.stringify({ email: email.trim() }),
       });
-      setInfoMessage(res.message);
+      const res = await apiRequest<{ message: string; delivery_status?: string }>('/api/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim() }),
+      });
+      if (isSupabaseConfigured && supabase && res.delivery_status === 'not_configured') {
+        const { error: sbErr } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+          redirectTo: `${window.location.origin}/`,
+        });
+        if (sbErr) throw new Error(sbErr.message);
+        setInfoMessage('Password reset link requested via Supabase Auth. Check your inbox (and note any free-tier email restrictions).');
+      } else {
+        setInfoMessage(res.message);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not request password reset.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleActivatePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting || !actionToken) return;
+    setError(null);
+    setInfoMessage(null);
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Passwords do not match. Please re-enter carefully.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/auth/activate', {
+        method: 'POST',
+        body: JSON.stringify({ token: actionToken, password }),
+      });
+      setInfoMessage(res.message);
+      setPassword('');
+      setConfirmPassword('');
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', '/');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not activate or reset your password.');
     } finally {
       setSubmitting(false);
     }
@@ -419,6 +486,96 @@ export function LoginPage({ onOpenInstituteSite }: { onOpenInstituteSite?: (slug
                 >
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
                   <span>Send Reset Instructions</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => { setError(null); setInfoMessage(null); setViewTouched(true); setView('login'); }}
+                  className="flex w-full items-center justify-center gap-1.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white transition"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Back to sign in
+                </button>
+              </motion.form>
+            ) : view === 'activate' ? (
+              <motion.form
+                key="activate"
+                onSubmit={handleActivatePassword}
+                initial={{ opacity: 0, x: 12 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: -12 }}
+                transition={{ duration: 0.25 }}
+                className="space-y-4"
+              >
+                <div>
+                  <h2 className="font-display text-2xl font-bold text-white">
+                    {tokenMode === 'reset' ? 'Set new password' : 'Activate your account'}
+                  </h2>
+                  <p className="mt-1.5 text-sm text-slate-300">
+                    Choose a strong password (minimum 8 characters) to access your EduVista portal.
+                  </p>
+                </div>
+
+                {error && (
+                  <div className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{error}</span>
+                  </div>
+                )}
+                {infoMessage && (
+                  <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-200">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{infoMessage}</span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">New password</label>
+                  <div className="relative group">
+                    <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      minLength={8}
+                      placeholder="Minimum 8 characters"
+                      required
+                      className="w-full rounded-lg border border-white/15 bg-[#0B1228]/70 pl-10 pr-10 py-2.5 text-sm text-white placeholder-slate-500 outline-none transition focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/35"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">Confirm password</label>
+                  <div className="relative group">
+                    <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      minLength={8}
+                      placeholder="Re-enter password"
+                      required
+                      className="w-full rounded-lg border border-white/15 bg-[#0B1228]/70 pl-10 pr-3.5 py-2.5 text-sm text-white placeholder-slate-500 outline-none transition focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/35"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting || Boolean(infoMessage)}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2.5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-60"
+                >
+                  {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                  <span>{tokenMode === 'reset' ? 'Save New Password' : 'Activate Account'}</span>
                 </button>
 
                 <button

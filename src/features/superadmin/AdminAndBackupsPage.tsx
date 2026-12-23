@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Plus, X, HardDrive, ShieldCheck } from 'lucide-react';
+import { Download, Plus, X, HardDrive, ShieldCheck, Mail } from 'lucide-react';
 import type { AuditLog, AuthUser, BackupJob, Institute, PlatformSettings } from '../../types/erp';
 import { apiRequest } from '../../services/api';
-import { downloadJson, formatBytes, formatDate, roleLabel } from '../../utils/format';
+import { downloadJson, formatBytes, formatDate } from '../../utils/format';
+import { AccountLifecyclePanel, EmailSettingsPanel } from './EmailAndAccountsPanel';
 
 interface AdminOverviewData {
   users: AuthUser[];
@@ -35,6 +36,7 @@ export function AdminAndBackupsPage({
   const [uEmail, setUEmail] = useState('');
   const [uPass, setUPass] = useState('');
   const [uRole, setURole] = useState<'owner' | 'teacher' | 'student' | 'superadmin'>('owner');
+  const [adminTab, setAdminTab] = useState<'accounts' | 'email' | 'audit'>('accounts');
 
   const load = async () => {
     const res = await apiRequest<AdminOverviewData>('/api/admin/overview');
@@ -179,54 +181,41 @@ export function AdminAndBackupsPage({
         </button>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
-          <ShieldCheck className="h-4 w-4 text-blue-600" />
-          <h2 className="font-display text-base font-semibold">Registered Accounts ({data.users.length})</h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs font-medium text-slate-500 border-b border-slate-200 dark:border-slate-800">
-              <tr>
-                <th className="px-5 py-3">Name</th>
-                <th className="px-5 py-3">Email</th>
-                <th className="px-5 py-3">Role</th>
-                <th className="px-5 py-3">Status</th>
-                <th className="px-5 py-3 text-right">Institutes</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {data.users.map((u) => (
-                <tr key={u.id}>
-                  <td className="px-5 py-3 font-medium">{u.full_name}</td>
-                  <td className="px-5 py-3 font-mono text-xs text-slate-500">{u.email}</td>
-                  <td className="px-5 py-3 text-xs font-semibold text-blue-600 dark:text-blue-400">{roleLabel(u.role)}</td>
-                  <td className="px-5 py-3 text-xs capitalize text-emerald-600">{u.status}</td>
-                  <td className="px-5 py-3 text-right font-mono tabular-nums text-xs">{u.institute_ids.length}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+      <div className="inline-flex flex-wrap gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
+        <button type="button" onClick={() => setAdminTab('accounts')} className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg ${adminTab === 'accounts' ? 'bg-white dark:bg-slate-900 shadow-xs' : 'text-slate-600 dark:text-slate-300'}`}>
+          <ShieldCheck className="h-3.5 w-3.5" /> Accounts &amp; Access Control
+        </button>
+        <button type="button" onClick={() => setAdminTab('email')} className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg ${adminTab === 'email' ? 'bg-white dark:bg-slate-900 shadow-xs' : 'text-slate-600 dark:text-slate-300'}`}>
+          <Mail className="h-3.5 w-3.5" /> Email Settings (Resend)
+        </button>
+        <button type="button" onClick={() => setAdminTab('audit')} className={`px-3.5 py-2 text-xs font-semibold rounded-lg ${adminTab === 'audit' ? 'bg-white dark:bg-slate-900 shadow-xs' : 'text-slate-600 dark:text-slate-300'}`}>
+          Security Audit Trail
+        </button>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-          <h2 className="font-display text-base font-semibold">Security Audit Trail</h2>
-        </div>
-        <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-          {data.auditLogs.slice(0, 20).map((log) => (
-            <div key={log.id} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-              <div>
-                <span className="font-mono font-semibold text-slate-900 dark:text-white">{log.action}</span>
-                <span className="mx-2 text-slate-400">·</span>
-                <span className="text-slate-600 dark:text-slate-300">{log.actor_name} ({log.actor_role})</span>
+      {adminTab === 'accounts' && <AccountLifecyclePanel onNotify={onNotify} />}
+
+      {adminTab === 'email' && <EmailSettingsPanel onNotify={onNotify} />}
+
+      {adminTab === 'audit' && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+            <h2 className="font-display text-base font-semibold">Security Audit Trail</h2>
+          </div>
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+            {data.auditLogs.slice(0, 40).map((log) => (
+              <div key={log.id} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                <div>
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white">{log.action}</span>
+                  <span className="mx-2 text-slate-400">·</span>
+                  <span className="text-slate-600 dark:text-slate-300">{log.actor_name} ({log.actor_role})</span>
+                </div>
+                <span className="font-mono text-slate-400">{new Date(log.created_at).toLocaleString('en-IN')}</span>
               </div>
-              <span className="font-mono text-slate-400">{new Date(log.created_at).toLocaleString('en-IN')}</span>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       {showAddUser && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">

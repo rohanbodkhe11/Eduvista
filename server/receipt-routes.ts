@@ -15,6 +15,7 @@ import {
   uploadPrivateReceiptPdf,
 } from './storage.js';
 import { logAuditPg } from './db-service.js';
+import { sendPaymentConfirmationEmailIfPossible } from './fee-upgrade-routes.js';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 
 interface AuthedRequest extends Request {
@@ -666,6 +667,9 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
       });
 
       if (!result.duplicate) {
+        if (result.receipt?.id) {
+          sendPaymentConfirmationEmailIfPossible(pool, result.receipt).catch(() => {});
+        }
         await logAuditPg(pool, req.user, 'FEE_PAYMENT_RECORDED', 'fee_transactions', String(result.transaction.id), String(acc.institute_id), {
           amount: d.amount,
           method: d.payment_method,
@@ -814,18 +818,30 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
         return;
       }
 
-      // Confirm payment status directly with Razorpay REST API (must be captured!)
+      // Confirm payment status, exact amount, and currency directly with Razorpay REST API (must be captured!)
       const authHeader = Buffer.from(`${rzp.keyId}:${rzp.keySecret}`).toString('base64');
       const payRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpay_payment_id)}`, {
         headers: { Authorization: `Basic ${authHeader}` },
       });
-      const payJson = (await payRes.json()) as { status?: string; amount?: number; order_id?: string };
-      if (!payRes.ok || payJson.order_id !== razorpay_order_id || payJson.status !== 'captured') {
+      const payJson = (await payRes.json()) as { status?: string; amount?: number; currency?: string; order_id?: string };
+      const expectedPaise = Math.round(Number(orderRow.amount) * 100);
+      if (
+        !payRes.ok ||
+        payJson.order_id !== razorpay_order_id ||
+        payJson.status !== 'captured' ||
+        payJson.currency !== 'INR' ||
+        Number(payJson.amount) !== expectedPaise
+      ) {
         await pool.query(
           `UPDATE razorpay_orders SET status = 'failed', failure_reason = $1, updated_at = now() WHERE razorpay_order_id = $2 AND status = 'created'`,
-          [`Gateway status: ${payJson.status || 'unknown'}`, razorpay_order_id]
+          [
+            `Gateway verification mismatch (status: ${payJson.status || 'unknown'}, currency: ${payJson.currency || 'unknown'}, amount: ${payJson.amount ?? 'n/a'})`,
+            razorpay_order_id,
+          ]
         );
-        res.status(409).json({ error: `Payment is not captured (status: ${payJson.status || 'pending'}). No receipt issued.` });
+        res.status(409).json({
+          error: `Payment could not be confirmed (status: ${payJson.status || 'pending'}, currency/amount mismatch). No receipt issued.`,
+        });
         return;
       }
 
@@ -843,7 +859,43 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
         allowExceedIfGatewayCaptured: true,
       });
 
+      if (!result.duplicate && result.receipt?.id) {
+        sendPaymentConfirmationEmailIfPossible(pool, result.receipt).catch(() => {});
+      }
+
       res.json(result);
+    })
+  );
+
+  // 7b. Razorpay: Record Cancelled Checkout Attempt (no receipt issued)
+  apiApp.post(
+    '/api/fees/razorpay/cancel',
+    requireAuth,
+    requireRole('superadmin', 'owner', 'student'),
+    asyncHandler(async (req, res) => {
+      const orderId = String(req.body?.razorpay_order_id || '').trim();
+      if (!orderId) {
+        res.status(400).json({ error: 'Order ID is required.' });
+        return;
+      }
+      const pool = requirePool();
+      await ensureReceiptSystemSchema(pool);
+      const orderRow = (await pool.query(`SELECT student_id, institute_id FROM razorpay_orders WHERE razorpay_order_id = $1`, [orderId])).rows[0];
+      if (!orderRow) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      const user = req.user!;
+      if (user.role === 'student' && orderRow.student_id !== user.student_id) {
+        res.status(403).json({ error: 'Unauthorized order update.' });
+        return;
+      }
+      await pool.query(
+        `UPDATE razorpay_orders SET status = 'cancelled', failure_reason = 'Cancelled by user', updated_at = now()
+         WHERE razorpay_order_id = $1 AND status = 'created'`,
+        [orderId]
+      );
+      res.json({ ok: true, status: 'cancelled' });
     })
   );
 
@@ -885,10 +937,12 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
         const entity = req.body?.payload?.payment?.entity;
         const orderId = String(entity?.order_id || '');
         const paymentId = String(entity?.id || '');
+        const paidPaise = Number(entity?.amount || 0);
+        const currency = String(entity?.currency || '');
         if (orderId && paymentId) {
           const orderRow = (await pool.query(`SELECT * FROM razorpay_orders WHERE razorpay_order_id = $1`, [orderId])).rows[0];
-          if (orderRow) {
-            await issueFeePaymentAndReceipt(pool, {
+          if (orderRow && currency === 'INR' && paidPaise === Math.round(Number(orderRow.amount) * 100)) {
+            const issued = await issueFeePaymentAndReceipt(pool, {
               idempotencyKey: `rzp_${paymentId}`,
               feeAccountId: String(orderRow.fee_account_id),
               amount: Number(orderRow.amount),
@@ -901,6 +955,9 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
               collectedByName: 'Digital Payment (Razorpay)',
               allowExceedIfGatewayCaptured: true,
             });
+            if (!issued.duplicate && issued.receipt?.id) {
+              sendPaymentConfirmationEmailIfPossible(pool, issued.receipt).catch(() => {});
+            }
           }
         }
       } else if (eventType === 'payment.failed') {

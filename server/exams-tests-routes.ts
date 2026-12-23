@@ -12,7 +12,9 @@ import {
   resolveValidSubjectAndCourse,
   SUBJECT_INVALID_MSG,
   SUBJECT_REQUIRED_MSG,
+  type ColumnMeta,
 } from './quiz-schema.js';
+import { sanitizePgError } from './pg.js';
 import {
   uploadMaterialToSupabaseStorage,
   downloadFromSupabaseStorage,
@@ -116,6 +118,59 @@ async function syncQuestionDiagramCounts(pool: Pool, questionId: string): Promis
 function safeAudit(deps: ExamsTestsDeps, pool: Pool, req: Request & { user?: AuthUser }, action: string, entity: string, entityId: string | null, details?: Record<string, unknown>) {
   if (!deps.writeAudit) return Promise.resolve();
   return deps.writeAudit(pool, req, action, entity, entityId, details).catch(() => {});
+}
+
+function parseOptionalTimestamp(raw: string | null | undefined): { ok: true; value: string | null } | { ok: false } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  const trimmed = String(raw).trim();
+  if (!trimmed) return { ok: true, value: null };
+  const ms = new Date(trimmed).getTime();
+  if (!Number.isFinite(ms)) return { ok: false };
+  return { ok: true, value: trimmed };
+}
+
+function sanitizeDbDetail(detail: unknown): string | undefined {
+  if (typeof detail !== 'string' || !detail.trim()) return undefined;
+  return detail
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[redacted-db-url]')
+    .replace(/password=[^\s&;'"]+/gi, 'password=[redacted]')
+    .slice(0, 240);
+}
+
+function numericMax(meta: ColumnMeta | undefined): number | null {
+  if (!meta || meta.numericPrecision == null) return null;
+  const intDigits = meta.numericPrecision - (meta.numericScale ?? 0);
+  if (intDigits <= 0) return null;
+  return Math.pow(10, intDigits) - 1;
+}
+
+function pickDifficultyValue(enumValues: string[]): string {
+  if (enumValues.length === 0) return 'mixed';
+  for (const preferred of ['mixed', 'medium', 'moderate', 'easy', 'hard']) {
+    if (enumValues.includes(preferred)) return preferred;
+  }
+  return enumValues[0];
+}
+
+function buildGuardedInsert(
+  colMap: Record<string, ColumnMeta>,
+  entries: Array<{ col: string; value: unknown; cast?: string }>
+): { cols: string[]; placeholders: string[]; vals: unknown[] } {
+  const cols: string[] = [];
+  const placeholders: string[] = [];
+  const vals: unknown[] = [];
+  for (const entry of entries) {
+    const meta = colMap[entry.col];
+    if (!meta) continue;
+    // Omit undefined entries and let PostgreSQL apply its configured DEFAULT on NOT NULL columns instead of passing explicit NULL.
+    if (entry.value === undefined) continue;
+    if (entry.value === null && !meta.isNullable && meta.hasDefault) continue;
+    cols.push(entry.col);
+    vals.push(entry.value);
+    const safeCast = entry.cast && /^[a-z0-9_\[\]]+$/i.test(entry.cast) ? `::${entry.cast}` : '';
+    placeholders.push(`$${vals.length}${safeCast}`);
+  }
+  return { cols, placeholders, vals };
 }
 
 export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) {
@@ -496,15 +551,18 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       if (subjectId && isValidUuid(subjectId)) {
         const subjRow = await pool.query(`SELECT name FROM public.subjects WHERE id = $1 LIMIT 1`, [subjectId]);
         const resolvedName = subjRow.rows[0]?.name ? String(subjRow.rows[0].name) : null;
-        if (resolvedName) {
+        if (qCols.hasQuestionSubjectId && resolvedName) {
           params.push(subjectId);
           const idParamIdx = params.length;
           params.push(resolvedName);
           const nameParamIdx = params.length;
           conds.push(`(q.subject_id = $${idParamIdx} OR lower(COALESCE(q.subject_name, '')) = lower($${nameParamIdx}))`);
-        } else {
+        } else if (qCols.hasQuestionSubjectId) {
           params.push(subjectId);
           conds.push(`q.subject_id = $${params.length}`);
+        } else if (resolvedName) {
+          params.push(resolvedName);
+          conds.push(`lower(COALESCE(q.subject_name, '')) = lower($${params.length})`);
         }
       } else if (subjectName) {
         params.push(subjectName);
@@ -589,7 +647,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       const rowsRes = await pool.query(
         `SELECT q.id, q.question_code, q.${qCols.textCol} AS stem, q.question_type, q.difficulty, q.difficulty_label,
                 q.marks, q.negative_marks, q.explanation, q.correct_answer_text, q.correct_option_label,
-                q.exam_name, q.exam_category, q.subject_id, q.subject_name, q.standard, q.chapter_name, q.chapter_number, q.topic,
+                q.exam_name, q.exam_category, ${qCols.hasQuestionSubjectId ? 'q.subject_id,' : 'NULL::uuid AS subject_id,'} q.subject_name, q.standard, q.chapter_name, q.chapter_number, q.topic,
                 q.language, q.source_method, q.source_pdf_id, q.source_page_number, q.original_question_number,
                 q.has_diagram, q.diagram_count, q.is_flagged, q.flag_reason, q.approval_status, q.verification_status,
                 q.is_archived, q.archived_at, q.created_by_account_id, q.created_at, q.updated_at,
@@ -1516,15 +1574,36 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
 
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
-        const subjectIssue = parsed.error.issues.find((i) => i.path[0] === 'subject_id');
-        if (subjectIssue) {
+        const firstIssue = parsed.error.issues[0];
+        if (firstIssue?.path[0] === 'subject_id') {
           res.status(400).json({ error: SUBJECT_INVALID_MSG });
           return;
         }
-        res.status(400).json({ error: 'Please verify exam title, timing, and question selection.' });
+        const fieldName = firstIssue?.path?.length ? firstIssue.path.join('.') : 'form';
+        res.status(400).json({
+          error: firstIssue
+            ? `Invalid value for "${fieldName}": ${firstIssue.message}`
+            : 'Please verify exam title, timing, and question selection.',
+        });
         return;
       }
       const d = parsed.data;
+      const startParsed = parseOptionalTimestamp(d.starts_at);
+      const endParsed = parseOptionalTimestamp(d.ends_at);
+      if (!startParsed.ok || !endParsed.ok) {
+        res.status(400).json({ error: 'Invalid exam start or end date/time format. Please re-select the schedule.' });
+        return;
+      }
+      const startsAt = startParsed.value;
+      const endsAt = endParsed.value;
+      if (startsAt && endsAt) {
+        const startMs = new Date(startsAt).getTime();
+        const endMs = new Date(endsAt).getTime();
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs <= startMs) {
+          res.status(400).json({ error: 'Exam end time must be after the start time.' });
+          return;
+        }
+      }
       const targetInstIds =
         d.institute_ids.length > 0 ? d.institute_ids : (req.user!.institute_ids || []).filter(isValidUuid);
       for (const id of targetInstIds) {
@@ -1538,7 +1617,12 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       await ensureExamsTestsSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
 
-      const resolved = await resolveValidSubjectAndCourse(pool, d.subject_id, d.course_id || undefined);
+      const resolved = await resolveValidSubjectAndCourse(
+        pool,
+        d.subject_id,
+        d.course_id || undefined,
+        qCols.hasQuizCourseId && !qCols.quizCourseIdNullable
+      );
       if (resolved.ok === false) {
         res.status(resolved.status).json({ error: resolved.error });
         return;
@@ -1561,11 +1645,16 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           conds.push(`(exam_name = $${params.length} OR exam_category = $${params.length})`);
         }
         const effectiveAutoSubjName = (a.subject_name && a.subject_name !== 'all') ? a.subject_name : authoritativeSubjectName;
-        params.push(subjectId);
-        const subjIdIdx = params.length;
-        params.push(effectiveAutoSubjName);
-        const subjNameIdx = params.length;
-        conds.push(`(subject_id = $${subjIdIdx} OR lower(COALESCE(subject_name, '')) = lower($${subjNameIdx}))`);
+        if (qCols.hasQuestionSubjectId) {
+          params.push(subjectId);
+          const subjIdIdx = params.length;
+          params.push(effectiveAutoSubjName);
+          const subjNameIdx = params.length;
+          conds.push(`(subject_id = $${subjIdIdx} OR lower(COALESCE(subject_name, '')) = lower($${subjNameIdx}))`);
+        } else {
+          params.push(effectiveAutoSubjName);
+          conds.push(`lower(COALESCE(subject_name, '')) = lower($${params.length})`);
+        }
         if (a.chapter_names.length > 0) {
           params.push(a.chapter_names);
           conds.push(`chapter_name = ANY($${params.length}::text[])`);
@@ -1579,8 +1668,22 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           params
         );
         if (matchRes.rows.length === 0) {
+          const fallbackParams: unknown[] = qCols.hasQuestionSubjectId ? [subjectId, effectiveAutoSubjName] : [effectiveAutoSubjName];
+          const fallbackCond = qCols.hasQuestionSubjectId
+            ? `(subject_id = $1 OR lower(COALESCE(subject_name, '')) = lower($2))`
+            : `lower(COALESCE(subject_name, '')) = lower($1)`;
+          const anyExamRes = await pool.query(
+            `SELECT count(*)::int AS cnt FROM public.questions
+             WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false
+               AND approval_status = 'approved' AND ${fallbackCond}`,
+            fallbackParams
+          );
+          const anyCnt = Number(anyExamRes.rows[0]?.cnt || 0);
           res.status(409).json({
-            error: `No verified/approved ${authoritativeSubjectName} questions match your criteria in the Central Question Bank.`,
+            error:
+              anyCnt > 0 && a.exam_name && a.exam_name !== 'all'
+                ? `No verified ${authoritativeSubjectName} questions match exam category "${a.exam_name}" (${anyCnt} verified question(s) exist under other exam categories). Switch to Manual Pick or change Exam Category.`
+                : `No verified/approved ${authoritativeSubjectName} questions match your criteria in the Central Question Bank.`,
           });
           return;
         }
@@ -1597,7 +1700,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
 
       // Verify every referenced ID exists in Central Question Bank & is not archived
       const validQRes = await pool.query(
-        `SELECT id, marks, subject_id, subject_name FROM public.questions
+        `SELECT id, marks, ${qCols.hasQuestionSubjectId ? 'subject_id,' : 'NULL::uuid AS subject_id,'} subject_name FROM public.questions
          WHERE id = ANY($1::uuid[]) AND source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false`,
         [selectedIds]
       );
@@ -1620,152 +1723,174 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         finalOrder.reduce((sum, id) => sum + (marksMap.get(id) || d.marks_per_correct), 0) * 100
       ) / 100;
 
-      const descCol = qCols.hasQuizDescription ? 'description' : 'instructions';
+      const numericChecks: Array<[string, number | null | undefined, ColumnMeta | undefined]> = [
+        ['total marks', totalMarks, qCols.quizColumns.total_marks],
+        ['maximum marks', totalMarks, qCols.quizColumns.max_marks],
+        ['marks per correct answer', d.marks_per_correct, qCols.quizColumns.marks_per_correct],
+        ['negative marks', d.negative_marking ? d.negative_marks_per_wrong : 0, qCols.quizColumns.negative_marks_per_wrong],
+        ['passing marks', d.passing_marks, qCols.quizColumns.passing_marks],
+      ];
+      for (const [label, val, meta] of numericChecks) {
+        if (val == null) continue;
+        const maxAllowed = numericMax(meta);
+        if (maxAllowed !== null && Math.abs(val) > maxAllowed) {
+          res.status(400).json({
+            error: `Exam ${label} (${val}) exceeds the database column limit (${maxAllowed}). Reduce marks per question or question count.`,
+          });
+          return;
+        }
+      }
+
+      const safeText = (val: string | null | undefined, meta: ColumnMeta | undefined): string | null | undefined => {
+        const trimmed = typeof val === 'string' ? val.trim() : '';
+        if (trimmed) return trimmed;
+        if (meta && !meta.isNullable) {
+          return meta.hasDefault ? undefined : '';
+        }
+        return null;
+      };
+
+      const quizColMap = qCols.quizColumns;
+      const diffMeta = quizColMap.difficulty;
+      const diffCast =
+        diffMeta && diffMeta.dataType === 'USER-DEFINED' && /^[a-z0-9_]+$/i.test(diffMeta.udtName)
+          ? diffMeta.udtName
+          : undefined;
+      const negativeMarksValue = d.negative_marking ? d.negative_marks_per_wrong : 0;
+      const passingMarksValue =
+        d.passing_marks != null
+          ? d.passing_marks
+          : quizColMap.passing_marks && !quizColMap.passing_marks.isNullable
+            ? quizColMap.passing_marks.hasDefault
+              ? undefined
+              : 0
+            : null;
+
+      const quizEntries: Array<{ col: string; value: unknown; cast?: string }> = [
+        { col: 'title', value: d.title.trim() },
+        { col: 'description', value: d.description || '' },
+        { col: 'instructions', value: d.description || '' },
+        { col: 'course_id', value: resolvedCourseId },
+        { col: 'subject_id', value: subjectId },
+        { col: 'exam_category', value: d.exam_category },
+        { col: 'exam_name', value: d.exam_category },
+        { col: 'subject_name', value: authoritativeSubjectName },
+        { col: 'standard', value: safeText(d.standard, quizColMap.standard) },
+        { col: 'target_class', value: safeText(d.standard, quizColMap.target_class) },
+        { col: 'difficulty', value: pickDifficultyValue(qCols.quizDifficultyEnumValues), cast: diffCast },
+        { col: 'language', value: 'English' },
+        { col: 'mode', value: d.mode },
+        { col: 'is_timed', value: d.is_timed },
+        { col: 'duration_minutes', value: d.duration_minutes },
+        { col: 'total_questions', value: finalOrder.length },
+        { col: 'total_marks', value: totalMarks },
+        { col: 'max_marks', value: totalMarks },
+        { col: 'marks_per_correct', value: d.marks_per_correct },
+        { col: 'marks_per_question', value: d.marks_per_correct },
+        { col: 'negative_marking', value: d.negative_marking },
+        { col: 'negative_marks_per_wrong', value: negativeMarksValue },
+        { col: 'unanswered_marks', value: 0 },
+        { col: 'passing_marks', value: passingMarksValue },
+        { col: 'max_attempts', value: d.max_attempts },
+        { col: 'allow_multiple_attempts', value: d.max_attempts > 1 },
+        { col: 'randomize_questions', value: d.randomize_questions },
+        { col: 'randomize_options', value: d.randomize_options },
+        { col: 'show_answers_after_submit', value: d.mode === 'practice' ? true : d.show_answers_after_submit },
+        { col: 'show_explanations_after_submit', value: d.mode === 'practice' ? true : d.show_explanations_after_submit },
+        { col: 'show_leaderboard', value: d.show_leaderboard },
+        { col: 'anonymize_leaderboard', value: d.anonymize_leaderboard },
+        { col: 'results_release_mode', value: d.results_release_mode },
+        { col: 'starts_at', value: startsAt },
+        { col: 'ends_at', value: endsAt },
+        { col: 'status', value: d.status },
+        { col: 'uses_question_bank_refs', value: true },
+        { col: 'created_by_account_id', value: req.user!.id },
+        { col: 'is_published', value: d.status === 'published' },
+      ];
+
       const client = await pool.connect();
+      let step = 'begin';
       try {
         await client.query('BEGIN');
-        const cols: string[] = ['title', descCol];
-        const vals: unknown[] = [d.title.trim(), d.description || ''];
 
-        if (qCols.hasQuizCourseId) {
-          cols.push('course_id');
-          vals.push(resolvedCourseId);
+        step = 'insert_quiz';
+        const quizInsert = buildGuardedInsert(quizColMap, quizEntries);
+        if (quizInsert.cols.length === 0) {
+          throw new Error('Table "quizzes" columns could not be inspected.');
         }
-        if (qCols.hasQuizSubjectId) {
-          cols.push('subject_id');
-          vals.push(subjectId);
-        }
-        cols.push('exam_category');
-        vals.push(d.exam_category);
-        if (qCols.hasQuizExamName) {
-          cols.push('exam_name');
-          vals.push(d.exam_category);
-        }
-        if (qCols.hasQuizSubjectName) {
-          cols.push('subject_name');
-          vals.push(authoritativeSubjectName);
-        }
-        if (qCols.hasQuizStandard) {
-          cols.push('standard');
-          vals.push(d.standard || null);
-        }
-        if (qCols.hasQuizTargetClass) {
-          cols.push('target_class');
-          vals.push(d.standard || null);
-        }
-        cols.push('mode', 'is_timed', 'duration_minutes');
-        vals.push(d.mode, d.is_timed, d.duration_minutes);
-        if (qCols.hasQuizTotalQuestions) {
-          cols.push('total_questions');
-          vals.push(finalOrder.length);
-        }
-        if (qCols.hasQuizTotalMarks) {
-          cols.push('total_marks');
-          vals.push(totalMarks);
-        }
-        if (qCols.hasQuizMaxMarks) {
-          cols.push('max_marks');
-          vals.push(totalMarks);
-        }
-        if (qCols.hasQuizMarksPerCorrect) {
-          cols.push('marks_per_correct');
-          vals.push(d.marks_per_correct);
-        }
-        if (qCols.hasQuizMarksPerQuestion) {
-          cols.push('marks_per_question');
-          vals.push(d.marks_per_correct);
-        }
-        cols.push('negative_marking', 'negative_marks_per_wrong');
-        vals.push(d.negative_marking, d.negative_marking ? d.negative_marks_per_wrong : 0);
-        if (qCols.hasQuizPassingMarks) {
-          cols.push('passing_marks');
-          vals.push(d.passing_marks ?? null);
-        }
-        cols.push(
-          'max_attempts',
-          'randomize_questions',
-          'randomize_options',
-          'show_answers_after_submit',
-          'show_explanations_after_submit',
-          'show_leaderboard',
-          'anonymize_leaderboard',
-          'results_release_mode',
-          'starts_at',
-          'ends_at',
-          'status',
-          'uses_question_bank_refs',
-          'created_by_account_id'
+        const qzIns = await client.query(
+          `INSERT INTO public.quizzes (${quizInsert.cols.join(',')}) VALUES (${quizInsert.placeholders.join(',')}) RETURNING id`,
+          quizInsert.vals
         );
-        vals.push(
-          d.max_attempts,
-          d.randomize_questions,
-          d.randomize_options,
-          d.mode === 'practice' ? true : d.show_answers_after_submit,
-          d.mode === 'practice' ? true : d.show_explanations_after_submit,
-          d.show_leaderboard,
-          d.anonymize_leaderboard,
-          d.results_release_mode,
-          d.starts_at || null,
-          d.ends_at || null,
-          d.status,
-          true,
-          req.user!.id
-        );
-        if (qCols.hasQuizIsPublished) {
-          cols.push('is_published');
-          vals.push(d.status === 'published');
-        }
-        const ph = vals.map((_, i) => `$${i + 1}`).join(',');
-        const qzIns = await client.query(`INSERT INTO public.quizzes (${cols.join(',')}) VALUES (${ph}) RETURNING id`, vals);
         const examId = String(qzIns.rows[0].id);
 
         // Link Question Bank IDs via exam_questions — ZERO duplication of master question rows!
+        step = 'insert_exam_questions';
+        const eqColMap = qCols.examQuestionColumns;
         for (let i = 0; i < finalOrder.length; i++) {
-          await client.query(
-            `INSERT INTO public.exam_questions (exam_id, question_id, question_order, marks_override, negative_marks_override)
-             VALUES ($1,$2,$3,$4,$5)
-             ON CONFLICT (exam_id, question_id) DO NOTHING`,
-            [
-              examId,
-              finalOrder[i],
-              i + 1,
-              d.marks_per_correct,
-              d.negative_marking ? d.negative_marks_per_wrong : 0,
-            ]
-          );
-        }
-
-        // Separate exam assignment layer
-        for (const instId of targetInstIds) {
-          await client.query(
-            `INSERT INTO public.quiz_institutes (quiz_id, institute_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-            [examId, instId]
-          );
-          if (d.batch_ids.length > 0) {
-            for (const bId of d.batch_ids) {
-              await client.query(
-                `INSERT INTO public.quiz_assignments (quiz_id, institute_id, course_id, batch_id, target_class, class_standard, student_ids, available_from, deadline_at, assigned_by_account_id)
-                 VALUES ($1,$2,$3,$4,$5,$5,$6::uuid[],$7,$8,$9)
-                 ON CONFLICT DO NOTHING`,
-                [
-                  examId, instId, resolvedCourseId, bId, d.standard || null,
-                  d.student_ids, d.starts_at || null, d.ends_at || null, req.user!.id,
-                ]
-              );
-            }
+          const eqInsert = buildGuardedInsert(eqColMap, [
+            { col: 'exam_id', value: examId },
+            { col: 'question_id', value: finalOrder[i] },
+            { col: 'question_order', value: i + 1 },
+            { col: 'marks_override', value: d.marks_per_correct },
+            { col: 'negative_marks_override', value: negativeMarksValue },
+          ]);
+          if (eqInsert.cols.length === 0) {
+            await client.query(
+              `INSERT INTO public.exam_questions (exam_id, question_id, question_order, marks_override, negative_marks_override)
+               VALUES ($1,$2,$3,$4,$5)
+               ON CONFLICT (exam_id, question_id) DO NOTHING`,
+              [examId, finalOrder[i], i + 1, d.marks_per_correct, negativeMarksValue]
+            );
           } else {
             await client.query(
-              `INSERT INTO public.quiz_assignments (quiz_id, institute_id, course_id, target_class, class_standard, student_ids, available_from, deadline_at, assigned_by_account_id)
-               VALUES ($1,$2,$3,$4,$4,$5::uuid[],$6,$7,$8)
-               ON CONFLICT DO NOTHING`,
-              [
-                examId, instId, resolvedCourseId, d.standard || null,
-                d.student_ids, d.starts_at || null, d.ends_at || null, req.user!.id,
-              ]
+              `INSERT INTO public.exam_questions (${eqInsert.cols.join(',')})
+               VALUES (${eqInsert.placeholders.join(',')})
+               ON CONFLICT (exam_id, question_id) DO NOTHING`,
+              eqInsert.vals
             );
           }
         }
 
+        // Separate exam assignment layer
+        const qaColMap = qCols.quizAssignmentColumns;
+        for (const instId of targetInstIds) {
+          step = 'insert_quiz_institutes';
+          await client.query(
+            `INSERT INTO public.quiz_institutes (quiz_id, institute_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
+            [examId, instId]
+          );
+
+          step = 'insert_quiz_assignments';
+          const batchTargets: Array<string | null> = d.batch_ids.length > 0 ? d.batch_ids : [null];
+          for (const bId of batchTargets) {
+            const qaEntries: Array<{ col: string; value: unknown; cast?: string }> = [
+              { col: 'quiz_id', value: examId },
+              { col: 'institute_id', value: instId },
+              { col: 'course_id', value: resolvedCourseId },
+              { col: 'target_class', value: safeText(d.standard, qaColMap.target_class) },
+              { col: 'class_standard', value: safeText(d.standard, qaColMap.class_standard) },
+              { col: 'student_ids', value: d.student_ids, cast: 'uuid[]' },
+              { col: 'available_from', value: startsAt },
+              { col: 'deadline_at', value: endsAt },
+              { col: 'assigned_by_account_id', value: req.user!.id },
+            ];
+            if (bId) {
+              qaEntries.push({ col: 'batch_id', value: bId });
+            }
+            const qaInsert = buildGuardedInsert(qaColMap, qaEntries);
+            if (qaInsert.cols.length > 0) {
+              await client.query(
+                `INSERT INTO public.quiz_assignments (${qaInsert.cols.join(',')})
+                 VALUES (${qaInsert.placeholders.join(',')})
+                 ON CONFLICT DO NOTHING`,
+                qaInsert.vals
+              );
+            }
+          }
+        }
+
+        step = 'commit';
         await client.query('COMMIT');
         await safeAudit(deps, pool, req, 'exam_created', 'quizzes', examId, {
           title: d.title.trim(),
@@ -1789,16 +1914,27 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         });
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
-        const pgErr = err as { code?: string; column?: string; constraint?: string; message?: string };
-        console.error('[EduVista Exams] Failed to create exam:', {
-          code: pgErr?.code,
-          column: pgErr?.column,
-          constraint: pgErr?.constraint,
-          message: pgErr?.message,
-        });
+        const pgErr = err as { code?: string; table?: string; column?: string; constraint?: string; detail?: string; message?: string };
+        console.error(
+          '[EduVista Exams] Failed to create exam:',
+          JSON.stringify({
+            step,
+            code: pgErr?.code,
+            table: pgErr?.table,
+            column: pgErr?.column,
+            constraint: pgErr?.constraint,
+            detail: sanitizeDbDetail(pgErr?.detail),
+            message: sanitizePgError(err),
+          })
+        );
         const mapped = mapQuizPgError(err);
         if (mapped) {
-          res.status(mapped.status).json({ error: mapped.error });
+          const codePart = pgErr?.code && /^[A-Z0-9]+$/i.test(pgErr.code) ? `, code ${pgErr.code}` : '';
+          res.status(mapped.status).json({ error: `${mapped.error} (step: ${step}${codePart})` });
+          return;
+        }
+        if (pgErr?.code && /^[A-Z0-9]+$/i.test(pgErr.code)) {
+          res.status(500).json({ error: `Unable to save examination at step "${step}" (database code ${pgErr.code}).` });
           return;
         }
         throw err;
@@ -2033,18 +2169,28 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       }
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
+      const qCols = await getQuizSchemaInfo(pool);
       await pool.query(
         `INSERT INTO public.quiz_institutes (quiz_id, institute_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
         [req.params.examId, d.institute_id]
       );
+      const qaColMap = qCols.quizAssignmentColumns;
+      const qaInsert = buildGuardedInsert(qaColMap, [
+        { col: 'quiz_id', value: req.params.examId },
+        { col: 'institute_id', value: d.institute_id },
+        { col: 'course_id', value: d.course_id || null },
+        { col: 'batch_id', value: d.batch_id || null },
+        { col: 'target_class', value: d.class_standard || (qaColMap.target_class && !qaColMap.target_class.isNullable && !qaColMap.target_class.hasDefault ? '' : null) },
+        { col: 'class_standard', value: d.class_standard || (qaColMap.class_standard && !qaColMap.class_standard.isNullable && !qaColMap.class_standard.hasDefault ? '' : null) },
+        { col: 'available_from', value: d.available_from || null },
+        { col: 'deadline_at', value: d.deadline_at || null },
+        { col: 'assigned_by_account_id', value: req.user!.id },
+      ]);
       const ins = await pool.query(
-        `INSERT INTO public.quiz_assignments (quiz_id, institute_id, course_id, batch_id, target_class, class_standard, available_from, deadline_at, assigned_by_account_id)
-         VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8)
+        `INSERT INTO public.quiz_assignments (${qaInsert.cols.join(',')})
+         VALUES (${qaInsert.placeholders.join(',')})
          RETURNING *`,
-        [
-          req.params.examId, d.institute_id, d.course_id || null, d.batch_id || null,
-          d.class_standard || null, d.available_from || null, d.deadline_at || null, req.user!.id,
-        ]
+        qaInsert.vals
       );
       await safeAudit(deps, pool, req, 'exam_assigned', 'quiz_assignments', ins.rows[0]?.id || null, {
         exam_id: req.params.examId,

@@ -1,5 +1,14 @@
 import type { Pool } from 'pg';
 
+export interface ColumnMeta {
+  isNullable: boolean;
+  hasDefault: boolean;
+  dataType: string;
+  udtName: string;
+  numericPrecision: number | null;
+  numericScale: number | null;
+}
+
 export interface QuestionSchemaInfo {
   textCol: 'question_text' | 'stem';
   orderCol: 'option_order' | 'sort_order';
@@ -19,7 +28,16 @@ export interface QuestionSchemaInfo {
   hasQuizExamName: boolean;
   hasQuizStandard: boolean;
   hasQuizTargetClass: boolean;
+  hasQuizUsesRefs: boolean;
+  hasQuizCreatedByAccountId: boolean;
+  quizCourseIdNullable: boolean;
+  quizColumns: Record<string, ColumnMeta>;
+  quizAssignmentColumns: Record<string, ColumnMeta>;
+  examQuestionColumns: Record<string, ColumnMeta>;
+  quizInstituteColumns: Record<string, ColumnMeta>;
+  quizDifficultyEnumValues: string[];
   hasQuestionNumber: boolean;
+  hasQuestionSubjectId: boolean;
   hasQuestionNegativeMarks: boolean;
   hasQuestionIsPublished: boolean;
 }
@@ -33,7 +51,7 @@ export interface ResolvedSubjectCourse {
   ok: true;
   subjectId: string;
   subjectName: string;
-  courseId: string;
+  courseId: string | null;
 }
 
 export interface ResolvedSubjectCourseError {
@@ -45,7 +63,8 @@ export interface ResolvedSubjectCourseError {
 export async function resolveValidSubjectAndCourse(
   pool: Pool,
   rawSubjectId: unknown,
-  rawCourseId?: unknown
+  rawCourseId?: unknown,
+  requireCourse = true
 ): Promise<ResolvedSubjectCourse | ResolvedSubjectCourseError> {
   const subjectIdStr = typeof rawSubjectId === 'string' ? rawSubjectId.trim() : '';
   if (!subjectIdStr) {
@@ -68,7 +87,7 @@ export async function resolveValidSubjectAndCourse(
   }
 
   const courseIdStr = typeof rawCourseId === 'string' ? rawCourseId.trim() : '';
-  let resolvedCourseId = subject.course_id ? String(subject.course_id) : '';
+  let resolvedCourseId: string | null = subject.course_id ? String(subject.course_id) : null;
   if (courseIdStr) {
     if (!UUID_REGEX.test(courseIdStr)) {
       return { ok: false, status: 400, error: 'Selected course is invalid. Please select a valid course.' };
@@ -80,8 +99,8 @@ export async function resolveValidSubjectAndCourse(
     resolvedCourseId = String(cRes.rows[0].id);
   }
 
-  if (!resolvedCourseId) {
-    return { ok: false, status: 400, error: SUBJECT_INVALID_MSG };
+  if (!resolvedCourseId && requireCourse) {
+    return { ok: false, status: 400, error: 'Please select a course for this subject before creating the examination.' };
   }
 
   return {
@@ -93,25 +112,35 @@ export async function resolveValidSubjectAndCourse(
 }
 
 export function mapQuizPgError(err: unknown): { status: number; error: string } | null {
-  const e = err as { code?: string; column?: string; constraint?: string; message?: string };
+  const e = err as { code?: string; column?: string; constraint?: string; table?: string; message?: string };
   const code = e?.code;
   if (!code) return null;
+  const col = typeof e.column === 'string' && /^[a-z0-9_]+$/i.test(e.column) ? e.column : null;
+  const constraint = typeof e.constraint === 'string' && /^[a-z0-9_]+$/i.test(e.constraint) ? e.constraint : null;
+  const table = typeof e.table === 'string' && /^[a-z0-9_]+$/i.test(e.table) ? e.table : null;
+
   if (code === '23502') {
-    if (e.column === 'subject_id' || String(e.message || '').includes('"subject_id"')) {
+    if (col === 'subject_id' || String(e.message || '').includes('"subject_id"')) {
       return { status: 400, error: SUBJECT_REQUIRED_MSG };
     }
-    if (e.column === 'course_id' || String(e.message || '').includes('"course_id"')) {
-      return { status: 400, error: 'Please select a valid subject linked to a course before creating the examination.' };
+    if (col === 'course_id' || String(e.message || '').includes('"course_id"')) {
+      return { status: 400, error: 'Please select a course for this subject before creating the examination.' };
+    }
+    if (col) {
+      return { status: 400, error: `Missing required examination field "${col}"${table ? ` on ${table}` : ''}.` };
     }
     return { status: 400, error: 'Required examination details are missing. Please check all required fields.' };
   }
   if (code === '23503') {
-    const detail = `${e.constraint || ''} ${e.message || ''}`.toLowerCase();
+    const detail = `${constraint || ''} ${e.message || ''}`.toLowerCase();
     if (detail.includes('subject')) {
       return { status: 400, error: SUBJECT_INVALID_MSG };
     }
     if (detail.includes('course')) {
       return { status: 400, error: 'Selected course is invalid. Please select a valid course.' };
+    }
+    if (constraint) {
+      return { status: 400, error: `A selected reference is invalid (constraint "${constraint}").` };
     }
     return { status: 400, error: 'One of the selected references no longer exists in the database.' };
   }
@@ -119,7 +148,48 @@ export function mapQuizPgError(err: unknown): { status: number; error: string } 
     return { status: 400, error: 'Invalid selection identifier provided. Please refresh and try again.' };
   }
   if (code === '23514') {
+    if (constraint) {
+      return { status: 400, error: `Examination setting rejected by database rule "${constraint}".` };
+    }
     return { status: 400, error: 'One or more examination settings are out of allowed range.' };
+  }
+  if (code === '23505') {
+    if (constraint) {
+      return { status: 409, error: `Duplicate examination entry detected ("${constraint}").` };
+    }
+    return { status: 409, error: 'A duplicate examination entry already exists.' };
+  }
+  if (code === '42703') {
+    const m = String(e.message || '').match(/column (?:"?[a-z0-9_]+"?\.)?"?([a-z0-9_]+)"? does not exist/i);
+    const missing = m?.[1];
+    return {
+      status: 500,
+      error: missing
+        ? `Database schema is missing column "${missing}"${table ? ` on ${table}` : ''}. Please run the latest database migration.`
+        : 'Database schema is out of date. Please run the latest database migration.',
+    };
+  }
+  if (code === '42P01') {
+    const m = String(e.message || '').match(/relation "(?:[a-z0-9_]+\.)?([a-z0-9_]+)" does not exist/i);
+    const missingTable = m?.[1] || table;
+    return {
+      status: 500,
+      error: missingTable
+        ? `Database table "${missingTable}" is missing. Please run the latest database migration.`
+        : 'A required database table is missing. Please run the latest database migration.',
+    };
+  }
+  if (code === '22003') {
+    return {
+      status: 400,
+      error: 'One or more numeric examination values (marks or duration) exceed the allowed database limit.',
+    };
+  }
+  if (code === '22007' || code === '22008') {
+    return {
+      status: 400,
+      error: 'Invalid exam start or end date/time format. Please re-select the exam schedule.',
+    };
   }
   return null;
 }
@@ -127,35 +197,85 @@ export function mapQuizPgError(err: unknown): { status: number; error: string } 
 let schemaReadyPromise: Promise<void> | null = null;
 let cachedInfo: QuestionSchemaInfo | null = null;
 
+export function clearQuizSchemaCache(): void {
+  cachedInfo = null;
+}
+
 export async function getQuizSchemaInfo(pool: Pool): Promise<QuestionSchemaInfo> {
   if (cachedInfo) return cachedInfo;
   const res = await pool.query(`
-    SELECT table_name, column_name
+    SELECT table_name, column_name, is_nullable, column_default, data_type, udt_name, numeric_precision, numeric_scale
     FROM information_schema.columns
     WHERE table_schema = 'public'
-      AND table_name IN ('questions', 'question_options', 'quizzes')
+      AND table_name IN ('questions', 'question_options', 'quizzes', 'quiz_assignments', 'exam_questions', 'quiz_institutes')
   `);
   const has = (t: string, c: string) => res.rows.some((r) => r.table_name === t && r.column_name === c);
+  const toColMap = (tableName: string): Record<string, ColumnMeta> => {
+    const map: Record<string, ColumnMeta> = {};
+    for (const r of res.rows) {
+      if (r.table_name !== tableName) continue;
+      map[String(r.column_name)] = {
+        isNullable: r.is_nullable === 'YES',
+        hasDefault: r.column_default !== null && r.column_default !== undefined,
+        dataType: String(r.data_type || ''),
+        udtName: String(r.udt_name || ''),
+        numericPrecision: r.numeric_precision != null ? Number(r.numeric_precision) : null,
+        numericScale: r.numeric_scale != null ? Number(r.numeric_scale) : null,
+      };
+    }
+    return map;
+  };
+  const quizColumns = toColMap('quizzes');
+  const quizAssignmentColumns = toColMap('quiz_assignments');
+  const examQuestionColumns = toColMap('exam_questions');
+  const quizInstituteColumns = toColMap('quiz_institutes');
+
+  let quizDifficultyEnumValues: string[] = [];
+  const diffMeta = quizColumns.difficulty;
+  if (diffMeta && diffMeta.dataType === 'USER-DEFINED' && /^[a-z0-9_]+$/i.test(diffMeta.udtName)) {
+    const enumRes = await pool
+      .query(
+        `SELECT e.enumlabel
+         FROM pg_type t
+         JOIN pg_enum e ON e.enumtypid = t.oid
+         WHERE t.typname = $1
+         ORDER BY e.enumsortorder`,
+        [diffMeta.udtName]
+      )
+      .catch(() => ({ rows: [] as Array<{ enumlabel: string }> }));
+    quizDifficultyEnumValues = enumRes.rows.map((r) => String(r.enumlabel));
+  }
+
+  const courseCol = quizColumns.course_id;
   cachedInfo = {
     textCol: has('questions', 'question_text') ? 'question_text' : 'stem',
     orderCol: has('question_options', 'option_order') ? 'option_order' : 'sort_order',
-    hasQuizDescription: has('quizzes', 'description'),
-    hasQuizInstructions: has('quizzes', 'instructions'),
-    hasQuizIsPublished: has('quizzes', 'is_published'),
-    hasQuizNegativeMarksCol: has('quizzes', 'negative_marks_per_wrong'),
-    hasQuizTotalQuestions: has('quizzes', 'total_questions'),
-    hasQuizMaxMarks: has('quizzes', 'max_marks'),
-    hasQuizTotalMarks: has('quizzes', 'total_marks'),
-    hasQuizMarksPerQuestion: has('quizzes', 'marks_per_question'),
-    hasQuizMarksPerCorrect: has('quizzes', 'marks_per_correct'),
-    hasQuizPassingMarks: has('quizzes', 'passing_marks'),
-    hasQuizSubjectId: has('quizzes', 'subject_id'),
-    hasQuizCourseId: has('quizzes', 'course_id'),
-    hasQuizSubjectName: has('quizzes', 'subject_name'),
-    hasQuizExamName: has('quizzes', 'exam_name'),
-    hasQuizStandard: has('quizzes', 'standard'),
-    hasQuizTargetClass: has('quizzes', 'target_class'),
+    hasQuizDescription: Boolean(quizColumns.description),
+    hasQuizInstructions: Boolean(quizColumns.instructions),
+    hasQuizIsPublished: Boolean(quizColumns.is_published),
+    hasQuizNegativeMarksCol: Boolean(quizColumns.negative_marks_per_wrong),
+    hasQuizTotalQuestions: Boolean(quizColumns.total_questions),
+    hasQuizMaxMarks: Boolean(quizColumns.max_marks),
+    hasQuizTotalMarks: Boolean(quizColumns.total_marks),
+    hasQuizMarksPerQuestion: Boolean(quizColumns.marks_per_question),
+    hasQuizMarksPerCorrect: Boolean(quizColumns.marks_per_correct),
+    hasQuizPassingMarks: Boolean(quizColumns.passing_marks),
+    hasQuizSubjectId: Boolean(quizColumns.subject_id),
+    hasQuizCourseId: Boolean(quizColumns.course_id),
+    hasQuizSubjectName: Boolean(quizColumns.subject_name),
+    hasQuizExamName: Boolean(quizColumns.exam_name),
+    hasQuizStandard: Boolean(quizColumns.standard),
+    hasQuizTargetClass: Boolean(quizColumns.target_class),
+    hasQuizUsesRefs: Boolean(quizColumns.uses_question_bank_refs),
+    hasQuizCreatedByAccountId: Boolean(quizColumns.created_by_account_id),
+    quizCourseIdNullable: courseCol ? courseCol.isNullable : true,
+    quizColumns,
+    quizAssignmentColumns,
+    examQuestionColumns,
+    quizInstituteColumns,
+    quizDifficultyEnumValues,
     hasQuestionNumber: has('questions', 'question_number'),
+    hasQuestionSubjectId: has('questions', 'subject_id'),
     hasQuestionNegativeMarks: has('questions', 'negative_marks'),
     hasQuestionIsPublished: has('questions', 'is_published'),
   };

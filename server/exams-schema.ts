@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
-import { ensureQuestionBankImportSchema } from './quiz-schema.js';
+import { clearQuizSchemaCache, ensureQuestionBankImportSchema } from './quiz-schema.js';
+import { sanitizePgError } from './pg.js';
 
 let examsSchemaPromise: Promise<void> | null = null;
 
@@ -22,7 +23,7 @@ async function safeQuery(pool: Pool, label: string, sql: string): Promise<void> 
   try {
     await pool.query(sql);
   } catch (err) {
-    console.warn(`[EduVista Exams Schema] Step "${label}" skipped:`, err instanceof Error ? err.message : err);
+    console.warn(`[EduVista Exams Schema] Step "${label}" skipped:`, JSON.stringify({ message: sanitizePgError(err) }));
   }
 }
 
@@ -261,4 +262,5 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
   for (const sql of rlsStatements) {
     await safeQuery(pool, 'rls', sql);
   }
+  clearQuizSchemaCache();
 }

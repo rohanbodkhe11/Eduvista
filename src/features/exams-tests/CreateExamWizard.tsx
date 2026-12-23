@@ -157,8 +157,10 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
           return next;
         });
       })
-      .catch(() => {
-        if (active) setBankItems([]);
+      .catch((err) => {
+        if (!active) return;
+        setBankItems([]);
+        setError(err instanceof Error ? err.message : 'Unable to load questions from the Central Question Bank.');
       })
       .finally(() => {
         if (active) setLoadingBank(false);
@@ -220,6 +222,11 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
     if (selectionMode === 'manual' && selectedIds.length === 0) {
       setError('Select at least one question from the Central Question Bank.');
       setStep(2);
+      return;
+    }
+    if (startsAt && endsAt && new Date(endsAt).getTime() <= new Date(startsAt).getTime()) {
+      setError('Exam end time must be after the start time.');
+      setStep(3);
       return;
     }
     submitLockRef.current = true;

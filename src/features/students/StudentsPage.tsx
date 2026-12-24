@@ -16,6 +16,7 @@ interface StudentsPageProps {
   courses: Course[];
   batches: Batch[];
   onNotify: (msg: string) => void;
+  onDataChanged?: () => void | Promise<void>;
   globalSearch: string;
 }
 
@@ -25,7 +26,7 @@ function statusBadgeClass(status?: string) {
   return 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800';
 }
 
-export function StudentsPage({ role, institutes, selectedInstituteId, courses, batches, onNotify, globalSearch }: StudentsPageProps) {
+export function StudentsPage({ role, institutes, selectedInstituteId, courses, batches, onNotify, onDataChanged, globalSearch }: StudentsPageProps) {
   const [students, setStudents] = useState<Student[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -138,15 +139,22 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
     return () => abortRef.current?.abort();
   }, [load]);
 
+  const syncDashboards = () => {
+    queryCache.invalidate('students:');
+    queryCache.invalidate('fees:');
+    queryCache.invalidate('workspace:');
+    void load(true);
+    if (onDataChanged) void onDataChanged();
+  };
+
   const handleToggleVisibility = async (student: Student, hide: boolean) => {
     try {
       await apiRequest(`/api/students/${student.id}/visibility`, {
         method: 'PATCH',
         body: JSON.stringify({ is_hidden: hide }),
       });
-      onNotify(hide ? `${student.full_name} hidden from the active list.` : `${student.full_name} restored to the active list.`);
-      queryCache.invalidate('students:');
-      void load(true);
+      onNotify(hide ? `${student.full_name} hidden from the active list. Fees removed from dashboard totals.` : `${student.full_name} restored to the active list. Fees added back to dashboard totals.`);
+      syncDashboards();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update visibility.');
     }
@@ -158,10 +166,9 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
     setDeleteError(null);
     try {
       await apiRequest(`/api/students/${deleteTarget.id}?permanent=true`, { method: 'DELETE' });
-      onNotify(`Permanently deleted ${deleteTarget.full_name}.`);
+      onNotify(`Permanently deleted ${deleteTarget.full_name}. Dashboard totals updated.`);
       setDeleteTarget(null);
-      queryCache.invalidate('students:');
-      void load(true);
+      syncDashboards();
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : 'Unable to delete student.');
     } finally {
@@ -281,8 +288,7 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
       setRollNumber(''); setCustomExam(''); setSubjectsText(''); setPreviousSchool('');
       setRemarks(''); setGuardianName(''); setGuardianPhone('');
       onNotify(`Admission saved (${res.admission_number}). Email status: ${res.email_result?.status || 'skipped'}.`);
-      queryCache.invalidate('students:');
-      void load(true);
+      syncDashboards();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Admission failed.');
     } finally {
@@ -308,13 +314,11 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
           body: JSON.stringify({ reason: 'Revoked from Student Admissions Registry' }),
         });
         onNotify(`Account revoked for ${student.full_name}. All active sessions cleared.`);
-        queryCache.invalidate('students:');
-        void load(true);
+        syncDashboards();
       } else {
         await apiRequest(`/api/admin/accounts/${student.account_id}/restore`, { method: 'POST' });
         onNotify(`Account restored for ${student.full_name}.`);
-        queryCache.invalidate('students:');
-        void load(true);
+        syncDashboards();
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Account action failed.');
@@ -368,7 +372,10 @@ export function StudentsPage({ role, institutes, selectedInstituteId, courses, b
         }),
       });
       queryCache.invalidate('students:');
+      queryCache.invalidate('fees:');
+      queryCache.invalidate('workspace:');
       await load(true);
+      if (onDataChanged) void onDataChanged();
       if (activateMode === 'set_password') {
         setLastProvision((prev) =>
           prev?.student?.id === activateTarget.id

@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { clearQuizSchemaCache, ensureQuestionBankImportSchema } from './quiz-schema.js';
+import { clearChapterLinkCache } from './chapter-link.js';
 import { sanitizePgError } from './pg.js';
 
 let examsSchemaPromise: Promise<void> | null = null;
@@ -42,6 +43,7 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['q_neg_marks', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS negative_marks numeric(5,2) NOT NULL DEFAULT 0.00`],
     ['q_exam_cat', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS exam_category text`],
     ['q_inst_id', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS institute_id uuid REFERENCES public.institutes(id) ON DELETE SET NULL`],
+    ['q_course_id', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS course_id uuid REFERENCES public.courses(id) ON DELETE SET NULL`],
     ['q_updated_at', `ALTER TABLE public.questions ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()`],
   ];
   for (const [label, sql] of questionAlters) {
@@ -519,4 +521,5 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
   }
 
   clearQuizSchemaCache();
+  clearChapterLinkCache();
 }

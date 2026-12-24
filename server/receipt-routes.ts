@@ -15,6 +15,7 @@ import {
   uploadPrivateReceiptPdf,
 } from './storage.js';
 import { logAuditPg } from './db-service.js';
+import { invalidateServerCache } from './perf-indexes.js';
 import { sendPaymentConfirmationEmailIfPossible } from './fee-upgrade-routes.js';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 
@@ -378,6 +379,8 @@ export async function issueFeePaymentAndReceipt(
     client.release();
   }
 
+  invalidateServerCache('dashboard:');
+
   // Generate & persist PDF outside DB lock (if storage transiently fails, download route regenerates from immutable snapshot!)
   if (snapshot && receiptRow) {
     try {
@@ -402,6 +405,8 @@ export async function issueFeePaymentAndReceipt(
 }
 
 function rowToSnapshot(r: Record<string, unknown>): FeeReceiptSnapshot {
+  const prevPaid = Number(r.previous_amount_paid ?? 0);
+  const received = Number(r.amount_received ?? r.amount ?? 0);
   return {
     receipt_number: String(r.receipt_number),
     institute_name: String(r.institute_name || 'Institute'),
@@ -412,15 +417,22 @@ function rowToSnapshot(r: Record<string, unknown>): FeeReceiptSnapshot {
     institute_logo_url: (r.institute_logo_url as string) || null,
     student_name: String(r.student_name || 'Student'),
     admission_number: (r.admission_number as string) || null,
+    student_phone: (r.student_phone as string) || null,
+    guardian_name: (r.guardian_name as string) || null,
+    guardian_phone: (r.guardian_phone as string) || null,
     class_name: (r.class_name as string) || null,
     course_name: (r.course_name as string) || null,
     batch_name: (r.batch_name as string) || null,
     academic_year: String(r.academic_year || ''),
     payment_timestamp: r.payment_timestamp ? new Date(String(r.payment_timestamp)).toISOString() : new Date().toISOString(),
     installment_label: (r.installment_label as string) || null,
+    gross_course_fee: r.gross_course_fee != null ? Number(r.gross_course_fee) : null,
+    discount_amount: r.discount_amount != null ? Number(r.discount_amount) : null,
+    scholarship_amount: r.scholarship_amount != null ? Number(r.scholarship_amount) : null,
     total_course_fee: Number(r.total_course_fee ?? r.amount ?? 0),
-    previous_amount_paid: Number(r.previous_amount_paid ?? 0),
-    amount_received: Number(r.amount_received ?? r.amount ?? 0),
+    previous_amount_paid: prevPaid,
+    amount_received: received,
+    total_paid_to_date: prevPaid + received,
     remaining_balance: Number(r.remaining_balance ?? 0),
     payment_method: String(r.payment_method || 'CASH'),
     payment_reference: (r.payment_reference as string) || null,
@@ -428,6 +440,7 @@ function rowToSnapshot(r: Record<string, unknown>): FeeReceiptSnapshot {
     razorpay_order_id: (r.razorpay_order_id as string) || null,
     payment_status: String(r.payment_status || 'PAID'),
     collected_by_name: (r.collected_by_name as string) || null,
+    notes: (r.notes as string) || null,
     refund_amount: Number(r.refund_amount ?? 0),
     refund_reason: (r.refund_reason as string) || null,
   };
@@ -476,28 +489,58 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
       }
 
       const selectCols = `
-        id, receipt_number, transaction_id, institute_id, student_id, amount,
-        academic_year, student_name, admission_number, class_name, course_name, batch_name,
-        institute_name, institute_address, institute_phone, institute_email, institute_gstin,
-        installment_label, total_course_fee, previous_amount_paid, amount_received, remaining_balance,
-        payment_method, payment_reference, razorpay_payment_id, razorpay_order_id,
-        payment_status, collected_by_name, payment_timestamp, issued_at,
-        refund_amount, refunded_at, refund_reason, storage_path, pdf_size_bytes
+        r.id, r.receipt_number, r.transaction_id, r.institute_id, r.student_id, r.amount,
+        r.academic_year, r.student_name, r.admission_number, r.class_name, r.course_name, r.batch_name,
+        COALESCE(NULLIF(r.institute_name, ''), i.name) AS institute_name,
+        COALESCE(NULLIF(r.institute_address, ''), NULLIF(concat_ws(', ', i.address, i.location), '')) AS institute_address,
+        COALESCE(NULLIF(r.institute_phone, ''), i.contact_phone) AS institute_phone,
+        COALESCE(NULLIF(r.institute_email, ''), i.email) AS institute_email,
+        COALESCE(NULLIF(r.institute_gstin, ''), i.gstin) AS institute_gstin,
+        COALESCE(NULLIF(r.institute_logo_url, ''), i.logo_url) AS institute_logo_url,
+        s.phone AS student_phone,
+        g.full_name AS guardian_name,
+        g.phone AS guardian_phone,
+        fa.total_fee AS gross_course_fee,
+        fa.discount_amount AS discount_amount,
+        fa.scholarship_amount AS scholarship_amount,
+        t.notes AS notes,
+        r.installment_label, r.total_course_fee, r.previous_amount_paid, r.amount_received, r.remaining_balance,
+        r.payment_method, r.payment_reference, r.razorpay_payment_id, r.razorpay_order_id,
+        r.payment_status, r.collected_by_name, r.payment_timestamp, r.issued_at,
+        r.refund_amount, r.refunded_at, r.refund_reason, r.storage_path, r.pdf_size_bytes
       `;
+      const richJoins = `
+        FROM receipts r
+        LEFT JOIN public.institutes i ON i.id = r.institute_id
+        LEFT JOIN public.students s ON s.id = r.student_id
+        LEFT JOIN LATERAL (
+          SELECT full_name, phone FROM public.guardians
+          WHERE student_id = r.student_id
+          ORDER BY is_primary DESC, created_at ASC LIMIT 1
+        ) g ON true
+        LEFT JOIN public.fee_transactions t ON t.id = r.transaction_id
+        LEFT JOIN public.student_fee_accounts fa ON fa.id = t.fee_account_id
+      `;
+      const includeHidden = String(req.query.includeHidden || '') === 'true';
+      const activeStuFilter = includeHidden ? '' : `AND (s.id IS NULL OR (s.status = 'active' AND COALESCE(s.is_hidden, false) = false))`;
 
       const rows =
         user.role === 'student'
           ? await pool.query(
-              `SELECT ${selectCols} FROM receipts WHERE student_id = $1 ORDER BY issued_at DESC`,
+              `SELECT ${selectCols} ${richJoins} WHERE r.student_id = $1 ORDER BY r.issued_at DESC`,
               [user.student_id || '00000000-0000-0000-0000-000000000000']
             )
           : instFilter
-          ? await pool.query(`SELECT ${selectCols} FROM receipts WHERE institute_id = $1 ORDER BY issued_at DESC`, [instFilter])
+          ? await pool.query(
+              `SELECT ${selectCols} ${richJoins} WHERE r.institute_id = $1 ${activeStuFilter} ORDER BY r.issued_at DESC`,
+              [instFilter]
+            )
           : user.role === 'superadmin'
-          ? await pool.query(`SELECT ${selectCols} FROM receipts ORDER BY issued_at DESC`)
-          : await pool.query(`SELECT ${selectCols} FROM receipts WHERE institute_id = ANY($1::uuid[]) ORDER BY issued_at DESC`, [
-              user.institute_ids,
-            ]);
+          ? await pool.query(`SELECT ${selectCols} ${richJoins} WHERE 1=1 ${activeStuFilter} ORDER BY r.issued_at DESC`)
+          : await pool.query(
+              `SELECT ${selectCols} ${richJoins} WHERE r.institute_id = ANY($1::uuid[]) ${activeStuFilter} ORDER BY r.issued_at DESC`,
+              [user.institute_ids]
+            );
 
       const rIds = rows.rows.map((r) => String(r.id));
       const refundsByReceipt = new Map<string, Array<Record<string, unknown>>>();
@@ -519,6 +562,9 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
         items: rows.rows.map((r) => ({
           ...r,
           amount: Number(r.amount),
+          gross_course_fee: r.gross_course_fee != null ? Number(r.gross_course_fee) : Number(r.total_course_fee ?? r.amount),
+          discount_amount: Number(r.discount_amount ?? 0),
+          scholarship_amount: Number(r.scholarship_amount ?? 0),
           total_course_fee: Number(r.total_course_fee ?? r.amount),
           previous_amount_paid: Number(r.previous_amount_paid ?? 0),
           amount_received: Number(r.amount_received ?? r.amount),
@@ -542,7 +588,36 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
       }
       const pool = requirePool();
       await ensureReceiptSystemSchema(pool);
-      const r = (await pool.query(`SELECT * FROM receipts WHERE id = $1`, [req.params.receiptId])).rows[0];
+      const r = (
+        await pool.query(
+          `SELECT r.*,
+                  COALESCE(NULLIF(r.institute_name, ''), i.name) AS institute_name,
+                  COALESCE(NULLIF(r.institute_address, ''), NULLIF(concat_ws(', ', i.address, i.location), '')) AS institute_address,
+                  COALESCE(NULLIF(r.institute_phone, ''), i.contact_phone) AS institute_phone,
+                  COALESCE(NULLIF(r.institute_email, ''), i.email) AS institute_email,
+                  COALESCE(NULLIF(r.institute_gstin, ''), i.gstin) AS institute_gstin,
+                  COALESCE(NULLIF(r.institute_logo_url, ''), i.logo_url) AS institute_logo_url,
+                  s.phone AS student_phone,
+                  g.full_name AS guardian_name,
+                  g.phone AS guardian_phone,
+                  fa.total_fee AS gross_course_fee,
+                  fa.discount_amount,
+                  fa.scholarship_amount,
+                  t.notes
+           FROM receipts r
+           LEFT JOIN public.institutes i ON i.id = r.institute_id
+           LEFT JOIN public.students s ON s.id = r.student_id
+           LEFT JOIN LATERAL (
+             SELECT full_name, phone FROM public.guardians
+             WHERE student_id = r.student_id
+             ORDER BY is_primary DESC, created_at ASC LIMIT 1
+           ) g ON true
+           LEFT JOIN public.fee_transactions t ON t.id = r.transaction_id
+           LEFT JOIN public.student_fee_accounts fa ON fa.id = t.fee_account_id
+           WHERE r.id = $1`,
+          [req.params.receiptId]
+        )
+      ).rows[0];
       if (!r) {
         res.status(404).json({ error: 'Receipt not found.' });
         return;
@@ -560,6 +635,172 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
     })
   );
 
+  // 3b. Edit an existing payment / receipt (keeps fee account totals & receipt snapshot in sync)
+  apiApp.patch(
+    '/api/fees/receipts/:receiptId',
+    requireAuth,
+    requireRole('superadmin', 'owner'),
+    asyncHandler(async (req, res) => {
+      if (!isValidUuid(req.params.receiptId)) {
+        res.status(400).json({ error: 'Invalid receipt ID.' });
+        return;
+      }
+      const schema = z.object({
+        amount: z.coerce.number().positive().max(50_000_000).optional(),
+        payment_method: z.enum(['cash', 'upi', 'bank_transfer', 'cheque', 'razorpay', 'other']).optional(),
+        installment_label: z.string().max(120).optional().nullable(),
+        reference_number: z.string().max(120).optional().nullable(),
+        notes: z.string().max(500).optional().nullable(),
+        payment_date: z.string().max(40).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Please provide valid payment details.' });
+        return;
+      }
+      const d = parsed.data;
+      const pool = requirePool();
+      await ensureReceiptSystemSchema(pool);
+      const client = await pool.connect();
+      let updatedReceipt: Record<string, unknown> | null = null;
+      let instId = '';
+      try {
+        await client.query('BEGIN');
+        const rRes = await client.query(`SELECT * FROM receipts WHERE id = $1 FOR UPDATE`, [req.params.receiptId]);
+        const r = rRes.rows[0];
+        if (!r) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Receipt not found.' });
+          return;
+        }
+        instId = String(r.institute_id);
+        if (!canAccessInstitute(req.user!, instId)) {
+          await client.query('ROLLBACK');
+          res.status(403).json({ error: 'Unauthorized institute receipt access.' });
+          return;
+        }
+        const txRes = await client.query(`SELECT * FROM fee_transactions WHERE id = $1 FOR UPDATE`, [r.transaction_id]);
+        const tx = txRes.rows[0];
+        const oldAmount = Number(r.amount_received ?? r.amount ?? 0);
+        const newAmount = d.amount ?? oldAmount;
+        const delta = Math.round((newAmount - oldAmount) * 100) / 100;
+
+        let newRemaining = Number(r.remaining_balance ?? 0);
+        let newPrevPaid = Number(r.previous_amount_paid ?? 0);
+        let newTotalFee = Number(r.total_course_fee ?? 0);
+
+        if (tx?.fee_account_id) {
+          const faRes = await client.query(`SELECT * FROM student_fee_accounts WHERE id = $1 FOR UPDATE`, [tx.fee_account_id]);
+          const fa = faRes.rows[0];
+          if (fa) {
+            const netPayable = Number(fa.net_payable ?? fa.total_fee ?? 0);
+            const nextTotalPaid = Math.round((Number(fa.total_paid || 0) + delta) * 100) / 100;
+            if (nextTotalPaid < -0.01) {
+              await client.query('ROLLBACK');
+              res.status(400).json({ error: 'Edited amount would make total paid negative.' });
+              return;
+            }
+            if (nextTotalPaid > netPayable + 0.01) {
+              await client.query('ROLLBACK');
+              res.status(400).json({ error: `Edited amount would exceed net payable fee of Rs. ${netPayable.toFixed(2)}.` });
+              return;
+            }
+            await client.query(
+              `UPDATE student_fee_accounts SET total_paid = GREATEST(0, $1), updated_at = now() WHERE id = $2`,
+              [nextTotalPaid, fa.id]
+            );
+            newTotalFee = netPayable;
+            newPrevPaid = Math.max(0, Math.round((nextTotalPaid - newAmount) * 100) / 100);
+            newRemaining = Math.max(0, Math.round((netPayable - nextTotalPaid) * 100) / 100);
+          }
+        }
+
+        const nextMethod = d.payment_method ? d.payment_method.toUpperCase() : String(r.payment_method || 'CASH');
+        const nextTs = d.payment_date && !Number.isNaN(new Date(d.payment_date).getTime())
+          ? new Date(d.payment_date).toISOString()
+          : r.payment_timestamp;
+
+        if (tx) {
+          await client.query(
+            `UPDATE fee_transactions
+             SET amount = $1,
+                 payment_method = $2::payment_method,
+                 installment_label = $3,
+                 reference_number = $4,
+                 notes = $5,
+                 payment_date = $6::date
+             WHERE id = $7`,
+            [
+              newAmount,
+              nextMethod.toLowerCase(),
+              d.installment_label !== undefined ? d.installment_label : tx.installment_label,
+              d.reference_number !== undefined ? d.reference_number : tx.reference_number,
+              d.notes !== undefined ? d.notes : tx.notes,
+              new Date(String(nextTs)).toISOString().slice(0, 10),
+              tx.id,
+            ]
+          );
+        }
+
+        const rcptUpd = await client.query(
+          `UPDATE receipts
+           SET amount = $1,
+               amount_received = $1,
+               total_course_fee = $2,
+               previous_amount_paid = $3,
+               remaining_balance = $4,
+               payment_method = $5,
+               installment_label = $6,
+               payment_reference = $7,
+               payment_timestamp = $8,
+               storage_bucket = NULL,
+               storage_path = NULL,
+               pdf_size_bytes = NULL,
+               pdf_sha256 = NULL
+           WHERE id = $9
+           RETURNING *`,
+          [
+            newAmount,
+            newTotalFee,
+            newPrevPaid,
+            newRemaining,
+            nextMethod,
+            d.installment_label !== undefined ? d.installment_label : r.installment_label,
+            d.reference_number !== undefined ? d.reference_number : r.payment_reference,
+            nextTs,
+            r.id,
+          ]
+        );
+        updatedReceipt = rcptUpd.rows[0];
+        await client.query(`DELETE FROM receipt_pdf_blobs WHERE receipt_id = $1`, [r.id]);
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      invalidateServerCache('dashboard:');
+      await logAuditPg(pool, req.user, 'FEE_RECEIPT_UPDATED', 'receipts', req.params.receiptId, instId, {
+        amount: d.amount,
+        payment_method: d.payment_method,
+        installment_label: d.installment_label,
+      });
+      res.json({
+        receipt: updatedReceipt
+          ? {
+              ...updatedReceipt,
+              amount: Number(updatedReceipt.amount),
+              amount_received: Number(updatedReceipt.amount_received),
+              previous_amount_paid: Number(updatedReceipt.previous_amount_paid),
+              remaining_balance: Number(updatedReceipt.remaining_balance),
+            }
+          : null,
+      });
+    })
+  );
+
   // 4. Secure A4 PDF Download (returns time-limited signed URL for Supabase Storage, or streams private PDF bytes)
   apiApp.get(
     '/api/receipts/:receiptId/download',
@@ -572,7 +813,36 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
       }
       const pool = requirePool();
       await ensureReceiptSystemSchema(pool);
-      const r = (await pool.query(`SELECT * FROM receipts WHERE id = $1`, [req.params.receiptId])).rows[0];
+      const r = (
+        await pool.query(
+          `SELECT r.*,
+                  COALESCE(NULLIF(r.institute_name, ''), i.name) AS institute_name,
+                  COALESCE(NULLIF(r.institute_address, ''), NULLIF(concat_ws(', ', i.address, i.location), '')) AS institute_address,
+                  COALESCE(NULLIF(r.institute_phone, ''), i.contact_phone) AS institute_phone,
+                  COALESCE(NULLIF(r.institute_email, ''), i.email) AS institute_email,
+                  COALESCE(NULLIF(r.institute_gstin, ''), i.gstin) AS institute_gstin,
+                  COALESCE(NULLIF(r.institute_logo_url, ''), i.logo_url) AS institute_logo_url,
+                  s.phone AS student_phone,
+                  g.full_name AS guardian_name,
+                  g.phone AS guardian_phone,
+                  fa.total_fee AS gross_course_fee,
+                  fa.discount_amount,
+                  fa.scholarship_amount,
+                  t.notes
+           FROM receipts r
+           LEFT JOIN public.institutes i ON i.id = r.institute_id
+           LEFT JOIN public.students s ON s.id = r.student_id
+           LEFT JOIN LATERAL (
+             SELECT full_name, phone FROM public.guardians
+             WHERE student_id = r.student_id
+             ORDER BY is_primary DESC, created_at ASC LIMIT 1
+           ) g ON true
+           LEFT JOIN public.fee_transactions t ON t.id = r.transaction_id
+           LEFT JOIN public.student_fee_accounts fa ON fa.id = t.fee_account_id
+           WHERE r.id = $1`,
+          [req.params.receiptId]
+        )
+      ).rows[0];
       if (!r) {
         res.status(404).json({ error: 'Receipt not found.' });
         return;
@@ -587,8 +857,9 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
         return;
       }
 
+      const fresh = String(req.query.refresh || '') === 'true';
       const mode = String(req.query.mode || 'stream');
-      if (mode === 'signed' && r.storage_bucket && r.storage_path) {
+      if (!fresh && mode === 'signed' && r.storage_bucket && r.storage_path) {
         const signedUrl = await createPrivateSignedUrl(String(r.storage_bucket), String(r.storage_path), 300);
         if (signedUrl) {
           res.json({ signed_url: signedUrl, expires_in: 300, filename: `${r.receipt_number}.pdf` });
@@ -597,17 +868,17 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
       }
 
       let pdfBuffer: Buffer | null = null;
-      if (r.storage_bucket && r.storage_path) {
+      if (!fresh && r.storage_bucket && r.storage_path) {
         pdfBuffer = await downloadFromSupabaseStorage(String(r.storage_bucket), String(r.storage_path));
       }
-      if (!pdfBuffer) {
+      if (!fresh && !pdfBuffer) {
         const blobRes = await pool.query(`SELECT content_bytea FROM receipt_pdf_blobs WHERE receipt_id = $1`, [r.id]);
         if (blobRes.rows[0]?.content_bytea) {
           pdfBuffer = blobRes.rows[0].content_bytea as Buffer;
         }
       }
       if (!pdfBuffer) {
-        // Regenerate reliably from immutable DB snapshot (handles browser close or deferred PDF creation)
+        // Regenerate reliably from DB snapshot + live logo/details
         pdfBuffer = await generateFeeReceiptPdfBuffer(rowToSnapshot(r));
         const yr = String(r.academic_year_code || deriveYearCode(r.academic_year));
         await persistReceiptPdf(pool, String(r.id), String(r.institute_id), yr, String(r.receipt_number), pdfBuffer);
@@ -1088,6 +1359,7 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
         };
 
         await client.query('COMMIT');
+        invalidateServerCache('dashboard:');
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
         throw err;

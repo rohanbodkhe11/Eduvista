@@ -940,7 +940,7 @@ export function registerFeeUpgradeRoutes(apiApp: Express, deps: UpgradeRoutesDep
 
       const [admRes, stuRes, tchRes, accRes, feeRes, txRes, ovdRes, emailRes, cprRes] = await Promise.all([
         pool.query(`SELECT count(*)::int AS c FROM public.admissions WHERE institute_id = ANY($1::uuid[])`, [targetIds]),
-        pool.query(`SELECT count(*)::int AS c FROM public.students WHERE institute_id = ANY($1::uuid[])`, [targetIds]),
+        pool.query(`SELECT count(*)::int AS c FROM public.students WHERE institute_id = ANY($1::uuid[]) AND status = 'active' AND COALESCE(is_hidden, false) = false`, [targetIds]),
         pool.query(`SELECT count(distinct teacher_id)::int AS c FROM public.teacher_assignments WHERE institute_id = ANY($1::uuid[]) AND is_active = true`, [targetIds]),
         pool.query(
           `SELECT
@@ -951,23 +951,30 @@ export function registerFeeUpgradeRoutes(apiApp: Express, deps: UpgradeRoutesDep
           [user.role === 'superadmin', targetIds]
         ),
         pool.query(
-          `SELECT coalesce(sum(net_payable),0)::numeric AS total_fees,
-                  coalesce(sum(total_paid),0)::numeric AS collected,
-                  coalesce(sum(balance_due),0)::numeric AS outstanding
-           FROM public.student_fee_accounts WHERE institute_id = ANY($1::uuid[])`,
+          `SELECT coalesce(sum(fa.net_payable),0)::numeric AS total_fees,
+                  coalesce(sum(fa.total_paid),0)::numeric AS collected,
+                  coalesce(sum(fa.balance_due),0)::numeric AS outstanding
+           FROM public.student_fee_accounts fa
+           JOIN public.students s ON s.id = fa.student_id
+           WHERE fa.institute_id = ANY($1::uuid[]) AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false`,
           [targetIds]
         ),
         pool.query(
           `SELECT
-             coalesce(sum(amount) FILTER (WHERE payment_method = 'razorpay'), 0)::numeric AS online_amt,
-             coalesce(sum(amount) FILTER (WHERE payment_method = 'cash'), 0)::numeric AS cash_amt
-           FROM public.fee_transactions WHERE institute_id = ANY($1::uuid[]) AND payment_status = 'paid'`,
+             coalesce(sum(ft.amount) FILTER (WHERE ft.payment_method = 'razorpay'), 0)::numeric AS online_amt,
+             coalesce(sum(ft.amount) FILTER (WHERE ft.payment_method = 'cash'), 0)::numeric AS cash_amt
+           FROM public.fee_transactions ft
+           JOIN public.students s ON s.id = ft.student_id
+           WHERE ft.institute_id = ANY($1::uuid[]) AND ft.payment_status = 'paid' AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false`,
           [targetIds]
         ),
         pool.query(
-          `SELECT coalesce(sum(GREATEST(0, amount - paid_amount)), 0)::numeric AS ovd
-           FROM public.fee_installments
-           WHERE institute_id = ANY($1::uuid[]) AND due_date < current_date AND paid_amount < amount`,
+          `SELECT coalesce(sum(GREATEST(0, fi.amount - fi.paid_amount)), 0)::numeric AS ovd
+           FROM public.fee_installments fi
+           JOIN public.student_fee_accounts fa ON fa.id = fi.fee_account_id
+           JOIN public.students s ON s.id = fa.student_id
+           WHERE fi.institute_id = ANY($1::uuid[]) AND fi.due_date < current_date AND fi.paid_amount < fi.amount
+             AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false`,
           [targetIds]
         ),
         pool.query(

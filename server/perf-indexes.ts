@@ -46,6 +46,15 @@ async function runIndexes(pool: Pool): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_study_mat_course_subj ON public.study_materials(course_id, subject_id, chapter_id)`,
     `CREATE INDEX IF NOT EXISTS idx_storage_logs_event_created ON public.storage_usage_logs(event_type, created_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_quizzes_pub_status ON public.quizzes(is_published, status, created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_students_active_visible ON public.students(institute_id, status, is_hidden)`,
+    `CREATE INDEX IF NOT EXISTS idx_fee_installments_acc_status ON public.fee_installments(fee_account_id, status)`,
+    `CREATE INDEX IF NOT EXISTS idx_questions_chapter_practice ON public.questions(chapter_id, approval_status, practice_published) WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false`,
+    `CREATE INDEX IF NOT EXISTS idx_questions_practice_pub ON public.questions(approval_status, practice_published) WHERE source_bank_question_id IS NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_question_options_qid ON public.question_options(question_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_answer_keys_qid ON public.answer_keys(question_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_question_assets_qid ON public.question_assets(question_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_spa_student_status ON public.student_practice_attempts(student_id, status)`,
+    `CREATE INDEX IF NOT EXISTS idx_spqh_student ON public.student_practice_question_history(student_id)`,
   ];
 
   // Run sequentially to avoid saturating direct connection pool during boot

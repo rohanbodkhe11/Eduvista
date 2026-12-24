@@ -49,10 +49,14 @@ export const MHT_CET_2026_PCB_PAPERS = [
 ];
 
 let pcbImportInFlight: Promise<{ imported: number; totalInDb: number; skipped: boolean }> | null = null;
+let pcbImportVerifiedCount = 0;
 
 export function ensureMhtCet2026PcbBankImported(
   pool: Pool
 ): Promise<{ imported: number; totalInDb: number; skipped: boolean }> {
+  if (pcbImportVerifiedCount >= MHTCET_PCB_2026_QUESTIONS.length) {
+    return Promise.resolve({ imported: 0, totalInDb: pcbImportVerifiedCount, skipped: true });
+  }
   if (!pcbImportInFlight) {
     pcbImportInFlight = runMhtCet2026PcbBankImport(pool).finally(() => {
       pcbImportInFlight = null;
@@ -192,6 +196,7 @@ async function runMhtCet2026PcbBankImport(
   );
   const existingCount = Number(existingCountRes.rows[0]?.cnt || 0);
   if (existingCount >= MHTCET_PCB_2026_QUESTIONS.length) {
+    pcbImportVerifiedCount = existingCount;
     return { imported: 0, totalInDb: existingCount, skipped: true };
   }
 

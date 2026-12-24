@@ -895,7 +895,7 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
            (SELECT count(*)::int FROM institutes WHERE is_active = true AND id = ANY($1::uuid[])) AS total_institutes,
            (SELECT count(*)::int FROM app_accounts WHERE role = 'owner') AS total_owners,
            (SELECT count(distinct ta.teacher_id)::int FROM teacher_assignments ta WHERE ta.institute_id = ANY($2::uuid[]) AND ta.is_active = true) AS total_teachers,
-           (SELECT count(*)::int FROM students WHERE institute_id = ANY($2::uuid[]) AND status = 'active') AS total_students,
+           (SELECT count(*)::int FROM students WHERE institute_id = ANY($2::uuid[]) AND status = 'active' AND COALESCE(is_hidden, false) = false) AS total_students,
            (SELECT count(*)::int FROM app_accounts WHERE status = 'active') AS active_users,
            (SELECT count(*)::int FROM courses WHERE is_active = true) AS total_courses,
            (SELECT count(*)::int FROM quizzes WHERE is_published = true OR status = 'published') AS active_exams,
@@ -916,15 +916,15 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
            (SELECT count(*)::int FROM institutes WHERE is_active = true AND id = ANY($1::uuid[])) AS total_institutes,
            (SELECT count(*)::int FROM app_accounts WHERE role = 'owner') AS total_owners,
            (SELECT count(distinct ta.teacher_id)::int FROM teacher_assignments ta WHERE ta.institute_id = ANY($2::uuid[]) AND ta.is_active = true) AS total_teachers,
-           (SELECT count(*)::int FROM students WHERE institute_id = ANY($2::uuid[]) AND status = 'active') AS total_students,
+           (SELECT count(*)::int FROM students WHERE institute_id = ANY($2::uuid[]) AND status = 'active' AND COALESCE(is_hidden, false) = false) AS total_students,
            (SELECT count(*)::int FROM app_accounts WHERE status = 'active') AS active_users,
            (SELECT count(*)::int FROM courses WHERE is_active = true) AS total_courses,
            (SELECT count(*)::int FROM quizzes WHERE is_published = true OR status = 'published') AS active_exams,
            coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'present'), 0) AS present,
            coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'absent'), 0) AS absent,
            coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'late'), 0) AS late,
-           coalesce((SELECT sum(total_paid)::numeric FROM student_fee_accounts WHERE institute_id = ANY($2::uuid[])), 0) AS collected,
-           coalesce((SELECT sum(balance_due)::numeric FROM student_fee_accounts WHERE institute_id = ANY($2::uuid[])), 0) AS pending,
+           coalesce((SELECT sum(fa.total_paid)::numeric FROM student_fee_accounts fa JOIN students s ON s.id = fa.student_id WHERE fa.institute_id = ANY($2::uuid[]) AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false), 0) AS collected,
+           coalesce((SELECT sum(fa.balance_due)::numeric FROM student_fee_accounts fa JOIN students s ON s.id = fa.student_id WHERE fa.institute_id = ANY($2::uuid[]) AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false), 0) AS pending,
            coalesce((SELECT sum(amount_paid)::numeric FROM staff_payment_records WHERE institute_id = ANY($2::uuid[])), 0) AS payroll_paid,
            coalesce((SELECT sum(size_bytes)::bigint FROM file_metadata), 0) AS storage_used,
            coalesce((SELECT sum(bytes_delta)::bigint FROM storage_usage_logs WHERE event_type IN ('download','signed_url') AND created_at >= now() - interval '30 days'), 0) AS bw_30d,
@@ -944,13 +944,15 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
        FROM institutes i
        LEFT JOIN (
          SELECT institute_id, count(*)::int AS cnt
-         FROM students WHERE status = 'active' AND institute_id = ANY($1::uuid[])
+         FROM students WHERE status = 'active' AND COALESCE(is_hidden, false) = false AND institute_id = ANY($1::uuid[])
          GROUP BY institute_id
        ) stu ON stu.institute_id = i.id
        LEFT JOIN (
-         SELECT institute_id, sum(total_paid)::numeric AS collected, sum(balance_due)::numeric AS pending
-         FROM student_fee_accounts WHERE institute_id = ANY($1::uuid[])
-         GROUP BY institute_id
+         SELECT fa.institute_id, sum(fa.total_paid)::numeric AS collected, sum(fa.balance_due)::numeric AS pending
+         FROM student_fee_accounts fa
+         JOIN students s ON s.id = fa.student_id
+         WHERE fa.institute_id = ANY($1::uuid[]) AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false
+         GROUP BY fa.institute_id
        ) fee ON fee.institute_id = i.id
        LEFT JOIN (
          SELECT institute_id,
@@ -971,13 +973,17 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
     ),
     isFinance
       ? pool.query(
-          `SELECT to_char(date_trunc('month', payment_date), 'Mon YYYY') AS month,
-                  coalesce(sum(amount),0)::numeric AS collected,
+          `SELECT to_char(date_trunc('month', ft.payment_date), 'Mon YYYY') AS month,
+                  coalesce(sum(ft.amount),0)::numeric AS collected,
                   0::numeric AS pending
-           FROM fee_transactions
-           WHERE institute_id = ANY($1::uuid[]) AND payment_date >= current_date - interval '6 months'
-           GROUP BY date_trunc('month', payment_date)
-           ORDER BY date_trunc('month', payment_date)`,
+           FROM fee_transactions ft
+           JOIN students s ON s.id = ft.student_id
+           WHERE ft.institute_id = ANY($1::uuid[])
+             AND s.status = 'active'
+             AND COALESCE(s.is_hidden, false) = false
+             AND ft.payment_date >= current_date - interval '6 months'
+           GROUP BY date_trunc('month', ft.payment_date)
+           ORDER BY date_trunc('month', ft.payment_date)`,
           [targetIds]
         )
       : Promise.resolve({ rows: [] as Array<{ month: string; collected: number; pending: number }> }),
@@ -1634,6 +1640,7 @@ apiApp.post('/api/students', requireAuth, requireRole('superadmin', 'owner'), as
       [student.id, d.institute_id, admRes.rows[0].id, ayId, d.total_fee, d.discount_amount, d.scholarship_amount]
     );
     await client.query('COMMIT');
+    invalidateServerCache('dashboard:');
     await logAuditPg(pool, req.user, 'STUDENT_ADMITTED', 'students', student.id, d.institute_id, { admission_number: admNo });
     res.status(201).json({ item: student, feeAccount: faRes.rows[0] });
   } catch (err) {
@@ -1671,6 +1678,7 @@ apiApp.patch('/api/students/:id', requireAuth, requireRole('superadmin', 'owner'
      WHERE id = $6 RETURNING *`,
     [full_name ?? null, phone ?? null, email ?? null, address ?? null, status ?? null, req.params.id]
   );
+  invalidateServerCache('dashboard:');
   await logAuditPg(pool, req.user, 'STUDENT_UPDATED', 'students', req.params.id, existing.rows[0].institute_id);
   res.json({ item: upd.rows[0] });
 }));
@@ -1701,6 +1709,7 @@ apiApp.patch('/api/students/:id/visibility', requireAuth, requireRole('superadmi
     `UPDATE students SET is_hidden = $1, hidden_at = CASE WHEN $1 THEN now() ELSE NULL END, updated_at = now() WHERE id = $2`,
     [hidden, req.params.id]
   );
+  invalidateServerCache('dashboard:');
   await logAuditPg(pool, req.user, hidden ? 'STUDENT_HIDDEN' : 'STUDENT_UNHIDDEN', 'students', req.params.id, existing.institute_id, {
     full_name: existing.full_name,
   });
@@ -1727,6 +1736,7 @@ apiApp.delete('/api/students/:id', requireAuth, requireRole('superadmin', 'owner
 
   if (!permanent) {
     await pool.query(`UPDATE students SET status = 'inactive', updated_at = now() WHERE id = $1`, [req.params.id]);
+    invalidateServerCache('dashboard:');
     await logAuditPg(pool, req.user, 'STUDENT_DEACTIVATED', 'students', req.params.id, existing.institute_id);
     res.json({ ok: true });
     return;
@@ -1768,6 +1778,7 @@ apiApp.delete('/api/students/:id', requireAuth, requireRole('superadmin', 'owner
     client.release();
   }
 
+  invalidateServerCache('dashboard:');
   await logAuditPg(pool, req.user, 'STUDENT_DELETED', 'students', req.params.id, existing.institute_id, {
     full_name: existing.full_name,
     admission_number: existing.admission_number,
@@ -2823,15 +2834,22 @@ apiApp.get('/api/fees', requireAuth, requireRole('superadmin', 'owner', 'student
     }
   }
 
+  const includeHidden = String(req.query.includeHidden || '') === 'true';
+  const activeStuFilter = includeHidden ? '' : `AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false`;
   const t0 = Date.now();
-  // Run fee accounts & transactions queries in parallel with explicit columns
+  // Run fee accounts & transactions queries in parallel with explicit columns & active/visible student filter
   const accSelect = `SELECT fa.id, fa.student_id, fa.institute_id, fa.total_fee, fa.discount_amount, fa.scholarship_amount,
                             fa.net_payable, fa.total_paid, fa.balance_due,
+                            s.full_name AS student_name, s.admission_number, s.phone AS student_phone,
+                            s.status AS student_status, COALESCE(s.is_hidden, false) AS student_is_hidden,
+                            i.name AS institute_name,
                             (SELECT min(fi.due_date)
                              FROM public.fee_installments fi
                              WHERE fi.fee_account_id = fa.id AND fi.status IN ('pending', 'partial', 'overdue')) AS next_due_date,
-                            fa.created_at
-                     FROM student_fee_accounts fa`;
+                            fa.created_at, fa.updated_at
+                     FROM student_fee_accounts fa
+                     JOIN public.students s ON s.id = fa.student_id
+                     LEFT JOIN public.institutes i ON i.id = fa.institute_id`;
   const accPromise = user.role === 'student'
     ? pool.query(
         `${accSelect} WHERE fa.student_id = $1 ORDER BY fa.created_at DESC LIMIT 200`,
@@ -2839,50 +2857,41 @@ apiApp.get('/api/fees', requireAuth, requireRole('superadmin', 'owner', 'student
       )
     : instFilter
     ? pool.query(
-        `${accSelect} WHERE fa.institute_id = $1 ORDER BY fa.created_at DESC LIMIT 500`,
+        `${accSelect} WHERE fa.institute_id = $1 ${activeStuFilter} ORDER BY fa.created_at DESC LIMIT 500`,
         [instFilter]
       )
     : user.role === 'superadmin'
     ? pool.query(
-        `${accSelect} ORDER BY fa.created_at DESC LIMIT 500`
+        `${accSelect} WHERE 1=1 ${activeStuFilter} ORDER BY fa.created_at DESC LIMIT 500`
       )
     : pool.query(
-        `${accSelect} WHERE fa.institute_id = ANY($1::uuid[]) ORDER BY fa.created_at DESC LIMIT 500`,
+        `${accSelect} WHERE fa.institute_id = ANY($1::uuid[]) ${activeStuFilter} ORDER BY fa.created_at DESC LIMIT 500`,
         [user.institute_ids]
       );
 
+  const txBase = `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
+                         t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
+                         coalesce(r.receipt_number, '') AS receipt_number,
+                         coalesce(t.collected_by_name, 'Admin') AS recorded_by
+                  FROM fee_transactions t
+                  JOIN public.students s ON s.id = t.student_id
+                  LEFT JOIN receipts r ON r.transaction_id = t.id`;
   const txPromise = user.role === 'student'
     ? pool.query(
-        `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
-                t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
-                coalesce(r.receipt_number, '') AS receipt_number
-         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
-         WHERE t.student_id = $1 ORDER BY t.created_at DESC LIMIT 200`,
+        `${txBase} WHERE t.student_id = $1 ORDER BY t.created_at DESC LIMIT 200`,
         [user.student_id || '00000000-0000-0000-0000-000000000000']
       )
     : instFilter
     ? pool.query(
-        `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
-                t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
-                coalesce(r.receipt_number, '') AS receipt_number
-         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
-         WHERE t.institute_id = $1 ORDER BY t.created_at DESC LIMIT 500`,
+        `${txBase} WHERE t.institute_id = $1 ${activeStuFilter} ORDER BY t.created_at DESC LIMIT 500`,
         [instFilter]
       )
     : user.role === 'superadmin'
     ? pool.query(
-        `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
-                t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
-                coalesce(r.receipt_number, '') AS receipt_number
-         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
-         ORDER BY t.created_at DESC LIMIT 500`
+        `${txBase} WHERE 1=1 ${activeStuFilter} ORDER BY t.created_at DESC LIMIT 500`
       )
     : pool.query(
-        `SELECT t.id, t.idempotency_key, t.fee_account_id, t.institute_id, t.student_id, t.amount,
-                t.payment_method, t.payment_date, t.reference_number, t.notes, t.created_at,
-                coalesce(r.receipt_number, '') AS receipt_number
-         FROM fee_transactions t LEFT JOIN receipts r ON r.transaction_id = t.id
-         WHERE t.institute_id = ANY($1::uuid[]) ORDER BY t.created_at DESC LIMIT 500`,
+        `${txBase} WHERE t.institute_id = ANY($1::uuid[]) ${activeStuFilter} ORDER BY t.created_at DESC LIMIT 500`,
         [user.institute_ids]
       );
 
@@ -2900,8 +2909,121 @@ apiApp.get('/api/fees', requireAuth, requireRole('superadmin', 'owner', 'student
       total_paid: Number(a.total_paid),
       balance_due: Number(a.balance_due),
     })),
-    transactions: txRes.rows.map((t) => ({ ...t, amount: Number(t.amount), recorded_by: 'Admin' })),
+    transactions: txRes.rows.map((t) => ({ ...t, amount: Number(t.amount), recorded_by: t.recorded_by || 'Admin' })),
   });
+}));
+
+apiApp.patch('/api/fees/accounts/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid fee account ID.' });
+    return;
+  }
+  const schema = z.object({
+    total_fee: z.coerce.number().min(0).max(50_000_000).optional(),
+    discount_amount: z.coerce.number().min(0).max(50_000_000).optional(),
+    scholarship_amount: z.coerce.number().min(0).max(50_000_000).optional(),
+    total_paid: z.coerce.number().min(0).max(50_000_000).optional(),
+    reason: z.string().max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please provide valid non-negative fee amounts.' });
+    return;
+  }
+  const d = parsed.data;
+  const pool = requirePool();
+  const client = await pool.connect();
+  let updated: Record<string, unknown> | null = null;
+  let beforeSnap: Record<string, unknown> | null = null;
+  let instId = '';
+  try {
+    await client.query('BEGIN');
+    const curRes = await client.query(`SELECT * FROM public.student_fee_accounts WHERE id = $1 FOR UPDATE`, [req.params.id]);
+    const cur = curRes.rows[0];
+    if (!cur) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Fee account not found.' });
+      return;
+    }
+    instId = String(cur.institute_id);
+    if (!canAccessInstitute(req.user!, instId)) {
+      await client.query('ROLLBACK');
+      res.status(403).json({ error: 'Unauthorized institute access.' });
+      return;
+    }
+
+    const nextTotalFee = d.total_fee ?? Number(cur.total_fee || 0);
+    const nextDiscount = d.discount_amount ?? Number(cur.discount_amount || 0);
+    const nextScholarship = d.scholarship_amount ?? Number(cur.scholarship_amount || 0);
+    const nextNet = Math.max(0, Math.round((nextTotalFee - nextDiscount - nextScholarship) * 100) / 100);
+    const nextPaid = d.total_paid ?? Number(cur.total_paid || 0);
+
+    if (nextDiscount + nextScholarship > nextTotalFee) {
+      await client.query('ROLLBACK');
+      res.status(400).json({ error: 'Discount plus scholarship cannot exceed total fee.' });
+      return;
+    }
+    if (nextPaid > nextNet + 0.01) {
+      await client.query('ROLLBACK');
+      res.status(400).json({ error: `Already paid amount (Rs. ${nextPaid.toFixed(2)}) cannot exceed net payable fee (Rs. ${nextNet.toFixed(2)}).` });
+      return;
+    }
+
+    beforeSnap = {
+      total_fee: Number(cur.total_fee || 0),
+      discount_amount: Number(cur.discount_amount || 0),
+      scholarship_amount: Number(cur.scholarship_amount || 0),
+      net_payable: Number(cur.net_payable || 0),
+      total_paid: Number(cur.total_paid || 0),
+      balance_due: Number(cur.balance_due || 0),
+    };
+
+    const updRes = await client.query(
+      `UPDATE public.student_fee_accounts
+       SET total_fee = $1,
+           discount_amount = $2,
+           scholarship_amount = $3,
+           total_paid = $4,
+           updated_at = now()
+       WHERE id = $5
+       RETURNING *`,
+      [nextTotalFee, nextDiscount, nextScholarship, nextPaid, req.params.id]
+    );
+    updated = updRes.rows[0];
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  invalidateServerCache('dashboard:');
+  if (updated) {
+    await logAuditPg(pool, req.user, 'FEE_ACCOUNT_UPDATED', 'student_fee_accounts', req.params.id, instId, {
+      before: beforeSnap,
+      after: {
+        total_fee: Number(updated.total_fee),
+        discount_amount: Number(updated.discount_amount),
+        scholarship_amount: Number(updated.scholarship_amount),
+        net_payable: Number(updated.net_payable),
+        total_paid: Number(updated.total_paid),
+        balance_due: Number(updated.balance_due),
+      },
+      reason: d.reason?.trim() || 'Manual fee adjustment',
+    });
+    res.json({
+      account: {
+        ...updated,
+        total_fee: Number(updated.total_fee),
+        discount_amount: Number(updated.discount_amount),
+        scholarship_amount: Number(updated.scholarship_amount),
+        net_payable: Number(updated.net_payable),
+        total_paid: Number(updated.total_paid),
+        balance_due: Number(updated.balance_due),
+      },
+    });
+  }
 }));
 
 apiApp.post('/api/fees/payments', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
@@ -2942,6 +3064,7 @@ apiApp.post('/api/fees/payments', requireAuth, requireRole('superadmin', 'owner'
     collectedByName: req.user!.full_name,
   });
   if (!result.duplicate) {
+    invalidateServerCache('dashboard:');
     await logAuditPg(pool, req.user, 'FEE_PAYMENT_RECORDED', 'fee_transactions', String(result.transaction.id), String(acc.institute_id), {
       amount: d.amount,
       receipt_number: result.receipt.receipt_number,

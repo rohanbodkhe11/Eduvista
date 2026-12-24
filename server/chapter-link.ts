@@ -55,6 +55,12 @@ interface QuestionFkColumns {
 
 let cachedFkCols: QuestionFkColumns | null = null;
 let syncInFlight: Promise<number> | null = null;
+let lastSyncCompletedAt = 0;
+const SYNC_TTL_MS = 5 * 60 * 1000;
+
+export function invalidateChapterLinkSync(): void {
+  lastSyncCompletedAt = 0;
+}
 
 export async function getQuestionFkColumns(db: DbLike): Promise<QuestionFkColumns> {
   if (cachedFkCols) return cachedFkCols;
@@ -352,6 +358,9 @@ export async function resolveAndEnsureChapterHierarchy(
  * Fast no-op (~1ms) once all existing rows are linked.
  */
 export async function syncQuestionBankChapterLinks(pool: Pool, force = false): Promise<number> {
+  if (!force && lastSyncCompletedAt > 0 && Date.now() - lastSyncCompletedAt < SYNC_TTL_MS) {
+    return 0;
+  }
   if (syncInFlight && !force) return syncInFlight;
 
   const run = async (): Promise<number> => {
@@ -472,8 +481,13 @@ export async function syncQuestionBankChapterLinks(pool: Pool, force = false): P
     return totalUpdated;
   };
 
-  syncInFlight = run().finally(() => {
-    syncInFlight = null;
-  });
+  syncInFlight = run()
+    .then((res) => {
+      lastSyncCompletedAt = Date.now();
+      return res;
+    })
+    .finally(() => {
+      syncInFlight = null;
+    });
   return syncInFlight;
 }

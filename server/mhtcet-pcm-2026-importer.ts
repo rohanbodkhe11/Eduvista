@@ -1050,9 +1050,14 @@ export function getPcmImportRuntimeState(): { lastError: string | null } {
  * public/assets/aistudio/MHT_CET_2026_PCM_Question_Bank_2cbf6732.pdf on server startup.
  * Uses bulk SQL batches + PgBouncer-safe stale-lease claim on question_bank_sources.
  */
+let pcmImportVerifiedCount = 0;
+
 export function ensureMhtCet2026PcmBankImported(
   pool: Pool
 ): Promise<{ imported: number; totalInDb: number; skipped: boolean }> {
+  if (pcmImportVerifiedCount >= 600) {
+    return Promise.resolve({ imported: 0, totalInDb: pcmImportVerifiedCount, skipped: true });
+  }
   if (!inProcessSyncPromise) {
     inProcessSyncPromise = runMhtCet2026PcmImport(pool).catch((err) => {
       lastPcmImportError = err instanceof Error ? err.message : String(err);
@@ -1095,7 +1100,8 @@ async function runMhtCet2026PcmImport(
     Number(existingFast.q_cnt || 0) >= 600 &&
     Number(existingFast.asset_cnt || 0) >= 600
   ) {
-    return { imported: 0, totalInDb: Number(existingFast.q_cnt), skipped: true };
+    pcmImportVerifiedCount = Number(existingFast.q_cnt);
+    return { imported: 0, totalInDb: pcmImportVerifiedCount, skipped: true };
   }
 
   // PgBouncer-safe stale-lease claim: if another live worker updated this source within last 60s, skip this turn

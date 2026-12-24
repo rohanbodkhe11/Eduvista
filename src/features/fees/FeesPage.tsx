@@ -9,6 +9,7 @@ import {
   Loader2,
   Mail,
   MessageSquare,
+  Pencil,
   Printer,
   RotateCcw,
   Settings2,
@@ -29,11 +30,19 @@ import {
 } from './ReceiptModal';
 import { CashRequestsPanel, FeeStructuresPanel, RemindersPanel } from './FeesUpgradePanels';
 
+type FeeAccountRow = FeeAccount & {
+  student_name?: string;
+  admission_number?: string;
+  student_phone?: string;
+  institute_name?: string;
+};
+
 interface FeesPageProps {
   role: AppRole;
   institutes: Institute[];
   selectedInstituteId: string;
   onNotify: (msg: string) => void;
+  onDataChanged?: () => void | Promise<void>;
 }
 
 interface FeesStatus {
@@ -68,18 +77,18 @@ function loadRazorpayCheckoutScript(): Promise<boolean> {
   });
 }
 
-export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: FeesPageProps) {
+export function FeesPage({ role, institutes, selectedInstituteId, onNotify, onDataChanged }: FeesPageProps) {
   const isStaff = role === 'superadmin' || role === 'owner';
-  const [tab, setTab] = useState<'accounts' | 'history' | 'cash_requests' | 'structures' | 'reminders' | 'settings'>(role === 'student' ? 'accounts' : 'accounts');
+  const [tab, setTab] = useState<'accounts' | 'history' | 'cash_requests' | 'structures' | 'reminders' | 'settings'>('accounts');
 
-  const [accounts, setAccounts] = useState<FeeAccount[]>([]);
+  const [accounts, setAccounts] = useState<FeeAccountRow[]>([]);
   const [receipts, setReceipts] = useState<FeeReceiptRecord[]>([]);
   const [students, setStudents] = useState<Student[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<FeesStatus | null>(null);
   const [filter, setFilter] = useState<'all' | 'due' | 'paid'>('all');
 
   // Cash/Offline payment modal
-  const [payAccount, setPayAccount] = useState<FeeAccount | null>(null);
+  const [payAccount, setPayAccount] = useState<FeeAccountRow | null>(null);
   const [payModeTab, setPayModeTab] = useState<'cash' | 'razorpay'>('cash');
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState<PaymentMethod>('cash');
@@ -87,6 +96,25 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
   const [refNo, setRefNo] = useState('');
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
+
+  // Edit Fees modal (supports editing total fee, discount, scholarship & already-paid amount)
+  const [editAccount, setEditAccount] = useState<FeeAccountRow | null>(null);
+  const [editTotalFee, setEditTotalFee] = useState('');
+  const [editDiscount, setEditDiscount] = useState('');
+  const [editScholarship, setEditScholarship] = useState('');
+  const [editTotalPaid, setEditTotalPaid] = useState('');
+  const [editReason, setEditReason] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
+
+  // Edit Payment / Receipt modal
+  const [editReceipt, setEditReceipt] = useState<FeeReceiptRecord | null>(null);
+  const [erAmount, setErAmount] = useState('');
+  const [erMethod, setErMethod] = useState<PaymentMethod>('cash');
+  const [erLabel, setErLabel] = useState('');
+  const [erRef, setErRef] = useState('');
+  const [erDate, setErDate] = useState('');
+  const [erNotes, setErNotes] = useState('');
+  const [erSaving, setErSaving] = useState(false);
 
   // Active receipt preview modal
   const [activeReceipt, setActiveReceipt] = useState<{ record: FeeReceiptRecord; justPaid: boolean } | null>(null);
@@ -118,7 +146,7 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
 
     const cacheKey = `fees:${selectedInstituteId}`;
     const hit = queryCache.get<{
-      accounts: FeeAccount[];
+      accounts: FeeAccountRow[];
       receipts: FeeReceiptRecord[];
       students: Student[];
       gatewayStatus: FeesStatus | null;
@@ -128,14 +156,16 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
       setReceipts(hit.data.receipts);
       setStudents(hit.data.students);
       if (hit.data.gatewayStatus) setGatewayStatus(hit.data.gatewayStatus);
-      if (!force && Date.now() - hit.updatedAt < 25_000) return;
+      if (!force && Date.now() - hit.updatedAt < 15_000) return;
     }
 
     try {
       const [fRes, rRes, sRes, stRes] = await Promise.all([
-        apiRequest<{ accounts: FeeAccount[] }>(`/api/fees?instituteId=${selectedInstituteId}`, { signal: controller.signal }),
+        apiRequest<{ accounts: FeeAccountRow[] }>(`/api/fees?instituteId=${selectedInstituteId}`, { signal: controller.signal }),
         apiRequest<{ items: FeeReceiptRecord[] }>(`/api/receipts?instituteId=${selectedInstituteId}`, { signal: controller.signal }),
-        apiRequest<{ items: Student[] }>(`/api/students?instituteId=${selectedInstituteId}&limit=100`, { signal: controller.signal }).catch(() => ({ items: [] })),
+        isStaff
+          ? apiRequest<{ items: Student[] }>(`/api/students?instituteId=${selectedInstituteId}&limit=100`, { signal: controller.signal }).catch(() => ({ items: [] }))
+          : Promise.resolve({ items: [] }),
         apiRequest<FeesStatus>('/api/fees/status', { signal: controller.signal }).catch(() => null),
       ]);
       if (controller.signal.aborted) return;
@@ -153,7 +183,7 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
     } catch (err) {
       if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
     }
-  }, [selectedInstituteId]);
+  }, [selectedInstituteId, isStaff]);
 
   useEffect(() => {
     void load(false);
@@ -186,7 +216,7 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
     return true;
   });
 
-  const openPaymentModal = (acc: FeeAccount, preferred: 'cash' | 'razorpay') => {
+  const openPaymentModal = (acc: FeeAccountRow, preferred: 'cash' | 'razorpay') => {
     setPayAccount(acc);
     setPayModeTab(preferred);
     setAmount(String(acc.balance_due));
@@ -194,6 +224,84 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
     setInstallmentLabel('');
     setRefNo('');
     setNotes('');
+  };
+
+  const openEditAccountModal = (acc: FeeAccountRow) => {
+    setEditAccount(acc);
+    setEditTotalFee(String(acc.total_fee ?? acc.net_payable ?? 0));
+    setEditDiscount(String(acc.discount_amount ?? 0));
+    setEditScholarship(String(acc.scholarship_amount ?? 0));
+    setEditTotalPaid(String(acc.total_paid ?? 0));
+    setEditReason('');
+  };
+
+  const openEditReceiptModal = (r: FeeReceiptRecord) => {
+    setEditReceipt(r);
+    setErAmount(String(r.amount_received ?? 0));
+    const m = (r.payment_method || 'cash').toLowerCase() as PaymentMethod;
+    setErMethod(['cash', 'upi', 'bank_transfer', 'cheque', 'razorpay', 'other'].includes(m) ? m : 'cash');
+    setErLabel(r.installment_label || '');
+    setErRef(r.payment_reference || r.razorpay_payment_id || '');
+    setErDate((r.payment_timestamp || r.issued_at || new Date().toISOString()).slice(0, 10));
+    setErNotes(r.notes || '');
+  };
+
+  const syncAllDashboards = async () => {
+    queryCache.invalidate('fees:');
+    queryCache.invalidate('workspace:');
+    await load(true);
+    if (onDataChanged) await onDataChanged();
+  };
+
+  const handleSaveFeeEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editAccount) return;
+    setEditSaving(true);
+    try {
+      await apiRequest(`/api/fees/accounts/${editAccount.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          total_fee: Number(editTotalFee),
+          discount_amount: Number(editDiscount || 0),
+          scholarship_amount: Number(editScholarship || 0),
+          total_paid: Number(editTotalPaid || 0),
+          reason: editReason.trim() || undefined,
+        }),
+      });
+      setEditAccount(null);
+      onNotify('Fees updated across both Admin and Student dashboards.');
+      await syncAllDashboards();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to update fees.');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleSaveReceiptEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editReceipt) return;
+    setErSaving(true);
+    try {
+      await apiRequest(`/api/fees/receipts/${editReceipt.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          amount: Number(erAmount),
+          payment_method: erMethod,
+          installment_label: erLabel.trim() || null,
+          reference_number: erRef.trim() || null,
+          payment_date: erDate || undefined,
+          notes: erNotes.trim() || null,
+        }),
+      });
+      setEditReceipt(null);
+      onNotify(`Receipt ${editReceipt.receipt_number} updated. Dashboards and PDF synced.`);
+      await syncAllDashboards();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to update payment record.');
+    } finally {
+      setErSaving(false);
+    }
   };
 
   const handleRecordCashPayment = async (e: React.FormEvent) => {
@@ -217,8 +325,7 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
       setPayAccount(null);
       setActiveReceipt({ record: res.receipt, justPaid: !res.duplicate });
       onNotify(`Payment confirmed. Receipt ${res.receipt.receipt_number} generated.`);
-      queryCache.invalidate('fees:');
-      await load(true);
+      await syncAllDashboards();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Payment failed.');
     } finally {
@@ -275,8 +382,7 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
             setPayAccount(null);
             setActiveReceipt({ record: verified.receipt, justPaid: !verified.duplicate });
             onNotify(`Razorpay payment verified! Receipt ${verified.receipt.receipt_number} generated.`);
-            queryCache.invalidate('fees:');
-            await load(true);
+            await syncAllDashboards();
           } catch (err) {
             onNotify(err instanceof Error ? err.message : 'Payment verification failed.');
           } finally {
@@ -319,8 +425,7 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
       setRefundAmount('');
       setRefundReason('');
       setRefundRef('');
-      queryCache.invalidate('fees:');
-      await load(true);
+      await syncAllDashboards();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Refund failed.');
     } finally {
@@ -529,14 +634,31 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {visibleAccounts.map((acc) => {
                       const stu = stuOf(acc.student_id);
+                      const displayStuName = acc.student_name || stu?.full_name || acc.student_id;
+                      const displayInstName = acc.institute_name || instName(acc.institute_id);
                       return (
                         <tr key={acc.id}>
-                          <td className="px-4 py-3 font-medium text-slate-900 dark:text-white whitespace-nowrap">{stu?.full_name || acc.student_id}</td>
-                          <td className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{instName(acc.institute_id)}</td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <div className="font-medium text-slate-900 dark:text-white">{displayStuName}</div>
+                            {acc.admission_number && (
+                              <div className="text-[11px] font-mono text-slate-400">{acc.admission_number}</div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{displayInstName}</td>
                           <td className="px-4 py-3 text-right font-mono tabular-nums">{formatINR(acc.net_payable)}</td>
                           <td className="px-4 py-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">{formatINR(acc.total_paid)}</td>
                           <td className="px-4 py-3 text-right font-mono tabular-nums text-amber-700 dark:text-amber-400">{formatINR(acc.balance_due)}</td>
-                          <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
+                          <td className="px-4 py-3 text-right whitespace-nowrap space-x-2.5">
+                            {isStaff && (
+                              <button
+                                type="button"
+                                onClick={() => openEditAccountModal(acc)}
+                                className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-blue-600 hover:underline"
+                                title="Edit Total Fee, Discount, Scholarship, or Already Paid Amount"
+                              >
+                                <Pencil className="h-3.5 w-3.5" /> Edit Fees
+                              </button>
+                            )}
                             {isStaff && acc.balance_due > 0 && (
                               <button type="button" onClick={() => openPaymentModal(acc, 'cash')} className="text-xs font-semibold text-blue-600 hover:underline">
                                 Record Payment
@@ -567,7 +689,7 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
                                   <Mail className="h-3.5 w-3.5" /> Email
                                 </button>
                                 <a
-                                  href={buildWhatsAppLink(stu.guardian.phone, `Fee reminder for ${stu.full_name} at ${instName(acc.institute_id)}: Pending balance ${formatINR(acc.balance_due)}.`)}
+                                  href={buildWhatsAppLink(stu.guardian.phone, `Fee reminder for ${displayStuName} at ${displayInstName}: Pending balance ${formatINR(acc.balance_due)}.`)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
@@ -665,6 +787,15 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
                           >
                             <Download className="h-3 w-3" /> PDF
                           </button>
+                          {isStaff && !isRef && (
+                            <button
+                              type="button"
+                              onClick={() => openEditReceiptModal(r)}
+                              className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200 hover:text-blue-600 hover:underline"
+                            >
+                              <Pencil className="h-3 w-3" /> Edit
+                            </button>
+                          )}
                           {isStaff && refundable > 0 && (
                             <button
                               type="button"
@@ -851,6 +982,131 @@ export function FeesPage({ role, institutes, selectedInstituteId, onNotify }: Fe
               <button type="button" onClick={() => setRefundTarget(null)} className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold">Cancel</button>
               <button type="submit" disabled={refundSaving} className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">
                 {refundSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Issue Credit Note
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EDIT FEES MODAL */}
+      {editAccount && (() => {
+        const previewGross = Number(editTotalFee || 0);
+        const previewDisc = Number(editDiscount || 0);
+        const previewSch = Number(editScholarship || 0);
+        const previewNet = Math.max(0, previewGross - previewDisc - previewSch);
+        const previewPaid = Number(editTotalPaid || 0);
+        const previewBal = Math.max(0, previewNet - previewPaid);
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+            <form onSubmit={handleSaveFeeEdit} className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">Edit Student Fees</h2>
+                  <p className="text-xs text-slate-500">
+                    {editAccount.student_name || stuOf(editAccount.student_id)?.full_name || 'Student'}
+                    {editAccount.admission_number ? ` · ${editAccount.admission_number}` : ''}
+                  </p>
+                </div>
+                <button type="button" onClick={() => setEditAccount(null)}><X className="h-5 w-5 text-slate-400" /></button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <label className="block space-y-1 sm:col-span-2">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">Total Course Fee (INR)</span>
+                  <input required type="number" step="0.01" min={0} value={editTotalFee} onChange={(e) => setEditTotalFee(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm tabular-nums" />
+                </label>
+                <label className="block space-y-1">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">Discount (INR)</span>
+                  <input type="number" step="0.01" min={0} value={editDiscount} onChange={(e) => setEditDiscount(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm tabular-nums" />
+                </label>
+                <label className="block space-y-1">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">Scholarship (INR)</span>
+                  <input type="number" step="0.01" min={0} value={editScholarship} onChange={(e) => setEditScholarship(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm tabular-nums" />
+                </label>
+                <label className="block space-y-1 sm:col-span-2">
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">Already Paid / Total Paid Fee (INR)</span>
+                  <input required type="number" step="0.01" min={0} value={editTotalPaid} onChange={(e) => setEditTotalPaid(e.target.value)} className="w-full rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20 px-3 py-2 text-sm font-semibold tabular-nums" />
+                </label>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 p-3 flex items-center justify-between text-xs">
+                <div>
+                  <div className="text-slate-500">Net Payable</div>
+                  <div className="font-mono font-bold text-slate-900 dark:text-white">{formatINR(previewNet)}</div>
+                </div>
+                <div className="text-right">
+                  <div className="text-slate-500">Updated Balance Due</div>
+                  <div className={`font-mono font-bold ${previewBal > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>{formatINR(previewBal)}</div>
+                </div>
+              </div>
+
+              <label className="block text-xs space-y-1">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">Adjustment Note / Reason (optional)</span>
+                <input value={editReason} onChange={(e) => setEditReason(e.target.value)} placeholder="e.g., Prior fee paid before portal setup" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+              </label>
+
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setEditAccount(null)} className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold">Cancel</button>
+                <button type="submit" disabled={editSaving} className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50">
+                  {editSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Save & Update Dashboards
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
+      {/* EDIT PAYMENT / RECEIPT MODAL */}
+      {editReceipt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+          <form onSubmit={handleSaveReceiptEdit} className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">Edit Payment / Receipt</h2>
+                <p className="text-xs font-mono text-slate-500">{editReceipt.receipt_number} · {editReceipt.student_name}</p>
+              </div>
+              <button type="button" onClick={() => setEditReceipt(null)}><X className="h-5 w-5 text-slate-400" /></button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <label className="block space-y-1">
+                <span className="font-semibold">Amount Paid (INR)</span>
+                <input required type="number" step="0.01" min={1} value={erAmount} onChange={(e) => setErAmount(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm tabular-nums" />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-semibold">Payment Mode</span>
+                <select value={erMethod} onChange={(e) => setErMethod(e.target.value as PaymentMethod)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm">
+                  <option value="cash">Cash</option>
+                  <option value="upi">UPI</option>
+                  <option value="bank_transfer">Bank Transfer</option>
+                  <option value="cheque">Cheque</option>
+                  <option value="other">Other</option>
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <span className="font-semibold">Payment Date</span>
+                <input type="date" value={erDate} onChange={(e) => setErDate(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-semibold">Installment Label</span>
+                <input value={erLabel} onChange={(e) => setErLabel(e.target.value)} placeholder="Installment 1" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+              </label>
+              <label className="block space-y-1 sm:col-span-2">
+                <span className="font-semibold">Transaction / UTR Reference</span>
+                <input value={erRef} onChange={(e) => setErRef(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+              </label>
+              <label className="block space-y-1 sm:col-span-2">
+                <span className="font-semibold">Remarks / Notes</span>
+                <input value={erNotes} onChange={(e) => setErNotes(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditReceipt(null)} className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold">Cancel</button>
+              <button type="submit" disabled={erSaving} className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50">
+                {erSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Update Receipt & Sync
               </button>
             </div>
           </form>

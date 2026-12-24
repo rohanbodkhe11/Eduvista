@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
 import { getQuizSchemaInfo } from './quiz-schema.js';
-import { syncQuestionBankChapterLinks } from './chapter-link.js';
+import { getQuestionFkColumns, syncQuestionBankChapterLinks } from './chapter-link.js';
 import { ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
 import { ensureMhtCet2026PcbBankImported } from './mhtcet-pcb-2026-importer.js';
 
@@ -416,12 +416,17 @@ export function registerChapterPracticeRoutes(apiApp: Express, deps: ChapterPrac
         return;
       }
 
+      const fkCols = await getQuestionFkColumns(pool);
+      const courseSelect = fkCols.hasCourseId ? 'q.course_id' : 'NULL::uuid AS course_id';
+      const subjectSelect = fkCols.hasSubjectId ? 'q.subject_id' : 'c.subject_id AS subject_id';
+      const resolvedCourseExpr = fkCols.hasCourseId ? 'COALESCE(q.course_id, s.course_id)' : 's.course_id';
+
       const [questionsRes, rulesRes, histRes, bestRes] = await Promise.all([
         pool.query(
           `SELECT q.id,
                   q.chapter_id,
-                  q.subject_id,
-                  q.course_id,
+                  ${subjectSelect},
+                  ${courseSelect},
                   q.difficulty,
                   q.difficulty_label,
                   q.practice_institute_ids,
@@ -433,11 +438,11 @@ export function registerChapterPracticeRoutes(apiApp: Express, deps: ChapterPrac
                   c.chapter_number,
                   s.id AS joined_subject_id,
                   s.name AS subject_name,
-                  COALESCE(q.course_id, s.course_id) AS resolved_course_id
+                  ${resolvedCourseExpr} AS resolved_course_id
            FROM public.questions q
            INNER JOIN public.chapters c ON c.id = q.chapter_id
            INNER JOIN public.subjects s ON s.id = c.subject_id
-           LEFT JOIN public.courses cr ON cr.id = COALESCE(q.course_id, s.course_id)
+           LEFT JOIN public.courses cr ON cr.id = ${resolvedCourseExpr}
            WHERE q.source_bank_question_id IS NULL
              AND COALESCE(q.is_archived, false) = false
              AND q.approval_status = 'approved'

@@ -213,7 +213,7 @@ function AuthenticatedWorkspace() {
       case 'institutes':
         return <InstitutesPage institutes={institutes} onRefresh={handleRefreshWorkspace} onNotify={notify} />;
       case 'students':
-        return <StudentsPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} courses={courses} batches={batches} onNotify={notify} globalSearch={globalSearch} />;
+        return <StudentsPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} courses={courses} batches={batches} onNotify={notify} onDataChanged={handleRefreshWorkspace} globalSearch={globalSearch} />;
       case 'teachers':
         return <TeachersPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} />;
       case 'academics':
@@ -223,7 +223,7 @@ function AuthenticatedWorkspace() {
       case 'attendance':
         return <AttendancePage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} batches={batches} onNotify={notify} />;
       case 'fees':
-        return <FeesPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} />;
+        return <FeesPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} onDataChanged={handleRefreshWorkspace} />;
       case 'payroll':
         return <PayrollPage role={user.role} institutes={institutes} selectedInstituteId={selectedInstituteId} onNotify={notify} />;
       case 'ai-quiz':

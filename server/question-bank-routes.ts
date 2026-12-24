@@ -14,6 +14,7 @@ import {
   type QuestionSchemaInfo,
 } from './quiz-schema.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
+import { getQuestionFkColumns, resolveAndEnsureChapterHierarchy, syncQuestionBankChapterLinks } from './chapter-link.js';
 import { parseQuestionBankPdf, type ParsedBankQuestion, type ParsedChapterSummary } from './pdf-question-parser.js';
 import { getExtraQuestionCols, insertClassifiedQuestionBatch, MHT_CET_2026_PCM_FILENAME, MHT_CET_2026_PCM_REL_PATH, ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
 import { uploadPdfToSupabaseStorage } from './storage.js';
@@ -312,6 +313,28 @@ async function insertBankQuestionWithOptions(
   if (qCols.hasQuestionIsPublished) {
     cols.push('is_published');
     vals.push(false);
+  }
+  const fkCols = await getQuestionFkColumns(client);
+  if (fkCols.hasCourseId || fkCols.hasSubjectId || fkCols.hasChapterId) {
+    const resolved = await resolveAndEnsureChapterHierarchy(client, {
+      examName: q.exam_name,
+      subjectName: q.subject_name,
+      chapterName: q.chapter_name,
+      chapterNumber: q.chapter_number,
+      standard: q.standard,
+    });
+    if (fkCols.hasCourseId) {
+      cols.push('course_id');
+      vals.push(resolved.courseId);
+    }
+    if (fkCols.hasSubjectId) {
+      cols.push('subject_id');
+      vals.push(resolved.subjectId);
+    }
+    if (fkCols.hasChapterId) {
+      cols.push('chapter_id');
+      vals.push(resolved.chapterId);
+    }
   }
 
   const ph = vals.map((_, i) => `$${i + 1}`).join(',');
@@ -908,7 +931,8 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         `SELECT q.id, q.${qCols.textCol} AS stem, q.exam_name, q.subject_name, q.standard,
                 q.chapter_number, q.chapter_name, q.topic, q.original_question_number,
                 q.difficulty_label, q.correct_option_label, q.explanation,
-                q.approval_status, q.is_flagged, q.flag_reason, q.source_pdf_id, q.created_at
+                q.approval_status, COALESCE(q.practice_published, false) AS practice_published,
+                q.is_flagged, q.flag_reason, q.source_pdf_id, q.created_at
          FROM questions q
          WHERE ${where}
          ORDER BY q.subject_name ASC, q.standard ASC, COALESCE(q.chapter_number, 0) ASC,
@@ -971,6 +995,14 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         stem: z.string().min(3).max(4000).optional(),
         topic: z.string().max(300).optional().nullable(),
         explanation: z.string().max(3000).optional(),
+        exam_name: z.string().min(1).max(80).optional(),
+        subject_name: z.string().min(1).max(80).optional(),
+        chapter_name: z.string().min(1).max(180).optional(),
+        chapter_number: z.coerce.number().int().positive().max(200).nullable().optional(),
+        course_id: z.string().uuid().nullable().optional(),
+        subject_id: z.string().uuid().nullable().optional(),
+        chapter_id: z.string().uuid().nullable().optional(),
+        practice_published: z.boolean().optional(),
         difficulty_label: z.enum(['unclassified', 'easy', 'medium', 'hard']).optional(),
         approval_status: z.enum(['pending_review', 'approved', 'rejected']).optional(),
         correct_option_label: z.enum(['A', 'B', 'C', 'D']).nullable().optional(),
@@ -995,12 +1027,22 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
+      const fkCols = await getQuestionFkColumns(pool);
 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const exists = await client.query(`SELECT id, correct_option_label FROM questions WHERE id = $1`, [req.params.id]);
-        if (!exists.rows[0]) {
+        const exists = await client.query(
+          `SELECT id, correct_option_label, exam_name, exam_category, subject_name, chapter_name, chapter_number, standard,
+                  ${fkCols.hasCourseId ? 'course_id,' : 'NULL::uuid AS course_id,'}
+                  ${fkCols.hasSubjectId ? 'subject_id,' : 'NULL::uuid AS subject_id,'}
+                  ${fkCols.hasChapterId ? 'chapter_id,' : 'NULL::uuid AS chapter_id,'}
+                  approval_status
+           FROM questions WHERE id = $1`,
+          [req.params.id]
+        );
+        const curRow = exists.rows[0];
+        if (!curRow) {
           await client.query('ROLLBACK');
           res.status(404).json({ error: 'Question not found.' });
           return;
@@ -1015,10 +1057,44 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         if (d.stem !== undefined) addSet(qCols.textCol, d.stem.trim());
         if (d.topic !== undefined) addSet('topic', d.topic ? d.topic.trim() : null);
         if (d.explanation !== undefined) addSet('explanation', d.explanation.trim());
+        if (d.exam_name !== undefined) {
+          addSet('exam_name', d.exam_name.trim());
+          addSet('exam_category', d.exam_name.trim());
+        }
+        if (d.subject_name !== undefined) addSet('subject_name', d.subject_name.trim());
+        if (d.chapter_name !== undefined) addSet('chapter_name', d.chapter_name.trim());
+        if (d.chapter_number !== undefined) addSet('chapter_number', d.chapter_number);
         if (d.difficulty_label !== undefined) {
           addSet('difficulty_label', d.difficulty_label);
           addSet('difficulty', difficultyLabelToEnum(d.difficulty_label));
         }
+
+        const hierarchyTouched =
+          d.exam_name !== undefined ||
+          d.subject_name !== undefined ||
+          d.chapter_name !== undefined ||
+          d.chapter_number !== undefined ||
+          d.course_id !== undefined ||
+          d.subject_id !== undefined ||
+          d.chapter_id !== undefined ||
+          !curRow.chapter_id;
+
+        if (hierarchyTouched) {
+          const resolved = await resolveAndEnsureChapterHierarchy(client, {
+            examName: d.exam_name ?? curRow.exam_name ?? curRow.exam_category ?? 'General',
+            subjectName: d.subject_name ?? curRow.subject_name ?? 'General',
+            chapterName: d.chapter_name ?? curRow.chapter_name ?? 'General',
+            chapterNumber: d.chapter_number !== undefined ? d.chapter_number : curRow.chapter_number,
+            standard: curRow.standard ?? null,
+            courseId: d.course_id ?? null,
+            subjectId: d.subject_id ?? null,
+            chapterId: d.chapter_id ?? null,
+          });
+          if (fkCols.hasCourseId) addSet('course_id', resolved.courseId);
+          if (fkCols.hasSubjectId) addSet('subject_id', resolved.subjectId);
+          if (fkCols.hasChapterId) addSet('chapter_id', resolved.chapterId);
+        }
+
         if (d.approval_status !== undefined) {
           addSet('approval_status', d.approval_status);
           addSet('reviewed_by_account_id', req.user!.id);
@@ -1027,7 +1103,19 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
             addSet('is_published', d.approval_status === 'approved');
           }
           if (d.approval_status === 'approved') {
-            sets.push(`practice_published = true`, `practice_published_at = COALESCE(practice_published_at, now())`);
+            if (d.practice_published === undefined) {
+              sets.push(`practice_published = true`, `practice_published_at = COALESCE(practice_published_at, now())`);
+            }
+          } else if (d.practice_published === undefined) {
+            sets.push(`practice_published = false`);
+          }
+        }
+        if (d.practice_published !== undefined) {
+          addSet('practice_published', d.practice_published);
+          if (d.practice_published) {
+            sets.push(`practice_published_at = COALESCE(practice_published_at, now())`);
+          } else {
+            sets.push(`practice_published_at = NULL`);
           }
         }
         if (d.correct_option_label !== undefined) addSet('correct_option_label', d.correct_option_label);
@@ -1158,6 +1246,9 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
          WHERE ${conds.join(' AND ')}`,
         params
       );
+      if (d.status === 'approved') {
+        await syncQuestionBankChapterLinks(pool).catch(() => {});
+      }
       res.json({ ok: true, updated_count: upd.rowCount || 0 });
     })
   );

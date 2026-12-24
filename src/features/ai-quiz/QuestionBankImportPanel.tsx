@@ -106,6 +106,7 @@ interface BankQuestion {
   correct_option_label: 'A' | 'B' | 'C' | 'D' | null;
   explanation: string;
   approval_status: 'pending_review' | 'approved' | 'rejected';
+  practice_published?: boolean;
   is_flagged: boolean;
   flag_reason: string | null;
   source_pdf_id: string | null;
@@ -387,11 +388,15 @@ export function QuestionBankImportPanel({ onNotify, onOpenChapterQuiz }: Questio
         method: 'PATCH',
         body: JSON.stringify({
           stem: editingQ.stem,
+          exam_name: editingQ.exam_name.trim(),
+          subject_name: editingQ.subject_name.trim(),
+          chapter_name: editingQ.chapter_name.trim(),
           topic: editingQ.topic || null,
           explanation: editingQ.explanation,
           difficulty_label: editingQ.difficulty_label,
           correct_option_label: editingQ.correct_option_label,
           approval_status: editingQ.approval_status,
+          practice_published: editingQ.approval_status === 'approved' ? Boolean(editingQ.practice_published) : false,
           is_flagged: editingQ.is_flagged,
           flag_reason: editingQ.is_flagged ? editingQ.flag_reason : null,
           options: editingQ.options.map((o) => ({ label: o.label, text: o.text })),
@@ -882,6 +887,11 @@ export function QuestionBankImportPanel({ onNotify, onOpenChapterQuiz }: Questio
                         }`}>
                           {q.approval_status.replace('_', ' ')}
                         </span>
+                        {q.practice_published && (
+                          <span className="rounded bg-blue-50 dark:bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#2563EB] dark:text-blue-300">
+                            Published
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -955,6 +965,33 @@ export function QuestionBankImportPanel({ onNotify, onOpenChapterQuiz }: Questio
               <button type="button" onClick={() => setEditingQ(null)} className="p-1 text-slate-400 hover:text-slate-600"><X className="h-4 w-4" /></button>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label className="block text-xs space-y-1">
+                <span className="font-semibold">Exam</span>
+                <input
+                  value={editingQ.exam_name}
+                  onChange={(e) => setEditingQ({ ...editingQ, exam_name: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                />
+              </label>
+              <label className="block text-xs space-y-1">
+                <span className="font-semibold">Subject</span>
+                <input
+                  value={editingQ.subject_name}
+                  onChange={(e) => setEditingQ({ ...editingQ, subject_name: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                />
+              </label>
+              <label className="block text-xs space-y-1">
+                <span className="font-semibold">Chapter</span>
+                <input
+                  value={editingQ.chapter_name}
+                  onChange={(e) => setEditingQ({ ...editingQ, chapter_name: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                />
+              </label>
+            </div>
+
             <label className="block text-xs space-y-1">
               <span className="font-semibold">Question Stem</span>
               <textarea rows={3} value={editingQ.stem} onChange={(e) => setEditingQ({ ...editingQ, stem: e.target.value })} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 text-sm" />
@@ -1021,10 +1058,22 @@ export function QuestionBankImportPanel({ onNotify, onOpenChapterQuiz }: Questio
                 <span className="font-semibold">Topic (optional)</span>
                 <input value={editingQ.topic || ''} onChange={(e) => setEditingQ({ ...editingQ, topic: e.target.value })} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs" />
               </label>
-              <label className="flex items-center gap-2 text-xs pt-5 cursor-pointer">
-                <input type="checkbox" checked={editingQ.is_flagged} onChange={(e) => setEditingQ({ ...editingQ, is_flagged: e.target.checked })} />
-                Keep flagged for review
-              </label>
+              <div className="flex flex-col justify-end gap-1.5 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={editingQ.is_flagged} onChange={(e) => setEditingQ({ ...editingQ, is_flagged: e.target.checked })} />
+                  Keep flagged for review
+                </label>
+                {editingQ.approval_status === 'approved' && (
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(editingQ.practice_published)}
+                      onChange={(e) => setEditingQ({ ...editingQ, practice_published: e.target.checked })}
+                    />
+                    Publish to Chapterwise Practice
+                  </label>
+                )}
+              </div>
             </div>
 
             <label className="block text-xs space-y-1">

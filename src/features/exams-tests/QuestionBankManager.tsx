@@ -144,6 +144,7 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
   const [explanation, setExplanation] = useState('');
   const [correctText, setCorrectText] = useState('');
   const [approvalStatus, setApprovalStatus] = useState<'draft' | 'pending_review' | 'approved'>('pending_review');
+  const [practicePublished, setPracticePublished] = useState(true);
   const [options, setOptions] = useState<Array<{ id?: string; label: string; text: string; is_correct: boolean }>>([
     { label: 'A', text: '', is_correct: true },
     { label: 'B', text: '', is_correct: false },
@@ -206,6 +207,7 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
     setExplanation('');
     setCorrectText('');
     setApprovalStatus('pending_review');
+    setPracticePublished(true);
     setOptions([
       { label: 'A', text: '', is_correct: true },
       { label: 'B', text: '', is_correct: false },
@@ -231,6 +233,7 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
     setExplanation(q.explanation || '');
     setCorrectText(q.correct_answer_text || '');
     setApprovalStatus(q.approval_status === 'approved' ? 'approved' : q.approval_status === 'draft' ? 'draft' : 'pending_review');
+    setPracticePublished(q.practice_published !== false);
     setOptions(
       q.options.length > 0
         ? q.options.map((o) => ({ id: o.id, label: o.label, text: o.text, is_correct: o.is_correct }))
@@ -265,6 +268,7 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
         explanation: explanation.trim(),
         correct_answer_text: needsOptions ? null : correctText.trim() || null,
         approval_status: approvalStatus,
+        practice_published: approvalStatus === 'approved' ? practicePublished : false,
         options: needsOptions
           ? options.filter((o) => o.text.trim().length > 0)
           : [],
@@ -724,11 +728,17 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div>
                 <label className="block font-semibold mb-1">Exam Category</label>
-                <input value={examName} onChange={(e) => setExamName(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" required />
+                <input list="qb-exams-list" value={examName} onChange={(e) => setExamName(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" required />
+                <datalist id="qb-exams-list">
+                  {(summary?.facets.exams || []).map((ex) => <option key={ex} value={ex} />)}
+                </datalist>
               </div>
               <div>
                 <label className="block font-semibold mb-1">Subject</label>
-                <input value={subjectName} onChange={(e) => setSubjectName(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" required />
+                <input list="qb-subjects-list" value={subjectName} onChange={(e) => setSubjectName(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" required />
+                <datalist id="qb-subjects-list">
+                  {(summary?.facets.subjects || []).map((s) => <option key={s} value={s} />)}
+                </datalist>
               </div>
               <div>
                 <label className="block font-semibold mb-1">Standard / Class</label>
@@ -736,7 +746,10 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
               </div>
               <div>
                 <label className="block font-semibold mb-1">Chapter</label>
-                <input value={chapterName} onChange={(e) => setChapterName(e.target.value)} placeholder="e.g. Rotational Dynamics" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" />
+                <input list="qb-chapters-list" value={chapterName} onChange={(e) => setChapterName(e.target.value)} placeholder="e.g. Rotational Dynamics" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" required />
+                <datalist id="qb-chapters-list">
+                  {(summary?.facets.chapters || []).map((c) => <option key={c} value={c} />)}
+                </datalist>
               </div>
               <div>
                 <label className="block font-semibold mb-1">Topic</label>
@@ -782,6 +795,17 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
                 </select>
               </div>
             </div>
+
+            {approvalStatus === 'approved' && (
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={practicePublished}
+                  onChange={(e) => setPracticePublished(e.target.checked)}
+                />
+                Publish immediately to Student Chapterwise Practice
+              </label>
+            )}
 
             <div className="text-xs">
               <label className="block font-semibold mb-1">Question Stem</label>

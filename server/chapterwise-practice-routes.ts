@@ -4,6 +4,7 @@ import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
+import { syncQuestionBankChapterLinks } from './chapter-link.js';
 import { getQuizSchemaInfo } from './quiz-schema.js';
 import { ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
 
@@ -1832,6 +1833,10 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         params
       );
 
+      if (d.publish && (upd.rowCount || 0) > 0) {
+        await syncQuestionBankChapterLinks(pool).catch(() => {});
+      }
+
       if (deps.writeAudit) {
         await deps.writeAudit(pool, req, d.publish ? 'practice_chapter_published' : 'practice_chapter_unpublished', 'questions', null, {
           exam_name: d.exam_name,
@@ -1915,6 +1920,10 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         `UPDATE public.questions q SET ${sets.join(', ')} WHERE ${conds.join(' AND ')}`,
         params
       );
+
+      if ((upd.rowCount || 0) > 0) {
+        await syncQuestionBankChapterLinks(pool).catch(() => {});
+      }
 
       if (deps.writeAudit) {
         await deps.writeAudit(pool, req, 'practice_publish_all', 'questions', null, {

@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
+import { syncQuestionBankChapterLinks } from './chapter-link.js';
 import { getQuizSchemaInfo } from './quiz-schema.js';
 
 export interface BulkPublishDeps {
@@ -1284,6 +1285,10 @@ export function registerBulkPublishRoutes(apiApp: Express, deps: BulkPublishDeps
         );
 
         await client.query('COMMIT');
+
+        if (idsToPublish.length > 0 || isDone) {
+          await syncQuestionBankChapterLinks(pool).catch(() => {});
+        }
 
         if (isDone && deps.writeAudit) {
           await deps.writeAudit(pool, req, 'practice_bulk_publish_job_finished', 'practice_publish_jobs', String(job.id), {

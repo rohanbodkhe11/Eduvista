@@ -102,6 +102,8 @@ interface AnswerEntry {
 
 interface ActiveAttempt {
   attempt_id: string;
+  chapter_id?: string | null;
+  subject_id?: string | null;
   exam_name: string;
   subject_name: string;
   chapter_name: string;
@@ -121,6 +123,8 @@ interface ActiveAttempt {
 
 interface PracticeResultSummary {
   attempt_id: string;
+  chapter_id?: string | null;
+  subject_id?: string | null;
   exam_name: string;
   subject_name: string;
   chapter_name: string;
@@ -269,7 +273,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     setLoadingCatalog(true);
     setCatalogError(null);
     try {
-      const res = await apiRequest<{ exams: CatalogExam[]; unpublished_available_count?: number }>('/api/practice/catalog');
+      const res = await apiRequest<{ exams: CatalogExam[]; unpublished_available_count?: number }>('/api/chapter-practice/catalog');
       const normalizedExams: CatalogExam[] = (res.exams || []).map((ex) => ({
         ...ex,
         exam_id: ex.exam_id || '',
@@ -304,7 +308,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true);
     try {
-      const res = await apiRequest<{ items: HistoryRow[] }>('/api/practice/history');
+      const res = await apiRequest<{ items: HistoryRow[] }>('/api/chapter-practice/history');
       setHistory(res.items || []);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to load practice history.');
@@ -339,7 +343,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     if (!savedId) return;
 
     let cancelled = false;
-    apiRequest<ActiveAttempt & { saved_answers: Record<string, AnswerEntry> }>(`/api/practice/attempts/${savedId}`)
+    apiRequest<ActiveAttempt & { saved_answers: Record<string, AnswerEntry> }>(`/api/chapter-practice/attempts/${savedId}`)
       .then((res) => {
         if (cancelled) return;
         let localDraft: Record<string, AnswerEntry> = {};
@@ -393,7 +397,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
         is_marked_for_review: entry.is_marked_for_review,
       }));
       const res = await apiRequest<{ result: PracticeResultSummary; review: ReviewItem[] }>(
-        `/api/practice/attempts/${active.attempt_id}/submit`,
+        `/api/chapter-practice/attempts/${active.attempt_id}/submit`,
         {
           method: 'POST',
           body: JSON.stringify({ pending_answers }),
@@ -466,7 +470,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       setStartingChapterId(cleanId);
       setStartError(null);
       try {
-        const res = await apiRequest<ActiveAttempt & { saved_answers: Record<string, AnswerEntry> }>('/api/practice/start', {
+        const res = await apiRequest<ActiveAttempt & { saved_answers: Record<string, AnswerEntry> }>('/api/chapter-practice/start', {
           method: 'POST',
           body: JSON.stringify({ chapter_id: cleanId }),
         });
@@ -505,7 +509,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     async (attemptId: string, questionId: string, entry: AnswerEntry) => {
       setSaveState('saving');
       try {
-        await apiRequest(`/api/practice/attempts/${attemptId}/answer`, {
+        await apiRequest(`/api/chapter-practice/attempts/${attemptId}/answer`, {
           method: 'POST',
           body: JSON.stringify({
             question_id: questionId,
@@ -544,7 +548,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     setLoadingReview(true);
     try {
       const res = await apiRequest<{ result: PracticeResultSummary; review: ReviewItem[] }>(
-        `/api/practice/attempts/${attemptId}/review`
+        `/api/chapter-practice/attempts/${attemptId}/review`
       );
       setResult(res.result);
       setReviewItems(res.review || []);
@@ -979,7 +983,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
               <button
                 type="button"
                 disabled={startingChapterId !== null}
-                onClick={() => retryChapter(result.exam_name, result.subject_name, result.chapter_name)}
+                onClick={() => retryChapter(result.exam_name, result.subject_name, result.chapter_name, result.chapter_id)}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white disabled:opacity-60"
               >
                 {startingChapterId !== null ? (
@@ -1255,6 +1259,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                       onClick={() => {
                         setSelectedExam(ex.exam_name);
                         setSelectedSubject('all');
+                        setStartError(null);
                       }}
                       className={`rounded-xl border px-4 py-2 text-xs font-semibold transition ${
                         activeEx

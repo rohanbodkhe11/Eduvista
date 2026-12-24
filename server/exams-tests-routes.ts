@@ -27,6 +27,7 @@ import {
   type AllowedMaterialMime,
 } from './storage.js';
 import { extractQuizQuestionsDirectlyWithGemini, isGeminiConfigured } from './gemini.js';
+import { getQuestionFkColumns, resolveAndEnsureChapterHierarchy, syncQuestionBankChapterLinks } from './chapter-link.js';
 import type { AuthUser } from '../src/types/erp.js';
 
 interface ExamsTestsDeps {
@@ -790,6 +791,10 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         standard: z.string().max(20).optional().default('12'),
         chapter_name: z.string().max(180).optional().nullable(),
         chapter_number: z.coerce.number().int().positive().max(200).optional().nullable(),
+        course_id: z.string().uuid().optional().nullable(),
+        subject_id: z.string().uuid().optional().nullable(),
+        chapter_id: z.string().uuid().optional().nullable(),
+        practice_published: z.boolean().optional(),
         topic: z.string().max(180).optional().nullable(),
         language: z.enum(['English', 'Marathi', 'Hindi']).default('English'),
         approval_status: z.enum(['draft', 'pending_review', 'approved']).default('pending_review'),
@@ -832,10 +837,22 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
+      const fkCols = await getQuestionFkColumns(pool);
 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        const resolvedHierarchy = await resolveAndEnsureChapterHierarchy(client, {
+          examName: d.exam_name,
+          subjectName: d.subject_name,
+          chapterName: d.chapter_name || d.topic || 'General',
+          chapterNumber: d.chapter_number ?? null,
+          standard: d.standard,
+          courseId: d.course_id ?? null,
+          subjectId: d.subject_id ?? null,
+          chapterId: d.chapter_id ?? null,
+        });
+
         const qCode = makeQuestionCode();
         const correctLabels = d.options.filter((o) => o.is_correct).map((o) => o.label.toUpperCase());
         const correctLabel = needsOptions ? correctLabels.join(',') : null;
@@ -868,6 +885,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           'created_by_account_id',
         ];
         const isApproved = d.approval_status === 'approved';
+        const isPracticePublished = d.practice_published !== undefined ? Boolean(d.practice_published && isApproved) : isApproved;
         const vals: unknown[] = [
           d.stem.trim(),
           qCode,
@@ -879,22 +897,34 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           d.explanation || '',
           needsOptions ? null : (d.correct_answer_text || '').trim() || null,
           correctLabel,
-          d.exam_name,
-          d.exam_name,
-          d.subject_name,
+          resolvedHierarchy.examName,
+          resolvedHierarchy.examName,
+          resolvedHierarchy.subjectName,
           d.standard || '12',
-          d.chapter_name || null,
-          d.chapter_number || null,
-          d.topic || d.chapter_name || null,
+          resolvedHierarchy.chapterName,
+          d.chapter_number || resolvedHierarchy.chapterNumber || null,
+          d.topic || resolvedHierarchy.chapterName || null,
           d.language,
           'manual',
           d.approval_status,
           isApproved ? 'verified' : 'pending_review',
-          isApproved,
-          isApproved ? new Date().toISOString() : null,
+          isPracticePublished,
+          isPracticePublished ? new Date().toISOString() : null,
           false,
           req.user!.id,
         ];
+        if (fkCols.hasCourseId) {
+          cols.push('course_id');
+          vals.push(resolvedHierarchy.courseId);
+        }
+        if (fkCols.hasSubjectId) {
+          cols.push('subject_id');
+          vals.push(resolvedHierarchy.subjectId);
+        }
+        if (fkCols.hasChapterId) {
+          cols.push('chapter_id');
+          vals.push(resolvedHierarchy.chapterId);
+        }
         const ph = vals.map((_, i) => `$${i + 1}`).join(',');
         const qIns = await client.query(`INSERT INTO public.questions (${cols.join(',')}) VALUES (${ph}) RETURNING id`, vals);
         const questionId = String(qIns.rows[0].id);
@@ -965,6 +995,11 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         subject_name: z.string().min(1).max(80).optional(),
         standard: z.string().max(20).optional(),
         chapter_name: z.string().max(180).nullable().optional(),
+        chapter_number: z.coerce.number().int().positive().max(200).nullable().optional(),
+        course_id: z.string().uuid().nullable().optional(),
+        subject_id: z.string().uuid().nullable().optional(),
+        chapter_id: z.string().uuid().nullable().optional(),
+        practice_published: z.boolean().optional(),
         topic: z.string().max(180).nullable().optional(),
         approval_status: z.enum(['draft', 'pending_review', 'approved', 'rejected']).optional(),
         is_flagged: z.boolean().optional(),
@@ -989,12 +1024,22 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
+      const fkCols = await getQuestionFkColumns(pool);
 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const exists = await client.query(`SELECT id FROM public.questions WHERE id = $1`, [req.params.id]);
-        if (!exists.rows[0]) {
+        const exists = await client.query(
+          `SELECT id, exam_name, exam_category, subject_name, chapter_name, chapter_number, standard,
+                  ${fkCols.hasCourseId ? 'course_id,' : 'NULL::uuid AS course_id,'}
+                  ${fkCols.hasSubjectId ? 'subject_id,' : 'NULL::uuid AS subject_id,'}
+                  ${fkCols.hasChapterId ? 'chapter_id,' : 'NULL::uuid AS chapter_id,'}
+                  approval_status
+           FROM public.questions WHERE id = $1`,
+          [req.params.id]
+        );
+        const curRow = exists.rows[0];
+        if (!curRow) {
           await client.query('ROLLBACK');
           res.status(404).json({ error: 'Question not found.' });
           return;
@@ -1023,9 +1068,43 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         if (d.subject_name !== undefined) add('subject_name', d.subject_name);
         if (d.standard !== undefined) add('standard', d.standard);
         if (d.chapter_name !== undefined) add('chapter_name', d.chapter_name);
+        if (d.chapter_number !== undefined) add('chapter_number', d.chapter_number);
         if (d.topic !== undefined) add('topic', d.topic);
         if (d.is_flagged !== undefined) add('is_flagged', d.is_flagged);
         if (d.flag_reason !== undefined) add('flag_reason', d.flag_reason);
+
+        const hierarchyTouched =
+          d.exam_name !== undefined ||
+          d.subject_name !== undefined ||
+          d.chapter_name !== undefined ||
+          d.chapter_number !== undefined ||
+          d.course_id !== undefined ||
+          d.subject_id !== undefined ||
+          d.chapter_id !== undefined ||
+          !curRow.chapter_id;
+
+        if (hierarchyTouched) {
+          const resolved = await resolveAndEnsureChapterHierarchy(client, {
+            examName: d.exam_name ?? curRow.exam_name ?? curRow.exam_category ?? 'General',
+            subjectName: d.subject_name ?? curRow.subject_name ?? 'General',
+            chapterName: (d.chapter_name !== undefined ? d.chapter_name : curRow.chapter_name) || 'General',
+            chapterNumber: d.chapter_number !== undefined ? d.chapter_number : curRow.chapter_number,
+            standard: d.standard ?? curRow.standard ?? null,
+            courseId: d.course_id ?? null,
+            subjectId: d.subject_id ?? null,
+            chapterId: d.chapter_id ?? null,
+          });
+          if (fkCols.hasCourseId) add('course_id', resolved.courseId);
+          if (fkCols.hasSubjectId) add('subject_id', resolved.subjectId);
+          if (fkCols.hasChapterId) add('chapter_id', resolved.chapterId);
+          if (d.exam_name === undefined && !curRow.exam_name) {
+            add('exam_name', resolved.examName);
+            add('exam_category', resolved.examName);
+          }
+          if (d.subject_name === undefined && !curRow.subject_name) add('subject_name', resolved.subjectName);
+          if (d.chapter_name === undefined && !curRow.chapter_name) add('chapter_name', resolved.chapterName);
+        }
+
         if (d.approval_status !== undefined) {
           add('approval_status', d.approval_status);
           add(
@@ -1035,8 +1114,20 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           if (d.approval_status === 'approved') {
             add('reviewed_by_account_id', req.user!.id);
             sets.push(`reviewed_at = now()`);
-            sets.push(`practice_published = true`);
+            if (d.practice_published === undefined) {
+              sets.push(`practice_published = true`);
+              sets.push(`practice_published_at = COALESCE(practice_published_at, now())`);
+            }
+          } else if (d.practice_published === undefined) {
+            sets.push(`practice_published = false`);
+          }
+        }
+        if (d.practice_published !== undefined) {
+          add('practice_published', d.practice_published);
+          if (d.practice_published) {
             sets.push(`practice_published_at = COALESCE(practice_published_at, now())`);
+          } else {
+            sets.push(`practice_published_at = NULL`);
           }
         }
 
@@ -1256,6 +1347,9 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           [status, ver, req.user!.id, ids]
         );
         count = r.rowCount || 0;
+      }
+      if (action === 'approve' || action === 'publish_practice') {
+        await syncQuestionBankChapterLinks(pool).catch(() => {});
       }
       await safeAudit(deps, pool, req, `question_bulk_${action}`, 'questions', null, { count });
       res.json({ ok: true, updated: count });

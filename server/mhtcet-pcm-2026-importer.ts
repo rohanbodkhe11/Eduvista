@@ -6,6 +6,7 @@ import type { Pool, PoolClient } from 'pg';
 import { extractText, getDocumentProxy, getResolvedPDFJS } from 'unpdf';
 import { ensureExamsTestsSchema } from './exams-schema.js';
 import { ensureQuestionBankImportSchema, getQuizSchemaInfo, type QuestionSchemaInfo } from './quiz-schema.js';
+import { getQuestionFkColumns, resolveAndEnsureChapterHierarchy } from './chapter-link.js';
 import { uploadMaterialToSupabaseStorage } from './storage.js';
 import { buildQuestionFingerprint, type ParsedBankQuestion, type ParsedChapterSummary } from './pdf-question-parser.js';
 
@@ -672,6 +673,28 @@ export async function insertClassifiedQuestionBatch(
   let flagged = 0;
 
   if (toInsert.length > 0) {
+    const fkCols = await getQuestionFkColumns(client);
+    const resolvedByKey = new Map<string, { courseId: string; subjectId: string; chapterId: string }>();
+    if (fkCols.hasChapterId || fkCols.hasSubjectId || fkCols.hasCourseId) {
+      for (const q of toInsert) {
+        const key = `${q.exam_name.trim().toLowerCase()}||${q.subject_name.trim().toLowerCase()}||${q.chapter_name.trim().toLowerCase()}`;
+        if (!resolvedByKey.has(key)) {
+          const resolved = await resolveAndEnsureChapterHierarchy(client, {
+            examName: q.exam_name,
+            subjectName: q.subject_name,
+            chapterName: q.chapter_name,
+            chapterNumber: q.chapter_number,
+            standard: q.standard,
+          });
+          resolvedByKey.set(key, {
+            courseId: resolved.courseId,
+            subjectId: resolved.subjectId,
+            chapterId: resolved.chapterId,
+          });
+        }
+      }
+    }
+
     const colDefs: Array<{ name: string; pgType: string; vals: unknown[] }> = [
       { name: qCols.textCol, pgType: 'text', vals: toInsert.map((q) => q.question_text) },
       { name: 'question_type', pgType: 'text', vals: toInsert.map(() => 'single_mcq') },
@@ -773,6 +796,36 @@ export async function insertClassifiedQuestionBatch(
     }
     if (extraCols.hasIsArchived) {
       colDefs.push({ name: 'is_archived', pgType: 'boolean', vals: toInsert.map(() => false) });
+    }
+    if (fkCols.hasCourseId) {
+      colDefs.push({
+        name: 'course_id',
+        pgType: 'uuid',
+        vals: toInsert.map((q) => {
+          const key = `${q.exam_name.trim().toLowerCase()}||${q.subject_name.trim().toLowerCase()}||${q.chapter_name.trim().toLowerCase()}`;
+          return resolvedByKey.get(key)?.courseId || null;
+        }),
+      });
+    }
+    if (fkCols.hasSubjectId) {
+      colDefs.push({
+        name: 'subject_id',
+        pgType: 'uuid',
+        vals: toInsert.map((q) => {
+          const key = `${q.exam_name.trim().toLowerCase()}||${q.subject_name.trim().toLowerCase()}||${q.chapter_name.trim().toLowerCase()}`;
+          return resolvedByKey.get(key)?.subjectId || null;
+        }),
+      });
+    }
+    if (fkCols.hasChapterId) {
+      colDefs.push({
+        name: 'chapter_id',
+        pgType: 'uuid',
+        vals: toInsert.map((q) => {
+          const key = `${q.exam_name.trim().toLowerCase()}||${q.subject_name.trim().toLowerCase()}||${q.chapter_name.trim().toLowerCase()}`;
+          return resolvedByKey.get(key)?.chapterId || null;
+        }),
+      });
     }
 
     const colNames = colDefs.map((c) => c.name);

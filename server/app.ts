@@ -1397,6 +1397,30 @@ apiApp.post('/api/academics/batches', requireAuth, requireRole('superadmin', 'ow
   res.status(201).json({ item: ins.rows[0] });
 }));
 
+apiApp.delete('/api/academics/batches/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
+  const pool = requirePool();
+  await ensureSyllabusSchema(pool);
+  const { id } = req.params;
+  if (!isValidUuid(id)) {
+    res.status(400).json({ error: 'Valid batch ID is required.' });
+    return;
+  }
+  const check = await pool.query(`SELECT institute_id, name FROM batches WHERE id = $1`, [id]);
+  const b = check.rows[0];
+  if (!b) {
+    res.status(404).json({ error: 'Batch not found.' });
+    return;
+  }
+  if (!canAccessInstitute(req.user!, String(b.institute_id))) {
+    res.status(403).json({ error: 'Unauthorized institute access.' });
+    return;
+  }
+  await pool.query(`DELETE FROM batches WHERE id = $1`, [id]);
+  clearPublicSiteCache();
+  await logAuditPg(pool, req.user, 'BATCH_DELETED', 'batches', id, String(b.institute_id), { name: b.name });
+  res.json({ ok: true });
+}));
+
 registerSyllabusRoutes(apiApp, {
   requirePool,
   requireAuth,

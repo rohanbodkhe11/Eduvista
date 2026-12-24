@@ -323,7 +323,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       const persisted = readPersistedPracticeUiState();
       const hasActiveAttempt = (() => {
         try {
-          return Boolean(localStorage.getItem(ACTIVE_ATTEMPT_KEY));
+          return Boolean(sessionStorage.getItem(ACTIVE_ATTEMPT_KEY));
         } catch {
           return false;
         }
@@ -417,7 +417,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   useEffect(() => {
     const savedId = (() => {
       try {
-        return localStorage.getItem(ACTIVE_ATTEMPT_KEY);
+        return sessionStorage.getItem(ACTIVE_ATTEMPT_KEY);
       } catch {
         return null;
       }
@@ -430,7 +430,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
         if (cancelled) return;
         let localDraft: Record<string, AnswerEntry> = {};
         try {
-          const raw = localStorage.getItem(draftStorageKey(savedId));
+          const raw = sessionStorage.getItem(draftStorageKey(savedId));
           if (raw) localDraft = JSON.parse(raw) as Record<string, AnswerEntry>;
         } catch {
           localDraft = {};
@@ -445,8 +445,8 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       })
       .catch(() => {
         try {
-          localStorage.removeItem(ACTIVE_ATTEMPT_KEY);
-          localStorage.removeItem(draftStorageKey(savedId));
+          sessionStorage.removeItem(ACTIVE_ATTEMPT_KEY);
+          sessionStorage.removeItem(draftStorageKey(savedId));
         } catch {
           // ignore storage errors
         }
@@ -460,7 +460,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   // Persist local draft for refresh safety
   const persistLocalDraft = useCallback((attemptId: string, next: Record<string, AnswerEntry>) => {
     try {
-      localStorage.setItem(draftStorageKey(attemptId), JSON.stringify(next));
+      sessionStorage.setItem(draftStorageKey(attemptId), JSON.stringify(next));
     } catch {
       // ignore quota errors
     }
@@ -486,8 +486,8 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
         }
       );
       try {
-        localStorage.removeItem(ACTIVE_ATTEMPT_KEY);
-        localStorage.removeItem(draftStorageKey(active.attempt_id));
+        sessionStorage.removeItem(ACTIVE_ATTEMPT_KEY);
+        sessionStorage.removeItem(draftStorageKey(active.attempt_id));
       } catch {
         // ignore
       }
@@ -684,8 +684,8 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       setSaveState('idle');
       autoSubmittedRef.current = false;
       try {
-        localStorage.setItem(ACTIVE_ATTEMPT_KEY, res.attempt_id);
-        localStorage.setItem(draftStorageKey(res.attempt_id), JSON.stringify(res.saved_answers || {}));
+        sessionStorage.setItem(ACTIVE_ATTEMPT_KEY, res.attempt_id);
+        sessionStorage.setItem(draftStorageKey(res.attempt_id), JSON.stringify(res.saved_answers || {}));
       } catch {
         // ignore storage errors
       }
@@ -723,20 +723,20 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
 
   const updateAnswer = (q: PracticeQuestion, patch: Partial<AnswerEntry>, immediate = true) => {
     if (!active) return;
-    setAnswers((prev) => {
-      const current: AnswerEntry = prev[q.id] || {
-        selected_option_ids: [],
-        text_answer: null,
-        is_marked_for_review: false,
-      };
-      const updated: AnswerEntry = { ...current, ...patch };
-      const next = { ...prev, [q.id]: updated };
-      persistLocalDraft(active.attempt_id, next);
-      if (immediate) {
-        void syncAnswerToServer(active.attempt_id, q.id, updated);
-      }
-      return next;
-    });
+    // Keep side effects outside the React state updater. React StrictMode may
+    // invoke updater functions more than once during development.
+    const current: AnswerEntry = answers[q.id] || {
+      selected_option_ids: [],
+      text_answer: null,
+      is_marked_for_review: false,
+    };
+    const updated: AnswerEntry = { ...current, ...patch };
+    const next = { ...answers, [q.id]: updated };
+    setAnswers(next);
+    persistLocalDraft(active.attempt_id, next);
+    if (immediate) {
+      void syncAnswerToServer(active.attempt_id, q.id, updated);
+    }
   };
 
   const openHistoryReview = async (attemptId: string) => {
@@ -803,6 +803,16 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   // -------------------------------------------------------------------------
   if (view === 'quiz' && active) {
     const q = active.questions[qIndex];
+    if (!q) {
+      return (
+        <div className="mx-auto max-w-xl rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+          This practice attempt has no available question at the current position. Please return to the chapter list and start again.
+          <button type="button" onClick={() => { setActive(null); setView('browse'); }} className="mt-3 block rounded-lg bg-[#101B3D] px-4 py-2 font-semibold text-white">
+            Back to Chapterwise Practice
+          </button>
+        </div>
+      );
+    }
     const entry: AnswerEntry = answers[q.id] || {
       selected_option_ids: [],
       text_answer: null,

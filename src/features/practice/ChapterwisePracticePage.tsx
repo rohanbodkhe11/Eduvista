@@ -35,25 +35,6 @@ interface PracticePolicy {
   passing_percentage: number | null;
 }
 
-interface FilterDifficultyCounts {
-  mixed: number;
-  easy: number;
-  medium: number;
-  hard: number;
-}
-
-interface PracticeSelection {
-  exam_id: string;
-  exam_name: string;
-  subject_id: string;
-  subject_name: string;
-  chapter_id: string;
-  chapter_name: string;
-  practice_mode: 'all' | 'unanswered';
-  difficulty: 'mixed' | 'easy' | 'medium' | 'hard';
-  question_count: number;
-}
-
 interface CatalogChapter {
   exam_id: string;
   exam_name: string;
@@ -68,10 +49,6 @@ interface CatalogChapter {
   hard_count: number;
   attempted_count: number;
   unanswered_count: number;
-  filter_counts?: {
-    all: FilterDifficultyCounts;
-    unanswered: FilterDifficultyCounts;
-  };
   best_score_pct: number | null;
   policy: PracticePolicy;
 }
@@ -189,6 +166,7 @@ interface HistoryRow {
   exam_name: string;
   subject_name: string;
   chapter_name: string;
+  chapter_id?: string | null;
   difficulty: string;
   practice_mode: string;
   total_questions: number;
@@ -219,7 +197,6 @@ const draftStorageKey = (attemptId: string) => `eduvista_practice_draft_${attemp
 interface PersistedPracticeUiState {
   selectedExam?: string;
   selectedSubject?: string;
-  selection?: PracticeSelection | null;
 }
 
 function readPersistedPracticeUiState(): PersistedPracticeUiState {
@@ -266,11 +243,10 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   const [history, setHistory] = useState<HistoryRow[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
-  // Config modal single source of truth
-  const [configChapter, setConfigChapter] = useState<CatalogChapter | null>(null);
-  const [selection, setSelection] = useState<PracticeSelection | null>(null);
-  const [starting, setStarting] = useState(false);
-  const [configError, setConfigError] = useState<string | null>(null);
+  // Direct-start state (no configuration modal)
+  const [startingChapterId, setStartingChapterId] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+  const startLockRef = useRef(false);
 
   // Active quiz state
   const [active, setActive] = useState<ActiveAttempt | null>(null);
@@ -318,68 +294,6 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
         if (cur && normalizedExams.some((e) => e.exam_name === cur)) return cur;
         return normalizedExams[0]?.exam_name || '';
       });
-
-      // Re-hydrate saved chapter selection against live DB catalog on refresh (if no active quiz)
-      const persisted = readPersistedPracticeUiState();
-      const hasActiveAttempt = (() => {
-        try {
-          return Boolean(sessionStorage.getItem(ACTIVE_ATTEMPT_KEY));
-        } catch {
-          return false;
-        }
-      })();
-      if (!hasActiveAttempt && persisted.selection) {
-        const savedSel = persisted.selection;
-        let restoredChapter: CatalogChapter | null = null;
-        for (const ex of normalizedExams) {
-          for (const sub of ex.subjects) {
-            for (const ch of sub.chapters) {
-              const idMatch = savedSel.chapter_id && ch.chapter_id === savedSel.chapter_id;
-              const nameMatch =
-                savedSel.chapter_name &&
-                ch.chapter_name.toLowerCase() === savedSel.chapter_name.toLowerCase() &&
-                (!savedSel.subject_name || ch.subject_name.toLowerCase() === savedSel.subject_name.toLowerCase()) &&
-                (!savedSel.exam_name || ch.exam_name.toLowerCase() === savedSel.exam_name.toLowerCase());
-              if (idMatch || nameMatch) {
-                restoredChapter = ch;
-                break;
-              }
-            }
-            if (restoredChapter) break;
-          }
-          if (restoredChapter) break;
-        }
-        if (restoredChapter) {
-          const mode: 'all' | 'unanswered' = savedSel.practice_mode === 'unanswered' ? 'unanswered' : 'all';
-          const diff: 'mixed' | 'easy' | 'medium' | 'hard' =
-            savedSel.difficulty === 'easy' || savedSel.difficulty === 'medium' || savedSel.difficulty === 'hard'
-              ? savedSel.difficulty
-              : 'mixed';
-          const avail =
-            restoredChapter.filter_counts?.[mode]?.[diff] ??
-            (mode === 'unanswered' ? restoredChapter.unanswered_count : restoredChapter.available_count);
-          const count =
-            avail <= 0
-              ? 0
-              : Number.isInteger(savedSel.question_count) && savedSel.question_count >= 1 && savedSel.question_count <= avail
-              ? savedSel.question_count
-              : Math.min(10, avail);
-          setConfigChapter(restoredChapter);
-          setSelection({
-            exam_id: restoredChapter.exam_id,
-            exam_name: restoredChapter.exam_name,
-            subject_id: restoredChapter.subject_id,
-            subject_name: restoredChapter.subject_name,
-            chapter_id: restoredChapter.chapter_id,
-            chapter_name: restoredChapter.chapter_name,
-            practice_mode: mode,
-            difficulty: diff,
-            question_count: count,
-          });
-        } else {
-          writePersistedPracticeUiState({ selection: null });
-        }
-      }
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : 'Unable to load available practice chapters.');
     } finally {
@@ -537,168 +451,55 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     return matched.length > 0 ? matched : activeExamObj.subjects;
   }, [activeExamObj, selectedSubject]);
 
-  const getAvailableForFilter = useCallback(
-    (ch: CatalogChapter | null, mode: 'all' | 'unanswered', diff: 'mixed' | 'easy' | 'medium' | 'hard'): number => {
-      if (!ch) return 0;
-      if (ch.filter_counts?.[mode]?.[diff] != null) {
-        return ch.filter_counts[mode][diff];
-      }
-      const base = mode === 'unanswered' ? ch.unanswered_count : ch.available_count;
-      if (diff === 'easy') return Math.min(base, ch.easy_count);
-      if (diff === 'medium') return Math.min(base, ch.medium_count);
-      if (diff === 'hard') return Math.min(base, ch.hard_count);
-      return base;
-    },
-    []
-  );
-
-  const openConfig = (ch: CatalogChapter) => {
-    const initialAvailable = getAvailableForFilter(ch, 'all', 'mixed');
-    const nextSelection: PracticeSelection = {
-      exam_id: ch.exam_id || '',
-      exam_name: ch.exam_name || '',
-      subject_id: ch.subject_id || '',
-      subject_name: ch.subject_name || '',
-      chapter_id: ch.chapter_id || '',
-      chapter_name: ch.chapter_name || '',
-      practice_mode: 'all',
-      difficulty: 'mixed',
-      question_count: initialAvailable > 0 ? Math.min(10, initialAvailable) : 0,
-    };
-    setConfigChapter(ch);
-    setConfigError(null);
-    setSelection(nextSelection);
-    writePersistedPracticeUiState({ selection: nextSelection });
-  };
-
-  const closeConfig = () => {
-    setConfigChapter(null);
-    setSelection(null);
-    setConfigError(null);
-    writePersistedPracticeUiState({ selection: null });
-  };
-
-  const maxAvailableForConfig = useMemo(() => {
-    if (!configChapter || !selection) return 0;
-    return getAvailableForFilter(configChapter, selection.practice_mode, selection.difficulty);
-  }, [configChapter, getAvailableForFilter, selection]);
-
-  const updateSelectionMode = (mode: 'all' | 'unanswered') => {
-    if (!configChapter) return;
-    setConfigError(null);
-    setSelection((prev) => {
-      if (!prev) return prev;
-      const nextMax = getAvailableForFilter(configChapter, mode, prev.difficulty);
-      const nextCount =
-        nextMax === 0
-          ? 0
-          : prev.question_count < 1 || prev.question_count > nextMax
-          ? Math.min(10, nextMax)
-          : prev.question_count;
-      const next = { ...prev, practice_mode: mode, question_count: nextCount };
-      writePersistedPracticeUiState({ selection: next });
-      return next;
-    });
-  };
-
-  const updateSelectionDifficulty = (difficulty: 'mixed' | 'easy' | 'medium' | 'hard') => {
-    if (!configChapter) return;
-    setConfigError(null);
-    setSelection((prev) => {
-      if (!prev) return prev;
-      const nextMax = getAvailableForFilter(configChapter, prev.practice_mode, difficulty);
-      const nextCount =
-        nextMax === 0
-          ? 0
-          : prev.question_count < 1 || prev.question_count > nextMax
-          ? Math.min(10, nextMax)
-          : prev.question_count;
-      const next = { ...prev, difficulty, question_count: nextCount };
-      writePersistedPracticeUiState({ selection: next });
-      return next;
-    });
-  };
-
-  const updateSelectionCount = (rawVal: number) => {
-    setConfigError(null);
-    setSelection((prev) => {
-      if (!prev) return prev;
-      const next = { ...prev, question_count: Number.isFinite(rawVal) ? rawVal : 0 };
-      writePersistedPracticeUiState({ selection: next });
-      return next;
-    });
-  };
-
-  const handleStartQuiz = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!configChapter || !selection || starting) return;
-
-    if (!selection.chapter_id && !selection.chapter_name) {
-      setConfigError('Selected chapter context is missing. Please close this window and choose the chapter again.');
-      return;
-    }
-    if (maxAvailableForConfig <= 0) {
-      setConfigError(
-        `No eligible questions are available in "${configChapter.chapter_name}" for ${
-          selection.practice_mode === 'unanswered' ? 'Unanswered' : 'All Questions'
-        } (${selection.difficulty}).`
-      );
-      return;
-    }
-    if (!Number.isInteger(selection.question_count) || selection.question_count < 1) {
-      setConfigError('Please enter a valid positive whole number of questions.');
-      return;
-    }
-    if (selection.question_count > maxAvailableForConfig) {
-      setConfigError(
-        `Requested ${selection.question_count} question(s), but only ${maxAvailableForConfig} eligible question(s) are available for the selected filters.`
-      );
-      return;
-    }
-
-    setStarting(true);
-    setConfigError(null);
-    try {
-      const res = await apiRequest<ActiveAttempt & { saved_answers: Record<string, AnswerEntry> }>('/api/practice/start', {
-        method: 'POST',
-        body: JSON.stringify({
-          exam_id: selection.exam_id || configChapter.exam_id,
-          exam_name: selection.exam_name || configChapter.exam_name,
-          subject_id: selection.subject_id || configChapter.subject_id,
-          subject_name: selection.subject_name || configChapter.subject_name,
-          chapter_id: selection.chapter_id || configChapter.chapter_id,
-          chapter_name: selection.chapter_name || configChapter.chapter_name,
-          question_count: selection.question_count,
-          difficulty: selection.difficulty,
-          practice_mode: selection.practice_mode,
-        }),
-      });
-      if (!res || !Array.isArray(res.questions) || res.questions.length === 0) {
-        setConfigError('No questions were returned for this practice session. Please verify published questions and try again.');
+  const startChapterPractice = useCallback(
+    async (chapterId: string, chapterLabel?: string) => {
+      if (startLockRef.current) return;
+      const cleanId = String(chapterId || '').trim();
+      if (!cleanId) {
+        const msg = 'Selected chapter ID is missing. Refresh the page and try again.';
+        setStartError(msg);
+        onNotify(msg);
         return;
       }
-      setActive(res);
-      setAnswers(res.saved_answers || {});
-      setQIndex(0);
-      setPaletteOpen(false);
-      setSaveState('idle');
-      autoSubmittedRef.current = false;
+
+      startLockRef.current = true;
+      setStartingChapterId(cleanId);
+      setStartError(null);
       try {
-        sessionStorage.setItem(ACTIVE_ATTEMPT_KEY, res.attempt_id);
-        sessionStorage.setItem(draftStorageKey(res.attempt_id), JSON.stringify(res.saved_answers || {}));
-      } catch {
-        // ignore storage errors
+        const res = await apiRequest<ActiveAttempt & { saved_answers: Record<string, AnswerEntry> }>('/api/practice/start', {
+          method: 'POST',
+          body: JSON.stringify({ chapter_id: cleanId }),
+        });
+        if (!res || !res.attempt_id || !Array.isArray(res.questions) || res.questions.length === 0) {
+          const msg = `No eligible published questions are available in "${chapterLabel || 'this chapter'}" yet.`;
+          setStartError(msg);
+          onNotify(msg);
+          return;
+        }
+        setActive(res);
+        setAnswers(res.saved_answers || {});
+        setQIndex(0);
+        setPaletteOpen(false);
+        setSaveState('idle');
+        autoSubmittedRef.current = false;
+        try {
+          sessionStorage.setItem(ACTIVE_ATTEMPT_KEY, res.attempt_id);
+          sessionStorage.setItem(draftStorageKey(res.attempt_id), JSON.stringify(res.saved_answers || {}));
+        } catch {
+          // ignore storage errors
+        }
+        setView('quiz');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to start practice quiz.';
+        setStartError(msg);
+        onNotify(msg);
+      } finally {
+        startLockRef.current = false;
+        setStartingChapterId(null);
       }
-      writePersistedPracticeUiState({ selection: null });
-      setConfigChapter(null);
-      setSelection(null);
-      setView('quiz');
-    } catch (err) {
-      setConfigError(err instanceof Error ? err.message : 'Unable to start practice quiz.');
-    } finally {
-      setStarting(false);
-    }
-  };
+    },
+    [onNotify]
+  );
 
   const syncAnswerToServer = useCallback(
     async (attemptId: string, questionId: string, entry: AnswerEntry) => {
@@ -756,27 +557,23 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     }
   };
 
-  const retryChapter = (examName: string, subjectName: string, chapterName: string) => {
+  const retryChapter = (examName: string, subjectName: string, chapterName: string, directChapterId?: string | null) => {
     for (const ex of exams) {
       if (ex.exam_name.toLowerCase() !== examName.toLowerCase()) continue;
       for (const s of ex.subjects) {
         if (s.subject_name.toLowerCase() !== subjectName.toLowerCase()) continue;
         const found = s.chapters.find((c) => c.chapter_name.toLowerCase() === chapterName.toLowerCase());
         if (found) {
-          setView('browse');
-          setTab('catalog');
           setSelectedExam(ex.exam_name);
           setSelectedSubject(s.subject_name);
-          openConfig({
-            ...found,
-            exam_id: found.exam_id || ex.exam_id || '',
-            exam_name: found.exam_name || ex.exam_name,
-            subject_id: found.subject_id || s.subject_id || '',
-            subject_name: found.subject_name || s.subject_name,
-          });
+          void startChapterPractice(found.chapter_id, found.chapter_name);
           return;
         }
       }
+    }
+    if (directChapterId) {
+      void startChapterPractice(directChapterId, chapterName);
+      return;
     }
     setView('browse');
     setTab('catalog');
@@ -1181,10 +978,16 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
+                disabled={startingChapterId !== null}
                 onClick={() => retryChapter(result.exam_name, result.subject_name, result.chapter_name)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white disabled:opacity-60"
               >
-                <RotateCcw className="h-3.5 w-3.5" /> Retry Chapter
+                {startingChapterId !== null ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                {startingChapterId !== null ? 'Starting...' : 'Retry Chapter'}
               </button>
               <button
                 type="button"
@@ -1424,6 +1227,23 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
             </div>
           ) : (
             <div className="space-y-5">
+              {startError && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900 dark:bg-rose-950/30 p-3.5 text-xs sm:text-sm text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="h-4 w-4 shrink-0" />
+                    <span>{startError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setStartError(null)}
+                    aria-label="Dismiss error"
+                    className="text-rose-500 hover:text-rose-700 dark:hover:text-rose-200"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+
               {/* Exam Type Selector */}
               <div className="flex flex-wrap gap-2">
                 {exams.map((ex) => {
@@ -1492,78 +1312,80 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                       </span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
-                      {sub.chapters.map((ch) => (
-                        <div
-                          key={`${ch.exam_name}:${ch.subject_name}:${ch.chapter_name}`}
-                          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1733] p-4 sm:p-5 flex flex-col justify-between gap-4 shadow-xs hover:border-blue-300 dark:hover:border-blue-700 transition"
-                        >
-                          <div className="space-y-2.5">
-                            <div className="flex items-start justify-between gap-2">
-                              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#2563EB]">
-                                {ch.subject_name}
-                              </span>
-                              {ch.best_score_pct != null && (
-                                <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 dark:bg-amber-500/15 px-2 py-0.5 text-[11px] font-bold text-amber-700 dark:text-amber-300">
-                                  <Award className="h-3 w-3" /> Best {ch.best_score_pct}%
+                      {sub.chapters.map((ch) => {
+                        const isStartingThis = startingChapterId === ch.chapter_id;
+                        const isDisabled = startingChapterId !== null || ch.available_count <= 0;
+                        return (
+                          <div
+                            key={`${ch.exam_name}:${ch.subject_name}:${ch.chapter_name}`}
+                            className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1733] p-4 sm:p-5 flex flex-col justify-between gap-4 shadow-xs hover:border-blue-300 dark:hover:border-blue-700 transition"
+                          >
+                            <div className="space-y-2.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#2563EB]">
+                                  {ch.subject_name}
                                 </span>
-                              )}
+                                {ch.best_score_pct != null && (
+                                  <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 dark:bg-amber-500/15 px-2 py-0.5 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                                    <Award className="h-3 w-3" /> Best {ch.best_score_pct}%
+                                  </span>
+                                )}
+                              </div>
+                              <h3 className="font-display text-sm sm:text-base font-bold text-[#101B3D] dark:text-white leading-snug">
+                                {ch.chapter_name}
+                              </h3>
+                              <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                                <span className="font-semibold text-[#101B3D] dark:text-slate-200">
+                                  {ch.available_count} Available
+                                </span>
+                                <span>{ch.attempted_count} Attempted</span>
+                                <span>{ch.unanswered_count} Unanswered</span>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5 text-[11px]">
+                                {ch.easy_count > 0 && (
+                                  <span className="rounded-md bg-emerald-50 dark:bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                                    Easy: {ch.easy_count}
+                                  </span>
+                                )}
+                                {ch.medium_count > 0 && (
+                                  <span className="rounded-md bg-amber-50 dark:bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300">
+                                    Med: {ch.medium_count}
+                                  </span>
+                                )}
+                                {ch.hard_count > 0 && (
+                                  <span className="rounded-md bg-rose-50 dark:bg-rose-500/15 px-2 py-0.5 font-medium text-rose-700 dark:text-rose-300">
+                                    Hard: {ch.hard_count}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                            <h3 className="font-display text-sm sm:text-base font-bold text-[#101B3D] dark:text-white leading-snug">
-                              {ch.chapter_name}
-                            </h3>
-                            <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-                              <span className="font-semibold text-[#101B3D] dark:text-slate-200">
-                                {ch.available_count} Available
-                              </span>
-                              <span>{ch.attempted_count} Attempted</span>
-                              <span>{ch.unanswered_count} Unanswered</span>
-                            </div>
-                            <div className="flex flex-wrap gap-1.5 text-[11px]">
-                              {ch.easy_count > 0 && (
-                                <span className="rounded-md bg-emerald-50 dark:bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
-                                  Easy: {ch.easy_count}
-                                </span>
-                              )}
-                              {ch.medium_count > 0 && (
-                                <span className="rounded-md bg-amber-50 dark:bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300">
-                                  Med: {ch.medium_count}
-                                </span>
-                              )}
-                              {ch.hard_count > 0 && (
-                                <span className="rounded-md bg-rose-50 dark:bg-rose-500/15 px-2 py-0.5 font-medium text-rose-700 dark:text-rose-300">
-                                  Hard: {ch.hard_count}
-                                </span>
-                              )}
-                            </div>
-                          </div>
 
-                          <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                            <span className="text-[11px] text-slate-500">
-                              {ch.policy.is_timed && ch.policy.duration_minutes
-                                ? `${ch.policy.duration_minutes} min timed`
-                                : 'Untimed practice'}
-                              {ch.policy.negative_marking_enabled && ch.policy.negative_marks_per_wrong > 0
-                                ? ` · -${ch.policy.negative_marks_per_wrong}`
-                                : ''}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openConfig({
-                                  ...ch,
-                                  exam_id: ch.exam_id || activeExamObj?.exam_id || '',
-                                  exam_name: ch.exam_name || activeExamObj?.exam_name || '',
-                                  subject_id: ch.subject_id || sub.subject_id || '',
-                                  subject_name: ch.subject_name || sub.subject_name,
-                                })
-                              }
-                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-3.5 py-2 text-xs font-semibold text-white hover:opacity-95"
-                            >
-                              <Play className="h-3.5 w-3.5" /> Start Practice
-                            </button>
+                            <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                              <span className="text-[11px] text-slate-500">
+                                {ch.policy.is_timed && ch.policy.duration_minutes
+                                  ? `${ch.policy.duration_minutes} min timed`
+                                  : 'Untimed practice'}
+                                {ch.policy.negative_marking_enabled && ch.policy.negative_marks_per_wrong > 0
+                                  ? ` · -${ch.policy.negative_marks_per_wrong}`
+                                  : ''}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={isDisabled}
+                                onClick={() => void startChapterPractice(ch.chapter_id, ch.chapter_name)}
+                                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-3.5 py-2 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-50"
+                              >
+                                {isStartingThis ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Play className="h-3.5 w-3.5" />
+                                )}
+                                {isStartingThis ? 'Starting...' : ch.available_count <= 0 ? 'No Questions' : 'Start Practice'}
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </section>
                 ))}
@@ -1635,8 +1457,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                           </button>
                           <button
                             type="button"
-                            onClick={() => retryChapter(row.exam_name, row.subject_name, row.chapter_name)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-blue-50 dark:bg-blue-500/15 px-2.5 py-1.5 font-semibold text-[#2563EB] dark:text-blue-300"
+                            disabled={startingChapterId !== null}
+                            onClick={() => retryChapter(row.exam_name, row.subject_name, row.chapter_name, row.chapter_id)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-blue-50 dark:bg-blue-500/15 px-2.5 py-1.5 font-semibold text-[#2563EB] dark:text-blue-300 disabled:opacity-50"
                           >
                             <RotateCcw className="h-3.5 w-3.5" /> Retry
                           </button>
@@ -1651,183 +1474,6 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
         </div>
       )}
 
-      {/* QUIZ CONFIGURATION MODAL */}
-      {configChapter && selection && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs overflow-y-auto">
-          <form
-            noValidate
-            onSubmit={handleStartQuiz}
-            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] p-5 sm:p-6 shadow-2xl space-y-4 my-auto"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#2563EB]">
-                  {selection.exam_name} · {selection.subject_name}
-                </div>
-                <h3 className="font-display text-lg font-bold text-[#101B3D] dark:text-white leading-snug">
-                  {selection.chapter_name}
-                </h3>
-              </div>
-              <button type="button" onClick={closeConfig} aria-label="Close">
-                <X className="h-5 w-5 text-slate-400" />
-              </button>
-            </div>
-
-            {configError && (
-              <div className="rounded-lg border border-rose-200 bg-rose-50 dark:border-rose-900 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                {configError}
-              </div>
-            )}
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1.5">Practice Mode</label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => updateSelectionMode('all')}
-                    className={`rounded-xl border px-3 py-2 font-semibold ${
-                      selection.practice_mode === 'all'
-                        ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] dark:bg-blue-500/15 dark:text-blue-300'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    All Questions ({configChapter.available_count})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => updateSelectionMode('unanswered')}
-                    className={`rounded-xl border px-3 py-2 font-semibold ${
-                      selection.practice_mode === 'unanswered'
-                        ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] dark:bg-blue-500/15 dark:text-blue-300'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Unanswered ({configChapter.unanswered_count})
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1.5">Difficulty</label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {(['mixed', 'easy', 'medium', 'hard'] as const).map((d) => {
-                    const diffAvail = getAvailableForFilter(configChapter, selection.practice_mode, d);
-                    return (
-                      <button
-                        key={d}
-                        type="button"
-                        onClick={() => updateSelectionDifficulty(d)}
-                        className={`rounded-lg border px-2 py-2 font-semibold capitalize ${
-                          selection.difficulty === d
-                            ? 'border-[#2563EB] bg-blue-50 text-[#2563EB] dark:bg-blue-500/15 dark:text-blue-300'
-                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        {d} ({diffAvail})
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="font-semibold text-slate-700 dark:text-slate-200">Number of Questions</label>
-                  <span className="text-slate-500">Available: <strong>{maxAvailableForConfig}</strong></span>
-                </div>
-                {maxAvailableForConfig === 0 ? (
-                  <div className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900/50 dark:bg-amber-950/30 px-3 py-2 text-amber-800 dark:text-amber-300">
-                    No matching questions available for this filter. Try switching difficulty or practice mode.
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    <input
-                      type="number"
-                      min={1}
-                      max={maxAvailableForConfig}
-                      value={selection.question_count || ''}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        updateSelectionCount(raw === '' ? 0 : Math.floor(Number(raw)));
-                      }}
-                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-sm font-semibold"
-                    />
-                    {selection.question_count > maxAvailableForConfig && (
-                      <div className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
-                        Only {maxAvailableForConfig} eligible question(s) are available for this filter.
-                      </div>
-                    )}
-                    <div className="flex flex-wrap gap-1.5">
-                      {[5, 10, 15, 20, 30]
-                        .filter((n) => n < maxAvailableForConfig)
-                        .map((n) => (
-                          <button
-                            key={n}
-                            type="button"
-                            onClick={() => updateSelectionCount(n)}
-                            className={`rounded-lg px-2.5 py-1 font-semibold ${
-                              selection.question_count === n ? 'bg-[#101B3D] text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            {n}
-                          </button>
-                        ))}
-                      <button
-                        type="button"
-                        onClick={() => updateSelectionCount(maxAvailableForConfig)}
-                        className={`rounded-lg px-2.5 py-1 font-semibold ${
-                          selection.question_count === maxAvailableForConfig ? 'bg-[#101B3D] text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        All ({maxAvailableForConfig})
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 p-3 text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
-                <div>
-                  Timer:{' '}
-                  <strong>
-                    {configChapter.policy.is_timed && configChapter.policy.duration_minutes
-                      ? `${configChapter.policy.duration_minutes} minutes`
-                      : 'Untimed practice'}
-                  </strong>
-                </div>
-                <div>
-                  Negative marking:{' '}
-                  <strong>
-                    {configChapter.policy.negative_marking_enabled && configChapter.policy.negative_marks_per_wrong > 0
-                      ? `-${configChapter.policy.negative_marks_per_wrong} per wrong answer`
-                      : 'None'}
-                  </strong>
-                </div>
-                <div>Answer keys and explanations stay hidden until you submit.</div>
-              </div>
-            </div>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={closeConfig}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={starting || maxAvailableForConfig === 0}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-              >
-                {starting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {starting ? 'Starting...' : 'Begin Practice'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
     </div>
   );
 }

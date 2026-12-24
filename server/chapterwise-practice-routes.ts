@@ -279,8 +279,8 @@ async function loadStudentPracticeCatalogData(
   const rel = await getQuestionRelationCols(pool);
   const subjSelect = rel.hasSubjectId ? 'q.subject_id' : 'NULL::uuid AS subject_id';
   const chapSelect = rel.hasChapterId ? 'q.chapter_id' : 'NULL::uuid AS chapter_id';
-  const joinedSubjSelect = rel.hasSubjectId ? 's.name AS joined_subject_name' : 'NULL::text AS joined_subject_name';
-  const joinedChapSelect = rel.hasChapterId ? 'c.name AS joined_chapter_name' : 'NULL::text AS joined_chapter_name';
+  const joinedSubjSelect = rel.hasSubjectId ? 's.name AS joined_subject_name, s.course_id AS joined_course_id' : 'NULL::text AS joined_subject_name, NULL::uuid AS joined_course_id';
+  const joinedChapSelect = rel.hasChapterId ? 'c.name AS joined_chapter_name, c.subject_id AS joined_chapter_subject_id' : 'NULL::text AS joined_chapter_name, NULL::uuid AS joined_chapter_subject_id';
   const joinedChapNumSelect = rel.hasChapterId ? 'c.chapter_number AS joined_chapter_number' : 'NULL::int AS joined_chapter_number';
   const subjJoin = rel.hasSubjectId ? 'LEFT JOIN public.subjects s ON s.id = q.subject_id' : '';
   const chapJoin = rel.hasChapterId ? 'LEFT JOIN public.chapters c ON c.id = q.chapter_id' : '';
@@ -342,18 +342,16 @@ async function loadStudentPracticeCatalogData(
   // Index courses, subjects, and chapters for authoritative UUID resolution when available
   const coursesList = coursesRes.rows as Array<Record<string, any>>;
 
-  const resolveCourseUuid = (examName: string): string | null => {
+  const resolveCourseUuids = (examName: string): string[] => {
     const eNorm = norm(examName);
-    if (!eNorm) return null;
-    // Prefer exact code/name match, then exam_target token match
-    const exact = coursesList.find(
-      (c) => norm(c.code) === eNorm || norm(c.name) === eNorm || norm(c.exam_target) === eNorm
-    );
-    if (exact) return String(exact.id);
-    const partial = coursesList.find(
-      (c) => norm(c.exam_target).includes(eNorm) || norm(c.name).includes(eNorm)
-    );
-    return partial ? String(partial.id) : null;
+    if (!eNorm) return [];
+    const exact = coursesList
+      .filter((c) => norm(c.code) === eNorm || norm(c.name) === eNorm || norm(c.exam_target) === eNorm)
+      .map((c) => String(c.id));
+    if (exact.length > 0) return exact;
+    return coursesList
+      .filter((c) => norm(c.exam_target).includes(eNorm) || norm(c.name).includes(eNorm))
+      .map((c) => String(c.id));
   };
 
   const subjectById = new Map<string, Record<string, any>>();
@@ -374,41 +372,52 @@ async function loadStudentPracticeCatalogData(
     chaptersByName.set(norm(ch.name), list);
   }
 
-  const resolveSubjectUuid = (q: Record<string, any>, subjectName: string, examUuid: string | null): string | null => {
+  const resolveSubjectUuid = (
+    q: Record<string, any>,
+    subjectName: string,
+    matchingCourseIds: string[]
+  ): string | null => {
     if (q.subject_id && subjectById.has(String(q.subject_id))) return String(q.subject_id);
+    if (q.joined_chapter_subject_id && subjectById.has(String(q.joined_chapter_subject_id))) {
+      return String(q.joined_chapter_subject_id);
+    }
     const candidates = subjectsByName.get(norm(subjectName)) || [];
     if (candidates.length === 0) return null;
-    if (examUuid) {
-      const courseMatch = candidates.find((c) => c.course_id && String(c.course_id) === examUuid);
-      if (courseMatch) return String(courseMatch.id);
+    if (matchingCourseIds.length > 0) {
+      const courseMatch = candidates.find((c) => c.course_id && matchingCourseIds.includes(String(c.course_id)));
+      return courseMatch ? String(courseMatch.id) : null;
     }
-    return String(candidates[0].id);
+    return candidates.length === 1 ? String(candidates[0].id) : null;
   };
 
   const resolveChapterRow = (
     q: Record<string, any>,
     chapterName: string,
     subjectUuid: string | null,
-    subjectName: string
+    subjectName: string,
+    matchingCourseIds: string[]
   ): Record<string, any> | null => {
     if (q.chapter_id && chapterById.has(String(q.chapter_id))) return chapterById.get(String(q.chapter_id))!;
     const candidates = chaptersByName.get(norm(chapterName)) || [];
     if (candidates.length === 0) return null;
     if (subjectUuid) {
       const exactSubj = candidates.find((c) => c.subject_id && String(c.subject_id) === subjectUuid);
-      if (exactSubj) return exactSubj;
+      return exactSubj || null;
     }
-    // Match any chapter whose linked subject shares the same normalized name
-    const subjNameNorm = norm(subjectName);
-    const bySubjName = candidates.find((c) => {
-      const sub = c.subject_id ? subjectById.get(String(c.subject_id)) : null;
-      return sub && norm(sub.name) === subjNameNorm;
-    });
-    return bySubjName || null;
+    if (matchingCourseIds.length === 0) {
+      const subjNameNorm = norm(subjectName);
+      const bySubjName = candidates.filter((c) => {
+        const sub = c.subject_id ? subjectById.get(String(c.subject_id)) : null;
+        return sub && norm(sub.name) === subjNameNorm;
+      });
+      return bySubjName.length === 1 ? bySubjName[0] : null;
+    }
+    return null;
   };
 
   const examMap = new Map<string, CatalogExamBucket>();
   const seenQuestionIds = new Set<string>();
+  const claimedChapterIds = new Map<string, string>();
 
   for (const q of questionsRes.rows) {
     const qid = String(q.id);
@@ -424,21 +433,31 @@ async function loadStudentPracticeCatalogData(
     const policy = derivePolicy(matchedRule);
     if (!policy.is_enabled) continue;
 
-    const examUuid = resolveCourseUuid(examName);
-    const subjectUuid = resolveSubjectUuid(q, subjectName, examUuid);
-    const chapterRow = resolveChapterRow(q, chapterName, subjectUuid, subjectName);
+    const matchingCourseIds = resolveCourseUuids(examName);
+    const subjectUuid = resolveSubjectUuid(q, subjectName, matchingCourseIds);
+    const chapterRow = resolveChapterRow(q, chapterName, subjectUuid, subjectName, matchingCourseIds);
     const chapterUuid = chapterRow ? String(chapterRow.id) : q.chapter_id ? String(q.chapter_id) : null;
     const resolvedSubjUuid =
       subjectUuid || (chapterRow?.subject_id ? String(chapterRow.subject_id) : null);
     const resolvedExamUuid =
-      examUuid ||
+      (q.joined_course_id ? String(q.joined_course_id) : null) ||
       (resolvedSubjUuid && subjectById.get(resolvedSubjUuid)?.course_id
         ? String(subjectById.get(resolvedSubjUuid)!.course_id)
-        : null);
+        : null) ||
+      matchingCourseIds[0] ||
+      null;
+
+    const bucketSignature = `${norm(examName)}||${norm(subjectName)}||${norm(chapterName)}`;
+    let chapterId = chapterUuid || opaqueKey('chap', bucketSignature);
+    const existingSig = claimedChapterIds.get(chapterId);
+    if (existingSig && existingSig !== bucketSignature) {
+      chapterId = opaqueKey('chap', bucketSignature);
+    } else {
+      claimedChapterIds.set(chapterId, bucketSignature);
+    }
 
     const examId = opaqueKey('exam', norm(examName));
     const subjectId = resolvedSubjUuid || opaqueKey('subj', `${norm(examName)}||${norm(subjectName)}`);
-    const chapterId = chapterUuid || opaqueKey('chap', `${norm(examName)}||${norm(subjectName)}||${norm(chapterName)}`);
 
     let examBucket = examMap.get(norm(examName));
     if (!examBucket) {
@@ -643,36 +662,23 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
     requireRole('student'),
     asyncHandler(async (req, res) => {
       const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-      const strOrEmpty = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+      const reqChapterId = typeof rawBody.chapter_id === 'string' ? rawBody.chapter_id.trim() : '';
 
-      const reqExamId = strOrEmpty(rawBody.exam_id);
-      const reqExamName = strOrEmpty(rawBody.exam_name);
-      const reqSubjectId = strOrEmpty(rawBody.subject_id);
-      const reqSubjectName = strOrEmpty(rawBody.subject_name);
-      const reqChapterId = strOrEmpty(rawBody.chapter_id);
-      const reqChapterName = strOrEmpty(rawBody.chapter_name);
-
-      if (!reqChapterId && !reqChapterName) {
-        res.status(400).json({ error: 'Selected chapter context is missing. Please reopen a chapter and try again.' });
+      if (!reqChapterId) {
+        res.status(400).json({ error: 'Selected chapter ID is required to start practice.' });
         return;
       }
 
-      const rawCount = Number(rawBody.question_count);
-      if (!Number.isInteger(rawCount) || rawCount < 1) {
-        res.status(400).json({ error: 'Question count must be a valid positive whole number.' });
+      const isOpaqueChapKey = /^qb_chap_[0-9a-f]{16}$/i.test(reqChapterId);
+      if (!isValidUuid(reqChapterId) && !isOpaqueChapKey) {
+        res.status(400).json({ error: 'Invalid chapter identifier.' });
         return;
       }
 
-      const modeParsed = z.enum(['all', 'unanswered']).safeParse(rawBody.practice_mode ?? 'all');
-      const diffParsed = z.enum(['easy', 'medium', 'hard', 'mixed']).safeParse(rawBody.difficulty ?? 'mixed');
-      if (!modeParsed.success || !diffParsed.success) {
-        res.status(400).json({ error: 'Select a valid practice mode and difficulty level.' });
-        return;
-      }
-
-      const practiceMode = modeParsed.data;
-      const difficulty = diffParsed.data;
-      const requestedCount = rawCount;
+      // Server-enforced defaults: always all eligible published questions at mixed difficulty.
+      // Never trust exam_name, subject_name, question_count, or access flags from the browser.
+      const practiceMode: 'all' = 'all';
+      const difficulty: 'mixed' = 'mixed';
 
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
@@ -683,51 +689,23 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         return;
       }
 
-      const { examMap, attemptedSet, rules } = await loadStudentPracticeCatalogData(pool, scope, qCols.textCol);
+      const { examMap, rules } = await loadStudentPracticeCatalogData(pool, scope, qCols.textCol);
 
-      // Locate matching chapter bucket from canonical chapter context, verifying subject & exam hierarchy
+      // Resolve chapter from the student's verified catalog using chapter_id only.
+      // Subject and exam are derived from the verified chapter/database hierarchy.
       let matchedExam: CatalogExamBucket | null = null;
       let matchedSubject: CatalogSubjectBucket | null = null;
       let matchedChapter: CatalogChapterBucket | null = null;
-      let hierarchyMismatch = false;
-
-      const hasSubjectFilter = Boolean(reqSubjectId || reqSubjectName);
-      const hasExamFilter = Boolean(reqExamId || reqExamName);
 
       for (const ex of examMap.values()) {
         for (const sub of ex.subjects.values()) {
           for (const ch of sub.chapters.values()) {
-            const chapterMatches =
-              (reqChapterId &&
-                (ch.chapter_id === reqChapterId ||
-                  ch.chapter_uuid === reqChapterId ||
-                  (reqChapterId.startsWith('qb_chap_') && Boolean(reqChapterName) && norm(ch.chapter_name) === norm(reqChapterName)))) ||
-              (!reqChapterId && norm(ch.chapter_name) === norm(reqChapterName));
-            if (!chapterMatches) continue;
-
-            const subjectMatches = !hasSubjectFilter
-              ? true
-              : reqSubjectId
-              ? sub.subject_id === reqSubjectId ||
-                sub.subject_uuid === reqSubjectId ||
-                (reqSubjectId.startsWith('qb_subj_') && Boolean(reqSubjectName) && norm(sub.subject_name) === norm(reqSubjectName))
-              : norm(sub.subject_name) === norm(reqSubjectName);
-
-            const examMatches = !hasExamFilter
-              ? true
-              : reqExamId
-              ? ex.exam_id === reqExamId ||
-                ex.exam_uuid === reqExamId ||
-                (reqExamId.startsWith('qb_exam_') && Boolean(reqExamName) && norm(ex.exam_name) === norm(reqExamName))
-              : norm(ex.exam_name) === norm(reqExamName);
-
-            if (examMatches && subjectMatches) {
+            if (ch.chapter_id === reqChapterId || ch.chapter_uuid === reqChapterId) {
               matchedExam = ex;
               matchedSubject = sub;
               matchedChapter = ch;
               break;
             }
-            hierarchyMismatch = true;
           }
           if (matchedChapter) break;
         }
@@ -735,24 +713,119 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       }
 
       if (!matchedChapter || !matchedSubject || !matchedExam) {
-        if (hierarchyMismatch) {
-          res.status(400).json({
-            error: 'Selected chapter does not belong to the selected subject and exam.',
-          });
-          return;
-        }
-        // Check if disabled by an explicit visibility rule when names are known
-        if (reqExamName && reqSubjectName) {
-          const rule = findBestMatchingRule(rules, reqExamName, reqSubjectName, scope);
-          if (rule && !rule.is_enabled) {
-            res.status(403).json({
-              error: 'Practice for this exam/subject is currently disabled by your institute.',
+        const rel = await getQuestionRelationCols(pool);
+        if (isValidUuid(reqChapterId)) {
+          const chMetaRes = await pool.query(
+            `SELECT c.id, c.name AS chapter_name, c.subject_id,
+                    s.name AS subject_name, s.course_id,
+                    COALESCE(NULLIF(trim(cr.exam_target), ''), NULLIF(trim(cr.name), ''), 'General') AS exam_name
+             FROM public.chapters c
+             LEFT JOIN public.subjects s ON s.id = c.subject_id
+             LEFT JOIN public.courses cr ON cr.id = s.course_id
+             WHERE c.id = $1
+             LIMIT 1`,
+            [reqChapterId]
+          );
+          const chMeta = chMetaRes.rows[0];
+          if (chMeta) {
+            const rule = findBestMatchingRule(rules, String(chMeta.exam_name || 'General'), String(chMeta.subject_name || 'General'), scope);
+            if (rule && !rule.is_enabled) {
+              res.status(403).json({
+                error: 'Practice for this exam/subject is currently disabled by your institute.',
+              });
+              return;
+            }
+            const chapCond = rel.hasChapterId
+              ? `(q.chapter_id = $1 OR lower(trim(COALESCE(q.chapter_name, ''))) = lower(trim($2)))`
+              : `lower(trim(COALESCE(q.chapter_name, ''))) = lower(trim($2))`;
+            const pubCheck = await pool.query(
+              `SELECT count(*)::int AS cnt
+               FROM public.questions q
+               WHERE q.source_bank_question_id IS NULL
+                 AND COALESCE(q.is_archived, false) = false
+                 AND q.approval_status = 'approved'
+                 AND COALESCE(q.practice_published, false) = true
+                 AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($3::text[])
+                 AND ${chapCond}`,
+              [reqChapterId, String(chMeta.chapter_name || ''), PRACTICE_ALLOWED_TYPES]
+            );
+            if (Number(pubCheck.rows[0]?.cnt || 0) > 0) {
+              res.status(403).json({
+                error: 'You do not have access to practice questions in this chapter for your current institute, course, or batch.',
+              });
+              return;
+            }
+            res.status(409).json({
+              error: `No eligible published questions are available in "${chMeta.chapter_name}" yet.`,
+              available_count: 0,
             });
             return;
           }
+          if (rel.hasChapterId) {
+            const qDirect = await pool.query(
+              `SELECT q.id, q.exam_name, q.exam_category, q.subject_name, q.chapter_name,
+                      q.practice_institute_ids, q.practice_course_ids, q.practice_batch_ids, q.practice_class_standards,
+                      q.approval_status, q.practice_published, q.is_archived
+               FROM public.questions q
+               WHERE q.chapter_id = $1
+                 AND q.source_bank_question_id IS NULL
+               LIMIT 25`,
+              [reqChapterId]
+            );
+            if (qDirect.rows.length > 0) {
+              const hasPublished = qDirect.rows.some(
+                (r) => !r.is_archived && r.approval_status === 'approved' && Boolean(r.practice_published)
+              );
+              if (hasPublished) {
+                res.status(403).json({
+                  error: 'You do not have access to practice questions in this chapter for your current institute, course, or batch.',
+                });
+                return;
+              }
+              res.status(409).json({
+                error: 'No eligible published questions are available in this chapter yet.',
+                available_count: 0,
+              });
+              return;
+            }
+          }
+          res.status(404).json({
+            error: 'Selected chapter was not found.',
+            available_count: 0,
+          });
+          return;
         }
+
+        // Opaque chapter key (qb_chap_*) not found in student's visible catalog: check if published questions exist but are access-restricted
+        const subjSelect = rel.hasSubjectId ? 's.name AS joined_subject_name' : 'NULL::text AS joined_subject_name';
+        const chapSelect = rel.hasChapterId ? 'c.name AS joined_chapter_name' : 'NULL::text AS joined_chapter_name';
+        const subjJoin = rel.hasSubjectId ? 'LEFT JOIN public.subjects s ON s.id = q.subject_id' : '';
+        const chapJoin = rel.hasChapterId ? 'LEFT JOIN public.chapters c ON c.id = q.chapter_id' : '';
+        const pubAll = await pool.query(
+          `SELECT q.exam_name, q.exam_category, q.subject_name, q.chapter_name, ${subjSelect}, ${chapSelect}
+           FROM public.questions q
+           ${subjJoin}
+           ${chapJoin}
+           WHERE q.source_bank_question_id IS NULL
+             AND COALESCE(q.is_archived, false) = false
+             AND q.approval_status = 'approved'
+             AND COALESCE(q.practice_published, false) = true
+             AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])`,
+          [PRACTICE_ALLOWED_TYPES]
+        );
+        const hiddenMatch = pubAll.rows.some((row) => {
+          const sig = `${norm(effectiveExamName(row))}||${norm(effectiveSubjectName(row))}||${norm(effectiveChapterName(row))}`;
+          return opaqueKey('chap', sig) === reqChapterId;
+        });
+        if (hiddenMatch) {
+          res.status(403).json({
+            error: 'You do not have access to practice questions in this chapter for your current institute, course, or batch.',
+          });
+          return;
+        }
+
         res.status(404).json({
-          error: 'No published practice chapter matched your selection. Refresh the page and try again.',
+          error: 'No eligible published questions are available for this chapter.',
           available_count: 0,
         });
         return;
@@ -764,18 +837,9 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         return;
       }
 
-      // Apply the EXACT same filters used to compute catalog filter_counts
-      let poolRows = matchedChapter.questionRows;
-      if (practiceMode === 'unanswered') {
-        poolRows = poolRows.filter((q) => !attemptedSet.has(String(q.id)));
-      }
-      if (difficulty !== 'mixed') {
-        poolRows = poolRows.filter((q) => pickDifficulty(q) === difficulty);
-      }
-
-      // Deduplicate defensively by ID
+      // Deduplicate defensively by ID and include ALL eligible published questions for this chapter
       const seen = new Set<string>();
-      const uniqueRows = poolRows.filter((q) => {
+      const uniqueRows = matchedChapter.questionRows.filter((q) => {
         const id = String(q.id);
         if (seen.has(id)) return false;
         seen.add(id);
@@ -783,30 +847,14 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       });
 
       if (uniqueRows.length === 0) {
-        const diffLabel = difficulty !== 'mixed' ? `${difficulty} ` : '';
         res.status(409).json({
-          error:
-            practiceMode === 'unanswered'
-              ? `No ${diffLabel}unanswered questions remain in "${matchedChapter.chapter_name}". Switch to "All Questions" or another difficulty to continue.`
-              : `No ${diffLabel}published questions are available in "${matchedChapter.chapter_name}". Try choosing Mixed difficulty.`,
+          error: `No eligible published questions are available in "${matchedChapter.chapter_name}" yet.`,
           available_count: 0,
         });
         return;
       }
 
-      if (requestedCount > uniqueRows.length) {
-        res.status(400).json({
-          error: `Requested ${requestedCount} question(s), but only ${uniqueRows.length} eligible question(s) are available for "${matchedChapter.chapter_name}" (${practiceMode === 'unanswered' ? 'Unanswered' : 'All Questions'}, ${difficulty}).`,
-          available_count: uniqueRows.length,
-        });
-        return;
-      }
-
-      const selected = shuffleArray(uniqueRows).slice(0, requestedCount);
-      if (selected.length === 0) {
-        res.status(409).json({ error: 'Unable to prepare questions for this practice session.', available_count: 0 });
-        return;
-      }
+      const selected = shuffleArray(uniqueRows);
       const qIds = selected.map((q) => String(q.id));
 
       const [optsRes, assetsRes] = await Promise.all([
@@ -1502,7 +1550,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
 
       const [histRes, bestRes] = await Promise.all([
         pool.query(
-          `SELECT id, exam_name, subject_name, chapter_name, difficulty, practice_mode,
+          `SELECT id, exam_name, subject_name, subject_id, chapter_name, chapter_id, difficulty, practice_mode,
                   total_questions, answered_count, correct_count, incorrect_count, unanswered_count,
                   marks_obtained, total_marks, percentage, accuracy, time_taken_seconds,
                   is_timed, show_pass_fail, passed, status, started_at, submitted_at
@@ -1531,7 +1579,9 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
           id: r.id,
           exam_name: r.exam_name,
           subject_name: r.subject_name,
+          subject_id: r.subject_id || null,
           chapter_name: r.chapter_name,
+          chapter_id: r.chapter_id || null,
           difficulty: r.difficulty,
           practice_mode: r.practice_mode,
           total_questions: Number(r.total_questions),

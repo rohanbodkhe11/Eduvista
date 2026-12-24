@@ -17,6 +17,7 @@ import { ensureExamsTestsSchema } from './exams-schema.js';
 import { getQuestionFkColumns, resolveAndEnsureChapterHierarchy, syncQuestionBankChapterLinks } from './chapter-link.js';
 import { parseQuestionBankPdf, type ParsedBankQuestion, type ParsedChapterSummary } from './pdf-question-parser.js';
 import { getExtraQuestionCols, insertClassifiedQuestionBatch, MHT_CET_2026_PCM_FILENAME, MHT_CET_2026_PCM_REL_PATH, ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
+import { ensureMhtCet2026PcbBankImported, MHT_CET_2026_PCB_PAPERS } from './mhtcet-pcb-2026-importer.js';
 import { uploadPdfToSupabaseStorage } from './storage.js';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 
@@ -75,6 +76,15 @@ const WORKSPACE_PDF_ALLOWLIST: Array<{
     standard: '11-12',
     description: '252 tagged Moderate & Hard MCQs across Physics, Chemistry, Math & Biology (Std. 11 & 12)',
   },
+  ...MHT_CET_2026_PCB_PAPERS.map((p) => ({
+    key: p.key,
+    filename: p.filename,
+    relPath: p.relPath,
+    exam_name: 'MHT-CET',
+    subject_name: 'PCB',
+    standard: '11-12',
+    description: `${p.shift_name} (200 Questions: 50 Physics, 50 Chemistry, 100 Biology with diagrams)`,
+  })),
 ];
 
 function isPdfMagicBytes(buf: Buffer): boolean {
@@ -804,6 +814,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
       const pool = requirePool();
       await ensureQuestionBankImportSchema(pool);
       await ensureMhtCet2026PcmBankImported(pool).catch(() => {});
+      await ensureMhtCet2026PcbBankImported(pool).catch(() => {});
       const exam = typeof req.query.exam === 'string' && req.query.exam !== 'all' ? req.query.exam : null;
       const subject = typeof req.query.subject === 'string' && req.query.subject !== 'all' ? req.query.subject : null;
       const standard = typeof req.query.standard === 'string' && req.query.standard !== 'all' ? req.query.standard : null;
@@ -1692,6 +1703,44 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         submissions_counted: rows.rows.length,
         items,
       });
+    })
+  );
+
+  // -------------------------------------------------------------------------
+  // MHT-CET 2026 PCB Question Bank & Chapterwise Dataset Export / Summary
+  // -------------------------------------------------------------------------
+  apiApp.get(
+    '/api/question-bank/mhtcet-pcb/summary',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const jsonPath = path.resolve(process.cwd(), 'public/assets/mhtcet_pcb_chapterwise_questions.json');
+      if (fs.existsSync(jsonPath)) {
+        const raw = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+        res.json({
+          success: true,
+          total_questions: raw.total_questions,
+          papers: raw.papers,
+          subjects: raw.subjects,
+          download_url: '/assets/mhtcet_pcb_chapterwise_questions.json',
+        });
+        return;
+      }
+      res.status(404).json({ error: 'MHT-CET PCB dataset not found.' });
+    })
+  );
+
+  apiApp.get(
+    '/api/question-bank/mhtcet-pcb/export',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const jsonPath = path.resolve(process.cwd(), 'public/assets/mhtcet_pcb_chapterwise_questions.json');
+      if (fs.existsSync(jsonPath)) {
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Content-Disposition', 'attachment; filename="mhtcet_pcb_chapterwise_questions.json"');
+        fs.createReadStream(jsonPath).pipe(res);
+        return;
+      }
+      res.status(404).json({ error: 'MHT-CET PCB dataset not found.' });
     })
   );
 }

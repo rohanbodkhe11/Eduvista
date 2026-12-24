@@ -1,5 +1,7 @@
 import type { Express, Request, Response, RequestHandler } from 'express';
 import type { Pool } from 'pg';
+import fs from 'fs';
+import path from 'path';
 import multer from 'multer';
 import crypto from 'crypto';
 import ExcelJS from 'exceljs';
@@ -381,6 +383,18 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         );
         if (blobRes.rows[0]?.content_bytea) {
           buf = Buffer.from(blobRes.rows[0].content_bytea);
+        }
+      }
+      if (!buf && asset.original_filename) {
+        const localCandidates = [
+          path.resolve(process.cwd(), 'public/assets/diagrams/pcb', asset.original_filename),
+          path.resolve(process.cwd(), 'public/assets/diagrams', asset.original_filename),
+        ];
+        for (const loc of localCandidates) {
+          if (fs.existsSync(loc)) {
+            buf = fs.readFileSync(loc);
+            break;
+          }
         }
       }
       if (!buf) {

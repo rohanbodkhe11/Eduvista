@@ -6,6 +6,7 @@ import { ensureExamsTestsSchema } from './exams-schema.js';
 import { getQuizSchemaInfo } from './quiz-schema.js';
 import { syncQuestionBankChapterLinks } from './chapter-link.js';
 import { ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
+import { ensureMhtCet2026PcbBankImported } from './mhtcet-pcb-2026-importer.js';
 
 export interface ChapterPracticeDeps {
   requirePool: () => Pool;
@@ -406,6 +407,7 @@ export function registerChapterPracticeRoutes(apiApp: Express, deps: ChapterPrac
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
       await ensureMhtCet2026PcmBankImported(pool).catch(() => {});
+      await ensureMhtCet2026PcbBankImported(pool).catch(() => {});
       await syncQuestionBankChapterLinks(pool).catch(() => {});
 
       const scope = await resolveStudentScope(pool, req.user!);
@@ -678,6 +680,7 @@ export function registerChapterPracticeRoutes(apiApp: Express, deps: ChapterPrac
       }
 
       // Ensure any recently approved/imported questions are linked via chapter_id FK
+      await ensureMhtCet2026PcbBankImported(pool).catch(() => {});
       await syncQuestionBankChapterLinks(pool).catch(() => {});
 
       const chRes = await pool.query(

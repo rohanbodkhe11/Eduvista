@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Database,
+  Download,
   Edit3,
   FileUp,
   Layers,
@@ -492,6 +493,38 @@ export function QuestionBankImportPanel({ onNotify, onOpenChapterQuiz }: Questio
       {/* SUB-VIEW 1: PDF IMPORT */}
       {subView === 'import' && (
         <div className="space-y-5">
+          {/* Master Extracted Chapterwise Dataset Banner */}
+          <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-gradient-to-r from-indigo-50/70 via-blue-50/50 to-purple-50/50 dark:from-indigo-950/30 dark:via-blue-950/20 dark:to-purple-950/20 p-5 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold px-2.5 py-0.5">
+                    <CheckCircle2 className="h-3 w-3" /> 1,000 Questions Extracted
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-[11px] font-bold px-2.5 py-0.5">
+                    61 Diagrams Embedded
+                  </span>
+                </div>
+                <h3 className="font-display text-base font-bold text-[#101B3D] dark:text-white mt-1.5">
+                  MHT-CET 2026 PCB Chapterwise Master Dataset
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                  Complete extraction of all 5 shifts (Apr 21 S1, Apr 22 S2, Apr 23 S2, Apr 24 S2, Apr 25 S2): 250 Physics, 250 Chemistry, 500 Biology MCQs classified chapterwise with question diagrams.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href="/assets/mhtcet_pcb_chapterwise_questions.json"
+                  download="mhtcet_pcb_chapterwise_questions.json"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] hover:bg-blue-500 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download JSON
+                </a>
+              </div>
+            </div>
+          </div>
+
           {/* Quick import for user's attached PDFs */}
           {workspacePdfs.length > 0 && (
             <div className="rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-5 space-y-3">

@@ -7,6 +7,7 @@ import { isPgConfigured } from './server/pg.js';
 import { requirePool } from './server/db-service.js';
 import { ensureStandardCourses } from './server/courses-seed.js';
 import { ensureMhtCet2026PcmBankImported } from './server/mhtcet-pcm-2026-importer.js';
+import { ensureMhtCet2026PcbBankImported } from './server/mhtcet-pcb-2026-importer.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const app = express();
@@ -61,6 +62,9 @@ async function startServer() {
       const pool = requirePool();
       void ensureMhtCet2026PcmBankImported(pool).catch((err) => {
         console.warn('[EduVista PCM Bank] Startup auto-import skipped:', err instanceof Error ? err.message : err);
+      });
+      void ensureMhtCet2026PcbBankImported(pool).catch((err) => {
+        console.warn('[EduVista PCB Bank] Startup auto-import skipped:', err instanceof Error ? err.message : err);
       });
     }
   });

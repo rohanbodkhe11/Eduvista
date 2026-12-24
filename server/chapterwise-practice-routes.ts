@@ -7,6 +7,7 @@ import { ensureExamsTestsSchema } from './exams-schema.js';
 import { syncQuestionBankChapterLinks } from './chapter-link.js';
 import { getQuizSchemaInfo } from './quiz-schema.js';
 import { ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
+import { ensureMhtCet2026PcbBankImported } from './mhtcet-pcb-2026-importer.js';
 
 export interface ChapterwisePracticeDeps {
   requirePool: () => Pool;
@@ -593,6 +594,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
       await ensureMhtCet2026PcmBankImported(pool).catch(() => {});
+      await ensureMhtCet2026PcbBankImported(pool).catch(() => {});
       const scope = await resolveStudentScope(pool, req.user!);
       if (!scope) {
         res.status(400).json({ error: 'Only enrolled student accounts can access Chapterwise Practice.' });

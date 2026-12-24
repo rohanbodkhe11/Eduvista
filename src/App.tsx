@@ -58,9 +58,51 @@ function PageSkeleton() {
   );
 }
 
+const VALID_NAV_ROUTES: ReadonlySet<NavRoute> = new Set<NavRoute>([
+  'dashboard',
+  'institutes',
+  'students',
+  'teachers',
+  'academics',
+  'lms',
+  'attendance',
+  'fees',
+  'payroll',
+  'ai-quiz',
+  'practice',
+  'exams',
+  'leaderboards',
+  'notifications',
+  'reports',
+  'admin',
+  'backups',
+]);
+
 function AuthenticatedWorkspace() {
   const { user, systemInfo, signOut } = useAuth();
-  const [route, setRoute] = useState<NavRoute>('dashboard');
+  const routeStorageKey = user ? `eduvista_active_route_${user.id}` : null;
+  const [route, setRouteState] = useState<NavRoute>(() => {
+    if (!routeStorageKey || typeof window === 'undefined') return 'dashboard';
+    try {
+      const saved = window.sessionStorage.getItem(routeStorageKey) as NavRoute | null;
+      return saved && VALID_NAV_ROUTES.has(saved) ? saved : 'dashboard';
+    } catch {
+      return 'dashboard';
+    }
+  });
+  const setRoute = useCallback(
+    (next: NavRoute) => {
+      setRouteState(next);
+      if (routeStorageKey && typeof window !== 'undefined') {
+        try {
+          window.sessionStorage.setItem(routeStorageKey, next);
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+    },
+    [routeStorageKey]
+  );
   const [selectedInstituteId, setSelectedInstituteId] = useState<string>('all');
   const [globalSearch, setGlobalSearch] = useState('');
   const [toast, setToast] = useState<string | null>(null);

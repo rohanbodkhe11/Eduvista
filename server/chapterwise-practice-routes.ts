@@ -653,20 +653,12 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       const reqChapterName = strOrEmpty(rawBody.chapter_name);
 
       if (!reqChapterId && !reqChapterName) {
-        res.status(400).json({ error: 'Missing chapter selection. Please select a valid chapter and try again.' });
-        return;
-      }
-      if (!reqSubjectId && !reqSubjectName) {
-        res.status(400).json({ error: 'Missing subject selection for the selected chapter.' });
-        return;
-      }
-      if (!reqExamId && !reqExamName) {
-        res.status(400).json({ error: 'Missing exam selection for the selected chapter.' });
+        res.status(400).json({ error: 'Selected chapter context is missing. Please reopen a chapter and try again.' });
         return;
       }
 
       const rawCount = Number(rawBody.question_count);
-      if (!Number.isInteger(rawCount) || rawCount < 1 || rawCount > 200) {
+      if (!Number.isInteger(rawCount) || rawCount < 1) {
         res.status(400).json({ error: 'Question count must be a valid positive whole number.' });
         return;
       }
@@ -693,26 +685,41 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
 
       const { examMap, attemptedSet, rules } = await loadStudentPracticeCatalogData(pool, scope, qCols.textCol);
 
-      // Locate matching chapter bucket using IDs first (preferred), then canonical labels if ID not passed
+      // Locate matching chapter bucket from canonical chapter context, verifying subject & exam hierarchy
       let matchedExam: CatalogExamBucket | null = null;
       let matchedSubject: CatalogSubjectBucket | null = null;
       let matchedChapter: CatalogChapterBucket | null = null;
       let hierarchyMismatch = false;
 
+      const hasSubjectFilter = Boolean(reqSubjectId || reqSubjectName);
+      const hasExamFilter = Boolean(reqExamId || reqExamName);
+
       for (const ex of examMap.values()) {
         for (const sub of ex.subjects.values()) {
           for (const ch of sub.chapters.values()) {
             const chapterMatches =
-              (reqChapterId && (ch.chapter_id === reqChapterId || ch.chapter_uuid === reqChapterId)) ||
+              (reqChapterId &&
+                (ch.chapter_id === reqChapterId ||
+                  ch.chapter_uuid === reqChapterId ||
+                  (reqChapterId.startsWith('qb_chap_') && Boolean(reqChapterName) && norm(ch.chapter_name) === norm(reqChapterName)))) ||
               (!reqChapterId && norm(ch.chapter_name) === norm(reqChapterName));
             if (!chapterMatches) continue;
 
-            const examMatches = reqExamId
-              ? ex.exam_id === reqExamId || ex.exam_uuid === reqExamId
-              : norm(ex.exam_name) === norm(reqExamName);
-            const subjectMatches = reqSubjectId
-              ? sub.subject_id === reqSubjectId || sub.subject_uuid === reqSubjectId
+            const subjectMatches = !hasSubjectFilter
+              ? true
+              : reqSubjectId
+              ? sub.subject_id === reqSubjectId ||
+                sub.subject_uuid === reqSubjectId ||
+                (reqSubjectId.startsWith('qb_subj_') && Boolean(reqSubjectName) && norm(sub.subject_name) === norm(reqSubjectName))
               : norm(sub.subject_name) === norm(reqSubjectName);
+
+            const examMatches = !hasExamFilter
+              ? true
+              : reqExamId
+              ? ex.exam_id === reqExamId ||
+                ex.exam_uuid === reqExamId ||
+                (reqExamId.startsWith('qb_exam_') && Boolean(reqExamName) && norm(ex.exam_name) === norm(reqExamName))
+              : norm(ex.exam_name) === norm(reqExamName);
 
             if (examMatches && subjectMatches) {
               matchedExam = ex;

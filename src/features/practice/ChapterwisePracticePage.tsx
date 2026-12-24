@@ -213,7 +213,37 @@ interface ChapterwisePracticePageProps {
 }
 
 const ACTIVE_ATTEMPT_KEY = 'eduvista_practice_active_id';
+const PRACTICE_UI_STATE_KEY = 'eduvista_practice_ui_state_v1';
 const draftStorageKey = (attemptId: string) => `eduvista_practice_draft_${attemptId}`;
+
+interface PersistedPracticeUiState {
+  selectedExam?: string;
+  selectedSubject?: string;
+  selection?: PracticeSelection | null;
+}
+
+function readPersistedPracticeUiState(): PersistedPracticeUiState {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(PRACTICE_UI_STATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as PersistedPracticeUiState;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedPracticeUiState(patch: Partial<PersistedPracticeUiState>) {
+  if (typeof window === 'undefined') return;
+  try {
+    const current = readPersistedPracticeUiState();
+    const next: PersistedPracticeUiState = { ...current, ...patch };
+    window.sessionStorage.setItem(PRACTICE_UI_STATE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function isAnswered(entry?: AnswerEntry): boolean {
   if (!entry) return false;
@@ -226,8 +256,8 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
 
   // Catalog state
   const [exams, setExams] = useState<CatalogExam[]>([]);
-  const [selectedExam, setSelectedExam] = useState<string>('');
-  const [selectedSubject, setSelectedSubject] = useState<string>('all');
+  const [selectedExam, setSelectedExam] = useState<string>(() => readPersistedPracticeUiState().selectedExam || '');
+  const [selectedSubject, setSelectedSubject] = useState<string>(() => readPersistedPracticeUiState().selectedSubject || 'all');
   const [unpublishedCount, setUnpublishedCount] = useState<number>(0);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -288,6 +318,68 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
         if (cur && normalizedExams.some((e) => e.exam_name === cur)) return cur;
         return normalizedExams[0]?.exam_name || '';
       });
+
+      // Re-hydrate saved chapter selection against live DB catalog on refresh (if no active quiz)
+      const persisted = readPersistedPracticeUiState();
+      const hasActiveAttempt = (() => {
+        try {
+          return Boolean(localStorage.getItem(ACTIVE_ATTEMPT_KEY));
+        } catch {
+          return false;
+        }
+      })();
+      if (!hasActiveAttempt && persisted.selection) {
+        const savedSel = persisted.selection;
+        let restoredChapter: CatalogChapter | null = null;
+        for (const ex of normalizedExams) {
+          for (const sub of ex.subjects) {
+            for (const ch of sub.chapters) {
+              const idMatch = savedSel.chapter_id && ch.chapter_id === savedSel.chapter_id;
+              const nameMatch =
+                savedSel.chapter_name &&
+                ch.chapter_name.toLowerCase() === savedSel.chapter_name.toLowerCase() &&
+                (!savedSel.subject_name || ch.subject_name.toLowerCase() === savedSel.subject_name.toLowerCase()) &&
+                (!savedSel.exam_name || ch.exam_name.toLowerCase() === savedSel.exam_name.toLowerCase());
+              if (idMatch || nameMatch) {
+                restoredChapter = ch;
+                break;
+              }
+            }
+            if (restoredChapter) break;
+          }
+          if (restoredChapter) break;
+        }
+        if (restoredChapter) {
+          const mode: 'all' | 'unanswered' = savedSel.practice_mode === 'unanswered' ? 'unanswered' : 'all';
+          const diff: 'mixed' | 'easy' | 'medium' | 'hard' =
+            savedSel.difficulty === 'easy' || savedSel.difficulty === 'medium' || savedSel.difficulty === 'hard'
+              ? savedSel.difficulty
+              : 'mixed';
+          const avail =
+            restoredChapter.filter_counts?.[mode]?.[diff] ??
+            (mode === 'unanswered' ? restoredChapter.unanswered_count : restoredChapter.available_count);
+          const count =
+            avail <= 0
+              ? 0
+              : Number.isInteger(savedSel.question_count) && savedSel.question_count >= 1 && savedSel.question_count <= avail
+              ? savedSel.question_count
+              : Math.min(10, avail);
+          setConfigChapter(restoredChapter);
+          setSelection({
+            exam_id: restoredChapter.exam_id,
+            exam_name: restoredChapter.exam_name,
+            subject_id: restoredChapter.subject_id,
+            subject_name: restoredChapter.subject_name,
+            chapter_id: restoredChapter.chapter_id,
+            chapter_name: restoredChapter.chapter_name,
+            practice_mode: mode,
+            difficulty: diff,
+            question_count: count,
+          });
+        } else {
+          writePersistedPracticeUiState({ selection: null });
+        }
+      }
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : 'Unable to load available practice chapters.');
     } finally {
@@ -310,6 +402,10 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   useEffect(() => {
     void loadCatalog();
   }, [loadCatalog]);
+
+  useEffect(() => {
+    writePersistedPracticeUiState({ selectedExam, selectedSubject });
+  }, [selectedExam, selectedSubject]);
 
   useEffect(() => {
     if (tab === 'history' && view === 'browse') {
@@ -401,7 +497,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       setActive(null);
       setAnswers({});
       setView('result');
-      void loadCatalog();
+      await loadCatalog().catch(() => {});
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to submit practice quiz. Your answers are saved locally.');
     } finally {
@@ -437,7 +533,8 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
   const visibleSubjects = useMemo(() => {
     if (!activeExamObj) return [];
     if (selectedSubject === 'all') return activeExamObj.subjects;
-    return activeExamObj.subjects.filter((s) => s.subject_name === selectedSubject);
+    const matched = activeExamObj.subjects.filter((s) => s.subject_name === selectedSubject);
+    return matched.length > 0 ? matched : activeExamObj.subjects;
   }, [activeExamObj, selectedSubject]);
 
   const getAvailableForFilter = useCallback(
@@ -457,9 +554,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
 
   const openConfig = (ch: CatalogChapter) => {
     const initialAvailable = getAvailableForFilter(ch, 'all', 'mixed');
-    setConfigChapter(ch);
-    setConfigError(null);
-    setSelection({
+    const nextSelection: PracticeSelection = {
       exam_id: ch.exam_id || '',
       exam_name: ch.exam_name || '',
       subject_id: ch.subject_id || '',
@@ -469,13 +564,18 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       practice_mode: 'all',
       difficulty: 'mixed',
       question_count: initialAvailable > 0 ? Math.min(10, initialAvailable) : 0,
-    });
+    };
+    setConfigChapter(ch);
+    setConfigError(null);
+    setSelection(nextSelection);
+    writePersistedPracticeUiState({ selection: nextSelection });
   };
 
   const closeConfig = () => {
     setConfigChapter(null);
     setSelection(null);
     setConfigError(null);
+    writePersistedPracticeUiState({ selection: null });
   };
 
   const maxAvailableForConfig = useMemo(() => {
@@ -495,7 +595,9 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
           : prev.question_count < 1 || prev.question_count > nextMax
           ? Math.min(10, nextMax)
           : prev.question_count;
-      return { ...prev, practice_mode: mode, question_count: nextCount };
+      const next = { ...prev, practice_mode: mode, question_count: nextCount };
+      writePersistedPracticeUiState({ selection: next });
+      return next;
     });
   };
 
@@ -511,25 +613,28 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
           : prev.question_count < 1 || prev.question_count > nextMax
           ? Math.min(10, nextMax)
           : prev.question_count;
-      return { ...prev, difficulty, question_count: nextCount };
+      const next = { ...prev, difficulty, question_count: nextCount };
+      writePersistedPracticeUiState({ selection: next });
+      return next;
     });
   };
 
   const updateSelectionCount = (rawVal: number) => {
     setConfigError(null);
-    setSelection((prev) => (prev ? { ...prev, question_count: Number.isFinite(rawVal) ? rawVal : 0 } : prev));
+    setSelection((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, question_count: Number.isFinite(rawVal) ? rawVal : 0 };
+      writePersistedPracticeUiState({ selection: next });
+      return next;
+    });
   };
 
   const handleStartQuiz = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!configChapter || !selection || starting) return;
 
-    if (!selection.chapter_id) {
-      setConfigError('Missing chapter ID. Please close this window and choose the chapter again.');
-      return;
-    }
-    if (!selection.exam_id || !selection.subject_id) {
-      setConfigError('Missing exam or subject identifier for this chapter. Please refresh and try again.');
+    if (!selection.chapter_id && !selection.chapter_name) {
+      setConfigError('Selected chapter context is missing. Please close this window and choose the chapter again.');
       return;
     }
     if (maxAvailableForConfig <= 0) {
@@ -557,12 +662,12 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       const res = await apiRequest<ActiveAttempt & { saved_answers: Record<string, AnswerEntry> }>('/api/practice/start', {
         method: 'POST',
         body: JSON.stringify({
-          exam_id: selection.exam_id,
-          exam_name: selection.exam_name,
-          subject_id: selection.subject_id,
-          subject_name: selection.subject_name,
-          chapter_id: selection.chapter_id,
-          chapter_name: selection.chapter_name,
+          exam_id: selection.exam_id || configChapter.exam_id,
+          exam_name: selection.exam_name || configChapter.exam_name,
+          subject_id: selection.subject_id || configChapter.subject_id,
+          subject_name: selection.subject_name || configChapter.subject_name,
+          chapter_id: selection.chapter_id || configChapter.chapter_id,
+          chapter_name: selection.chapter_name || configChapter.chapter_name,
           question_count: selection.question_count,
           difficulty: selection.difficulty,
           practice_mode: selection.practice_mode,
@@ -584,6 +689,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
       } catch {
         // ignore storage errors
       }
+      writePersistedPracticeUiState({ selection: null });
       setConfigChapter(null);
       setSelection(null);
       setView('quiz');

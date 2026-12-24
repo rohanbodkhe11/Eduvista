@@ -78,9 +78,17 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
   const [negativeMarking, setNegativeMarking] = useState(false);
   const [negativeMarks, setNegativeMarks] = useState(0.25);
 
+  // Preset Exam Patterns: PCM 200M, PCB 200M, Single Chapter, Single Subject, Custom
+  const [mockPattern, setMockPattern] = useState<'pcm_200' | 'pcb_200' | 'single_chapter' | 'single_subject' | 'custom'>('custom');
+  const [selectedChapter, setSelectedChapter] = useState('');
+  const [availableChapters, setAvailableChapters] = useState<Array<{ chapter_name: string; question_count: number }>>([]);
+  const [loadingChapters, setLoadingChapters] = useState(false);
+  const [leaderboardRankMetric, setLeaderboardRankMetric] = useState<'first_attempt' | 'highest_score' | 'latest_attempt'>('first_attempt');
+
   // Step 2: Question Selection from Central Question Bank
   const [selectionMode, setSelectionMode] = useState<'manual' | 'auto'>('manual');
   const [bankSearch, setBankSearch] = useState('');
+  const [bankSubjectFilter, setBankSubjectFilter] = useState('all');
   const [bankItems, setBankItems] = useState<CentralBankQuestion[]>([]);
   const [loadingBank, setLoadingBank] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -143,15 +151,88 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
     return counts;
   }, [filteredSubjects]);
 
+  const loadChapters = useCallback(async () => {
+    setLoadingChapters(true);
+    try {
+      const qs = new URLSearchParams();
+      if (selectedSubject?.name) qs.set('subjectName', selectedSubject.name);
+      if (examCategory) qs.set('examName', examCategory);
+      const res = await apiRequest<{ items: Array<{ chapter_name: string; question_count: number }> }>(
+        `/api/question-bank/v2/chapters?${qs.toString()}`
+      );
+      setAvailableChapters(Array.isArray(res.items) ? res.items : []);
+    } catch {
+      // fallback
+    } finally {
+      setLoadingChapters(false);
+    }
+  }, [selectedSubject, examCategory]);
+
+  useEffect(() => {
+    loadChapters();
+  }, [loadChapters]);
+
+  const applyPreset = (pattern: 'pcm_200' | 'pcb_200' | 'single_chapter' | 'single_subject' | 'custom') => {
+    setMockPattern(pattern);
+    setError(null);
+    if (pattern === 'pcm_200') {
+      setTitle('MHT-CET Combined Mock Test (PCM) — 200 Marks');
+      setExamCategory('MHT-CET');
+      setDurationMinutes(180);
+      setMarksPerCorrect(1);
+      setNegativeMarking(false);
+      setMode('assessment');
+      setSelectionMode('auto');
+      setAutoCount(150);
+      const preferredSubj = filteredSubjects.find((s) => /math/i.test(s.name)) ||
+                            filteredSubjects.find((s) => /physic/i.test(s.name)) ||
+                            filteredSubjects[0];
+      if (preferredSubj) setSubjectId(preferredSubj.id);
+    } else if (pattern === 'pcb_200') {
+      setTitle('MHT-CET Combined Mock Test (PCB) — 200 Marks');
+      setExamCategory('MHT-CET');
+      setDurationMinutes(180);
+      setMarksPerCorrect(1);
+      setNegativeMarking(false);
+      setMode('assessment');
+      setSelectionMode('auto');
+      setAutoCount(200);
+      const preferredSubj = filteredSubjects.find((s) => /bio/i.test(s.name)) ||
+                            filteredSubjects.find((s) => /physic/i.test(s.name)) ||
+                            filteredSubjects[0];
+      if (preferredSubj) setSubjectId(preferredSubj.id);
+    } else if (pattern === 'single_chapter') {
+      const chName = selectedChapter || availableChapters[0]?.chapter_name || '';
+      setTitle(chName ? `${selectedSubject?.name || 'Subject'}: ${chName} Chapter Test` : 'Single Chapter Practice Test');
+      setDurationMinutes(45);
+      setMarksPerCorrect(1);
+      setMode('assessment');
+      setSelectionMode('auto');
+      setAutoCount(30);
+    } else if (pattern === 'single_subject') {
+      setTitle(`${selectedSubject?.name || 'Subject'} Full Test (50 Questions)`);
+      setDurationMinutes(90);
+      setMarksPerCorrect(1);
+      setMode('assessment');
+      setSelectionMode('auto');
+      setAutoCount(50);
+    }
+  };
+
   useEffect(() => {
     if (step !== 2 || selectionMode !== 'manual') return;
     let active = true;
     setLoadingBank(true);
     const qs = new URLSearchParams({ limit: '80' });
     if (bankSearch.trim()) qs.set('search', bankSearch.trim());
-    if (selectedSubject) {
+    if (bankSubjectFilter !== 'all') {
+      qs.set('subjectName', bankSubjectFilter);
+    } else if (mockPattern !== 'pcm_200' && mockPattern !== 'pcb_200' && selectedSubject) {
       qs.set('subjectId', selectedSubject.id);
       qs.set('subjectName', selectedSubject.name);
+    }
+    if (mockPattern === 'single_chapter' && selectedChapter) {
+      qs.set('chapterName', selectedChapter);
     }
     if (verifiedOnly) qs.set('status', 'verified');
     apiRequest<{ items: CentralBankQuestion[] }>(`/api/question-bank/v2/questions?${qs.toString()}`)
@@ -177,7 +258,7 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
     return () => {
       active = false;
     };
-  }, [step, selectionMode, bankSearch, selectedSubject, verifiedOnly]);
+  }, [step, selectionMode, bankSearch, bankSubjectFilter, selectedSubject, mockPattern, selectedChapter, verifiedOnly]);
 
   const mismatchedSelectedCount = useMemo(() => {
     if (!selectedSubject || selectionMode !== 'manual' || selectedIds.length === 0) return 0;
@@ -258,6 +339,8 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
           negative_marking: negativeMarking,
           negative_marks_per_wrong: negativeMarking ? Number(negativeMarks) : 0,
           max_attempts: Number(maxAttempts),
+          mock_pattern: mockPattern,
+          leaderboard_rank_metric: leaderboardRankMetric,
           randomize_questions: randomizeQ,
           randomize_options: randomizeOpt,
           results_release_mode: resultsReleaseMode,
@@ -271,7 +354,7 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
                   exam_name: examCategory,
                   subject_id: selectedSubject.id,
                   subject_name: selectedSubject.name,
-                  chapter_names: [],
+                  chapter_names: mockPattern === 'single_chapter' && selectedChapter ? [selectedChapter] : [],
                   difficulty: autoDifficulty,
                   count: Number(autoCount),
                 }
@@ -331,19 +414,144 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
       )}
 
       {step === 1 && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-          <div className="sm:col-span-2">
-            <label className="block font-semibold mb-1">Exam Title <span className="text-rose-500">*</span></label>
-            <input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. MHT-CET Physics Mock Test 01" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2.5 text-sm" />
+        <div className="space-y-4 text-xs">
+          {/* Quick Presets */}
+          <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/50 bg-gradient-to-r from-blue-50/70 via-indigo-50/60 to-purple-50/70 dark:from-blue-950/20 dark:via-indigo-950/20 dark:to-purple-950/20 p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-xs uppercase tracking-wider text-indigo-700 dark:text-indigo-400 flex items-center gap-1.5">
+                <Sparkles className="h-3.5 w-3.5" /> 1-Click Exam Presets
+              </span>
+              <span className="text-[11px] text-slate-500 font-medium">Auto-configures marks, duration & question structure</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <button
+                type="button"
+                onClick={() => applyPreset('pcm_200')}
+                className={`p-2.5 rounded-lg border text-left transition ${
+                  mockPattern === 'pcm_200'
+                    ? 'border-[#2563EB] bg-white dark:bg-[#0E1733] shadow-xs ring-2 ring-blue-500/20'
+                    : 'border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
+                }`}
+              >
+                <div className="font-bold text-xs text-[#101B3D] dark:text-white flex items-center gap-1">
+                  🚀 PCM 200M
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">150 Qs • 180 min</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => applyPreset('pcb_200')}
+                className={`p-2.5 rounded-lg border text-left transition ${
+                  mockPattern === 'pcb_200'
+                    ? 'border-[#7C3AED] bg-white dark:bg-[#0E1733] shadow-xs ring-2 ring-purple-500/20'
+                    : 'border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
+                }`}
+              >
+                <div className="font-bold text-xs text-[#101B3D] dark:text-white flex items-center gap-1">
+                  🧬 PCB 200M
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">200 Qs • 180 min</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => applyPreset('single_chapter')}
+                className={`p-2.5 rounded-lg border text-left transition ${
+                  mockPattern === 'single_chapter'
+                    ? 'border-emerald-500 bg-white dark:bg-[#0E1733] shadow-xs ring-2 ring-emerald-500/20'
+                    : 'border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
+                }`}
+              >
+                <div className="font-bold text-xs text-[#101B3D] dark:text-white flex items-center gap-1">
+                  🎯 Single Chapter
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">30 Qs • 45 min</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => applyPreset('single_subject')}
+                className={`p-2.5 rounded-lg border text-left transition ${
+                  mockPattern === 'single_subject'
+                    ? 'border-amber-500 bg-white dark:bg-[#0E1733] shadow-xs ring-2 ring-amber-500/20'
+                    : 'border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
+                }`}
+              >
+                <div className="font-bold text-xs text-[#101B3D] dark:text-white flex items-center gap-1">
+                  📖 Single Subject
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">50 Qs • 90 min</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => applyPreset('custom')}
+                className={`p-2.5 rounded-lg border text-left transition ${
+                  mockPattern === 'custom'
+                    ? 'border-slate-500 bg-white dark:bg-[#0E1733] shadow-xs ring-2 ring-slate-500/20'
+                    : 'border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
+                }`}
+              >
+                <div className="font-bold text-xs text-[#101B3D] dark:text-white flex items-center gap-1">
+                  ⚙️ Custom Exam
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">Free-form setup</div>
+              </button>
+            </div>
+
+            {/* Pattern explanatory notes */}
+            {mockPattern === 'pcm_200' && (
+              <div className="rounded-lg bg-blue-100/60 dark:bg-blue-950/40 p-2.5 text-[11px] text-blue-900 dark:text-blue-200">
+                <strong>MHT-CET PCM Pattern (200 Marks):</strong> 50 Physics (50 Marks) + 50 Chemistry (50 Marks) + 50 Mathematics (100 Marks @ 2M each) = 150 Questions, 200 Total Marks, 180 Minutes. Central Question Bank will assemble verified questions across Physics, Chemistry, and Mathematics.
+              </div>
+            )}
+            {mockPattern === 'pcb_200' && (
+              <div className="rounded-lg bg-purple-100/60 dark:bg-purple-950/40 p-2.5 text-[11px] text-purple-900 dark:text-purple-200">
+                <strong>MHT-CET PCB Pattern (200 Marks):</strong> 50 Physics (50 Marks) + 50 Chemistry (50 Marks) + 100 Biology (100 Marks @ 1M each) = 200 Questions, 200 Total Marks, 180 Minutes. Central Question Bank will assemble verified questions across Physics, Chemistry, and Biology.
+              </div>
+            )}
           </div>
-          <div>
-            <label className="block font-semibold mb-1">Exam Category</label>
-            <select value={examCategory} onChange={(e) => setExamCategory(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-3 py-2">
-              {['MHT-CET', 'JEE Main', 'JEE Advanced', 'NEET UG', 'Maharashtra HSC Board', 'General Practice'].map((c) => (
-                <option key={c} value={c}>{c}</option>
-              ))}
-            </select>
-          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {mockPattern === 'single_chapter' && (
+              <div className="sm:col-span-2 rounded-xl border border-emerald-200 dark:border-emerald-900/40 bg-emerald-50/50 dark:bg-emerald-950/20 p-3.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="block font-semibold text-emerald-900 dark:text-emerald-300">
+                    Select Chapter for Exam <span className="text-rose-500">*</span>
+                  </label>
+                  <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                    {loadingChapters ? 'Loading chapters...' : `${availableChapters.length} chapter(s) available`}
+                  </span>
+                </div>
+                <select
+                  value={selectedChapter}
+                  onChange={(e) => {
+                    const ch = e.target.value;
+                    setSelectedChapter(ch);
+                    if (ch) {
+                      setTitle(`${selectedSubject?.name || 'Subject'}: ${ch} Chapter Test`);
+                    }
+                  }}
+                  className="w-full rounded-lg border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-[#0E1733] px-3 py-2 text-xs font-medium"
+                >
+                  <option value="">-- Choose a Chapter from Question Bank --</option>
+                  {availableChapters.map((ch) => (
+                    <option key={ch.chapter_name} value={ch.chapter_name}>
+                      {ch.chapter_name} ({ch.question_count} verified questions)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <div className="sm:col-span-2">
+              <label className="block font-semibold mb-1">Exam Title <span className="text-rose-500">*</span></label>
+              <input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. MHT-CET Physics Mock Test 01" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2.5 text-sm" />
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">Exam Category</label>
+              <select value={examCategory} onChange={(e) => setExamCategory(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-3 py-2">
+                {['MHT-CET', 'JEE Main', 'JEE Advanced', 'NEET UG', 'Maharashtra HSC Board', 'General Practice'].map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+            </div>
           <div>
             <label className="block font-semibold mb-1">Course Filter (optional)</label>
             <select
@@ -447,11 +655,55 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
             <textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Rules or syllabus covered..." className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" />
           </div>
         </div>
+      </div>
       )}
 
       {step === 2 && (
         <div className="space-y-4">
-          {mismatchedSelectedCount > 0 && selectedSubject && (
+          {mockPattern === 'pcm_200' && (
+            <div className="rounded-xl border border-blue-200 dark:border-blue-900/40 bg-blue-50/70 dark:bg-blue-950/30 p-3.5 space-y-2">
+              <div className="font-bold text-xs text-[#2563EB] flex items-center gap-1.5">
+                <Sparkles className="h-4 w-4" /> MHT-CET PCM Combined Mock Structure (200 Marks)
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                <div className="rounded-lg bg-white dark:bg-[#0E1733] p-2 border border-blue-200 dark:border-blue-900">
+                  <div className="font-bold text-slate-800 dark:text-white">Physics</div>
+                  <div className="text-[11px] text-slate-500">50 Qs • 50 Marks (1M)</div>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#0E1733] p-2 border border-blue-200 dark:border-blue-900">
+                  <div className="font-bold text-slate-800 dark:text-white">Chemistry</div>
+                  <div className="text-[11px] text-slate-500">50 Qs • 50 Marks (1M)</div>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#0E1733] p-2 border border-blue-200 dark:border-blue-900">
+                  <div className="font-bold text-slate-800 dark:text-white">Mathematics</div>
+                  <div className="text-[11px] text-emerald-600 font-bold">50 Qs • 100 Marks (2M)</div>
+                </div>
+              </div>
+            </div>
+          )}
+          {mockPattern === 'pcb_200' && (
+            <div className="rounded-xl border border-purple-200 dark:border-purple-900/40 bg-purple-50/70 dark:bg-purple-950/30 p-3.5 space-y-2">
+              <div className="font-bold text-xs text-[#7C3AED] flex items-center gap-1.5">
+                <Sparkles className="h-4 w-4" /> MHT-CET PCB Combined Mock Structure (200 Marks)
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                <div className="rounded-lg bg-white dark:bg-[#0E1733] p-2 border border-purple-200 dark:border-purple-900">
+                  <div className="font-bold text-slate-800 dark:text-white">Physics</div>
+                  <div className="text-[11px] text-slate-500">50 Qs • 50 Marks (1M)</div>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#0E1733] p-2 border border-purple-200 dark:border-purple-900">
+                  <div className="font-bold text-slate-800 dark:text-white">Chemistry</div>
+                  <div className="text-[11px] text-slate-500">50 Qs • 50 Marks (1M)</div>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#0E1733] p-2 border border-purple-200 dark:border-purple-900">
+                  <div className="font-bold text-slate-800 dark:text-white">Biology</div>
+                  <div className="text-[11px] text-purple-600 font-bold">100 Qs • 100 Marks (1M)</div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {mismatchedSelectedCount > 0 && selectedSubject && mockPattern !== 'pcm_200' && mockPattern !== 'pcb_200' && (
             <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
               <span>
@@ -471,7 +723,9 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
             </div>
             {selectedSubject && (
               <span className="text-[11px] font-semibold text-[#7C3AED]">
-                Filtered by subject: {selectedSubject.name}
+                {mockPattern === 'pcm_200' || mockPattern === 'pcb_200'
+                  ? 'Combined Multi-Subject Mock Test'
+                  : `Filtered by subject: ${selectedSubject.name}`}
               </span>
             )}
           </div>
@@ -482,6 +736,20 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
                 <div className="relative flex-1 min-w-[200px]">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
                   <input value={bankSearch} onChange={(e) => setBankSearch(e.target.value)} placeholder="Search Central Question Bank..." className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent pl-9 pr-3 py-2 text-xs" />
+                </div>
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span className="text-slate-500">Subject:</span>
+                  <select
+                    value={bankSubjectFilter}
+                    onChange={(e) => setBankSubjectFilter(e.target.value)}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-2 py-1 text-xs font-medium"
+                  >
+                    <option value="all">All Subjects</option>
+                    <option value="Physics">Physics</option>
+                    <option value="Chemistry">Chemistry</option>
+                    <option value="Mathematics">Mathematics</option>
+                    <option value="Biology">Biology</option>
+                  </select>
                 </div>
                 <label className="inline-flex items-center gap-1.5 text-xs font-medium">
                   <input type="checkbox" checked={verifiedOnly} onChange={(e) => setVerifiedOnly(e.target.checked)} />
@@ -597,9 +865,72 @@ export function CreateExamWizard({ institutes, courses: propCourses, subjects: p
             <label className="block font-semibold mb-1">End Window (optional)</label>
             <input type="datetime-local" value={endsAt} onChange={(e) => setEndsAt(e.target.value)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" />
           </div>
-          <div>
-            <label className="block font-semibold mb-1">Max Attempts per Student</label>
-            <input type="number" min={1} max={20} value={maxAttempts} onChange={(e) => setMaxAttempts(Number(e.target.value))} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" />
+          <div className="sm:col-span-2 rounded-xl border border-indigo-100 dark:border-indigo-950/50 bg-indigo-50/40 dark:bg-indigo-950/20 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <label className="block font-semibold text-xs text-[#101B3D] dark:text-white">
+                  Student Attempt Limit
+                </label>
+                <p className="text-[11px] text-slate-500">
+                  How many times can each student attempt this exam?
+                </p>
+              </div>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={maxAttempts}
+                onChange={(e) => setMaxAttempts(Math.max(1, Math.min(100, Number(e.target.value))))}
+                className="w-20 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0E1733] px-2.5 py-1.5 text-xs text-center font-bold"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {[
+                { label: '1 Attempt (Official/Strict)', count: 1 },
+                { label: '2 Attempts', count: 2 },
+                { label: '3 Attempts', count: 3 },
+                { label: '5 Attempts', count: 5 },
+                { label: 'Unlimited (100)', count: 100 },
+              ].map((opt) => (
+                <button
+                  key={opt.count}
+                  type="button"
+                  onClick={() => setMaxAttempts(opt.count)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    maxAttempts === opt.count
+                      ? 'bg-[#2563EB] text-white shadow-xs'
+                      : 'border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Fair Leaderboard Rule Banner */}
+            <div className="rounded-lg border border-blue-200 dark:border-blue-900/40 bg-blue-50/70 dark:bg-blue-950/30 p-3 space-y-2">
+              <div className="flex items-start gap-2">
+                <CheckCircle2 className="h-4 w-4 text-[#2563EB] shrink-0 mt-0.5" />
+                <div className="text-xs">
+                  <span className="font-bold text-[#2563EB]">Leaderboard Scoring Rule:</span>
+                  <p className="text-slate-600 dark:text-slate-300 text-[11px] mt-0.5">
+                    Students can attempt this exam {maxAttempts > 1 ? `up to ${maxAttempts} times` : 'once'} for practice and review. However, <strong>only their First Attempt score is ranked on the competitive leaderboard</strong> for guaranteed fairness.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-blue-100 dark:border-blue-900/30 text-[11px]">
+                <span className="font-semibold text-slate-600 dark:text-slate-400">Ranking Rule:</span>
+                <select
+                  value={leaderboardRankMetric}
+                  onChange={(e) => setLeaderboardRankMetric(e.target.value as 'first_attempt' | 'highest_score' | 'latest_attempt')}
+                  className="rounded-md border border-blue-200 dark:border-blue-800 bg-white dark:bg-[#0E1733] px-2.5 py-1 text-xs font-medium"
+                >
+                  <option value="first_attempt">First Attempt Score (Fair Competition - Recommended)</option>
+                  <option value="highest_score">Highest Score (Best Attempt)</option>
+                  <option value="latest_attempt">Latest Attempt Score</option>
+                </select>
+              </div>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-4 pt-5">
             <label className="inline-flex items-center gap-1.5 font-medium"><input type="checkbox" checked={randomizeQ} onChange={(e) => setRandomizeQ(e.target.checked)} /> Randomize Questions</label>

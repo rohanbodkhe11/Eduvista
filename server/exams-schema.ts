@@ -215,6 +215,8 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['qz_dis_ctx', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS disable_context_menu boolean NOT NULL DEFAULT false`],
     ['qz_watermark', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS enable_watermark boolean NOT NULL DEFAULT false`],
     ['qz_activity_mon', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS enable_activity_monitoring boolean NOT NULL DEFAULT false`],
+    ['qz_mock_pattern', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS mock_pattern text`],
+    ['qz_lb_rank_metric', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS leaderboard_rank_metric text NOT NULL DEFAULT 'first_attempt'`],
     // Attempt tracking columns for strict exam mode
     ['att_rules_ack', `ALTER TABLE public.quiz_attempts ADD COLUMN IF NOT EXISTS rules_accepted_at timestamptz`],
     ['att_violations', `ALTER TABLE public.quiz_attempts ADD COLUMN IF NOT EXISTS violation_count integer NOT NULL DEFAULT 0`],

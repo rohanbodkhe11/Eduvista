@@ -3682,30 +3682,60 @@ apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (re
       return;
     }
   }
-  const quizMeta = await pool.query('SELECT anonymize_leaderboard FROM quizzes WHERE id = $1', [req.params.quizId]);
+  const quizMeta = await pool.query('SELECT anonymize_leaderboard, leaderboard_rank_metric FROM quizzes WHERE id = $1', [req.params.quizId]);
   const anonymize = Boolean(quizMeta.rows[0]?.anonymize_leaderboard) && user.role === 'student';
+  const rankMetric = quizMeta.rows[0]?.leaderboard_rank_metric || 'first_attempt';
+
+  const orderClause =
+    rankMetric === 'highest_score'
+      ? 'ORDER BY r.marks_obtained DESC, r.time_taken_seconds ASC, r.evaluated_at ASC'
+      : rankMetric === 'latest_attempt'
+      ? 'ORDER BY r.evaluated_at DESC, r.id DESC'
+      : 'ORDER BY COALESCE(qa.started_at, r.evaluated_at) ASC, r.id ASC';
 
   const rows = instId
     ? await pool.query(
-        `SELECT DENSE_RANK() OVER (ORDER BY r.marks_obtained DESC, r.time_taken_seconds ASC)::int AS rank,
-                r.marks_obtained, r.max_marks, r.percentage, r.time_taken_seconds,
-                s.full_name AS display_name, i.name AS institute_name
-         FROM quiz_results r
-         JOIN students s ON s.id = r.student_id
-         JOIN institutes i ON i.id = r.institute_id
-         WHERE r.quiz_id = $1 AND r.institute_id = $2
-         ORDER BY r.marks_obtained DESC, r.time_taken_seconds ASC`,
+        `WITH ranked_attempts AS (
+           SELECT r.marks_obtained, r.max_marks, r.percentage, r.time_taken_seconds,
+                  s.full_name AS display_name, i.name AS institute_name,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY r.quiz_id, r.student_id
+                    ${orderClause}
+                  ) AS attempt_order
+           FROM quiz_results r
+           LEFT JOIN quiz_attempts qa ON qa.id = r.attempt_id
+           JOIN students s ON s.id = r.student_id
+           JOIN institutes i ON i.id = r.institute_id
+           WHERE r.quiz_id = $1 AND r.institute_id = $2
+         )
+         SELECT DENSE_RANK() OVER (ORDER BY marks_obtained DESC, time_taken_seconds ASC)::int AS rank,
+                marks_obtained, max_marks, percentage, time_taken_seconds,
+                display_name, institute_name
+         FROM ranked_attempts
+         WHERE attempt_order = 1
+         ORDER BY marks_obtained DESC, time_taken_seconds ASC`,
         [req.params.quizId, instId]
       )
     : await pool.query(
-        `SELECT DENSE_RANK() OVER (ORDER BY r.marks_obtained DESC, r.time_taken_seconds ASC)::int AS rank,
-                r.marks_obtained, r.max_marks, r.percentage, r.time_taken_seconds,
-                s.full_name AS display_name, i.name AS institute_name
-         FROM quiz_results r
-         JOIN students s ON s.id = r.student_id
-         JOIN institutes i ON i.id = r.institute_id
-         WHERE r.quiz_id = $1
-         ORDER BY r.marks_obtained DESC, r.time_taken_seconds ASC`,
+        `WITH ranked_attempts AS (
+           SELECT r.marks_obtained, r.max_marks, r.percentage, r.time_taken_seconds,
+                  s.full_name AS display_name, i.name AS institute_name,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY r.quiz_id, r.student_id
+                    ${orderClause}
+                  ) AS attempt_order
+           FROM quiz_results r
+           LEFT JOIN quiz_attempts qa ON qa.id = r.attempt_id
+           JOIN students s ON s.id = r.student_id
+           JOIN institutes i ON i.id = r.institute_id
+           WHERE r.quiz_id = $1
+         )
+         SELECT DENSE_RANK() OVER (ORDER BY marks_obtained DESC, time_taken_seconds ASC)::int AS rank,
+                marks_obtained, max_marks, percentage, time_taken_seconds,
+                display_name, institute_name
+         FROM ranked_attempts
+         WHERE attempt_order = 1
+         ORDER BY marks_obtained DESC, time_taken_seconds ASC`,
         [req.params.quizId]
       );
   res.json({

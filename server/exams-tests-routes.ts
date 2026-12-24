@@ -559,6 +559,46 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   );
 
   apiApp.get(
+    '/api/question-bank/v2/chapters',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const pool = requirePool();
+      await ensureExamsTestsSchema(pool);
+      const subject = typeof req.query.subjectName === 'string' ? req.query.subjectName.trim() : '';
+      const examName = typeof req.query.examName === 'string' ? req.query.examName.trim() : '';
+      const conds: string[] = [
+        `source_bank_question_id IS NULL`,
+        `COALESCE(is_archived, false) = false`,
+        `chapter_name IS NOT NULL`,
+        `trim(chapter_name) != ''`,
+      ];
+      const params: unknown[] = [];
+      if (subject && subject !== 'all') {
+        params.push(subject);
+        conds.push(`lower(COALESCE(subject_name, '')) = lower($${params.length})`);
+      }
+      if (examName && examName !== 'all') {
+        params.push(examName);
+        conds.push(`(exam_name = $${params.length} OR exam_category = $${params.length})`);
+      }
+      const r = await pool.query(
+        `SELECT chapter_name, count(*)::int AS question_count
+         FROM public.questions
+         WHERE ${conds.join(' AND ')}
+         GROUP BY chapter_name
+         ORDER BY chapter_name ASC`,
+        params
+      );
+      res.json({
+        items: r.rows.map((row) => ({
+          chapter_name: String(row.chapter_name),
+          question_count: Number(row.question_count || 0),
+        })),
+      });
+    })
+  );
+
+  apiApp.get(
     '/api/question-bank/v2/questions',
     requireAuth,
     requireRole('superadmin', 'owner', 'teacher'),
@@ -1725,7 +1765,9 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         negative_marking: z.boolean().default(false),
         negative_marks_per_wrong: z.coerce.number().min(0).max(50).default(0),
         passing_marks: z.coerce.number().min(0).optional().nullable(),
-        max_attempts: z.coerce.number().int().min(1).max(20).default(1),
+        max_attempts: z.coerce.number().int().min(1).max(100).default(1),
+        mock_pattern: z.enum(['pcm_200', 'pcb_200', 'single_chapter', 'single_subject', 'custom']).optional().default('custom'),
+        leaderboard_rank_metric: z.enum(['first_attempt', 'highest_score', 'latest_attempt']).default('first_attempt'),
         randomize_questions: z.boolean().default(false),
         randomize_options: z.boolean().default(false),
         show_answers_after_submit: z.boolean().default(false),
@@ -1814,7 +1856,75 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       let selectedIds: string[] = Array.from(new Set(d.question_ids));
       const warnings: string[] = [];
 
-      if (selectedIds.length === 0 && d.auto_select) {
+      if (selectedIds.length === 0 && d.mock_pattern === 'pcm_200') {
+        // MHT-CET PCM Combined Mock: 50 Physics (1M), 50 Chemistry (1M), 50 Math (2M) = 150 Qs, 200 Marks
+        const pRes = await pool.query(
+          `SELECT id, marks, subject_name FROM public.questions
+           WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false
+             AND approval_status = 'approved'
+             AND lower(COALESCE(subject_name, '')) LIKE '%physic%'
+           ORDER BY RANDOM() LIMIT 50`
+        );
+        const cRes = await pool.query(
+          `SELECT id, marks, subject_name FROM public.questions
+           WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false
+             AND approval_status = 'approved'
+             AND lower(COALESCE(subject_name, '')) LIKE '%chem%'
+           ORDER BY RANDOM() LIMIT 50`
+        );
+        const mRes = await pool.query(
+          `SELECT id, marks, subject_name FROM public.questions
+           WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false
+             AND approval_status = 'approved'
+             AND lower(COALESCE(subject_name, '')) LIKE '%math%'
+           ORDER BY RANDOM() LIMIT 50`
+        );
+        const pIds = pRes.rows.map((r) => String(r.id));
+        const cIds = cRes.rows.map((r) => String(r.id));
+        const mIds = mRes.rows.map((r) => String(r.id));
+        selectedIds = [...pIds, ...cIds, ...mIds];
+        if (selectedIds.length === 0) {
+          res.status(409).json({
+            error: 'No approved Physics, Chemistry, or Mathematics questions found in Central Question Bank for PCM 200 Mock Test.',
+          });
+          return;
+        }
+        warnings.push(`PCM Mock Test auto-assembled: ${pIds.length} Physics (1M), ${cIds.length} Chemistry (1M), ${mIds.length} Mathematics (2M).`);
+      } else if (selectedIds.length === 0 && d.mock_pattern === 'pcb_200') {
+        // MHT-CET PCB Combined Mock: 50 Physics (1M), 50 Chemistry (1M), 100 Biology (1M) = 200 Qs, 200 Marks
+        const pRes = await pool.query(
+          `SELECT id, marks, subject_name FROM public.questions
+           WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false
+             AND approval_status = 'approved'
+             AND lower(COALESCE(subject_name, '')) LIKE '%physic%'
+           ORDER BY RANDOM() LIMIT 50`
+        );
+        const cRes = await pool.query(
+          `SELECT id, marks, subject_name FROM public.questions
+           WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false
+             AND approval_status = 'approved'
+             AND lower(COALESCE(subject_name, '')) LIKE '%chem%'
+           ORDER BY RANDOM() LIMIT 50`
+        );
+        const bRes = await pool.query(
+          `SELECT id, marks, subject_name FROM public.questions
+           WHERE source_bank_question_id IS NULL AND COALESCE(is_archived, false) = false
+             AND approval_status = 'approved'
+             AND (lower(COALESCE(subject_name, '')) LIKE '%bio%' OR lower(COALESCE(subject_name, '')) LIKE '%botan%' OR lower(COALESCE(subject_name, '')) LIKE '%zool%')
+           ORDER BY RANDOM() LIMIT 100`
+        );
+        const pIds = pRes.rows.map((r) => String(r.id));
+        const cIds = cRes.rows.map((r) => String(r.id));
+        const bIds = bRes.rows.map((r) => String(r.id));
+        selectedIds = [...pIds, ...cIds, ...bIds];
+        if (selectedIds.length === 0) {
+          res.status(409).json({
+            error: 'No approved Physics, Chemistry, or Biology questions found in Central Question Bank for PCB 200 Mock Test.',
+          });
+          return;
+        }
+        warnings.push(`PCB Mock Test auto-assembled: ${pIds.length} Physics (1M), ${cIds.length} Chemistry (1M), ${bIds.length} Biology (1M).`);
+      } else if (selectedIds.length === 0 && d.auto_select) {
         const a = d.auto_select;
         const conds: string[] = [
           `source_bank_question_id IS NULL`,
@@ -1890,7 +2000,8 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         res.status(400).json({ error: 'Selected question IDs were not found in the active Central Question Bank.' });
         return;
       }
-      const mismatchedCount = validQRes.rows.filter((r) => {
+      const isCombinedMock = d.mock_pattern === 'pcm_200' || d.mock_pattern === 'pcb_200';
+      const mismatchedCount = isCombinedMock ? 0 : validQRes.rows.filter((r) => {
         if (r.subject_id && String(r.subject_id) === subjectId) return false;
         if (r.subject_name && String(r.subject_name).trim().toLowerCase() === authoritativeSubjectName.trim().toLowerCase()) return false;
         return Boolean(r.subject_id || r.subject_name);
@@ -1899,7 +2010,15 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         warnings.push(`${mismatchedCount} selected question(s) belong to a different subject than ${authoritativeSubjectName}.`);
       }
 
-      const marksMap = new Map(validQRes.rows.map((r) => [String(r.id), Number(r.marks || d.marks_per_correct)]));
+      const marksMap = new Map<string, number>(
+        validQRes.rows.map((r) => {
+          const isMath = Boolean(r.subject_name && /math/i.test(r.subject_name));
+          const markVal = (d.mock_pattern === 'pcm_200' && isMath)
+            ? 2
+            : Number(r.marks || d.marks_per_correct);
+          return [String(r.id), markVal];
+        })
+      );
       const finalOrder = selectedIds.filter((id) => marksMap.has(id));
       const totalMarks = Math.round(
         finalOrder.reduce((sum, id) => sum + (marksMap.get(id) || d.marks_per_correct), 0) * 100
@@ -1975,6 +2094,8 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         { col: 'passing_marks', value: passingMarksValue },
         { col: 'max_attempts', value: d.max_attempts },
         { col: 'allow_multiple_attempts', value: d.max_attempts > 1 },
+        { col: 'mock_pattern', value: d.mock_pattern },
+        { col: 'leaderboard_rank_metric', value: d.leaderboard_rank_metric },
         { col: 'randomize_questions', value: d.randomize_questions },
         { col: 'randomize_options', value: d.randomize_options },
         { col: 'show_answers_after_submit', value: d.mode === 'practice' ? true : d.show_answers_after_submit },
@@ -2023,11 +2144,12 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         step = 'insert_exam_questions';
         const eqColMap = qCols.examQuestionColumns;
         for (let i = 0; i < finalOrder.length; i++) {
+          const questionMark = marksMap.get(finalOrder[i]) ?? d.marks_per_correct;
           const eqInsert = buildGuardedInsert(eqColMap, [
             { col: 'exam_id', value: examId },
             { col: 'question_id', value: finalOrder[i] },
             { col: 'question_order', value: i + 1 },
-            { col: 'marks_override', value: d.marks_per_correct },
+            { col: 'marks_override', value: questionMark },
             { col: 'negative_marks_override', value: negativeMarksValue },
           ]);
           if (eqInsert.cols.length === 0) {
@@ -2035,7 +2157,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
               `INSERT INTO public.exam_questions (exam_id, question_id, question_order, marks_override, negative_marks_override)
                VALUES ($1,$2,$3,$4,$5)
                ON CONFLICT (exam_id, question_id) DO NOTHING`,
-              [examId, finalOrder[i], i + 1, d.marks_per_correct, negativeMarksValue]
+              [examId, finalOrder[i], i + 1, questionMark, negativeMarksValue]
             );
           } else {
             await client.query(
@@ -2540,22 +2662,45 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         conds.push(`qr.institute_id = ANY($${params.length}::uuid[])`);
       }
 
-      const qzRes = await pool.query(`SELECT title, anonymize_leaderboard, total_marks FROM public.quizzes WHERE id = $1`, [req.params.examId]);
+      const qzRes = await pool.query(
+        `SELECT title, anonymize_leaderboard, total_marks, leaderboard_rank_metric FROM public.quizzes WHERE id = $1`,
+        [req.params.examId]
+      );
       const anonymize = Boolean(qzRes.rows[0]?.anonymize_leaderboard) && user.role === 'student';
+      const rankMetric = qzRes.rows[0]?.leaderboard_rank_metric || 'first_attempt';
+
+      const attemptOrderClause =
+        rankMetric === 'highest_score'
+          ? 'ORDER BY qr.marks_obtained DESC, qr.time_taken_seconds ASC, qr.evaluated_at ASC'
+          : rankMetric === 'latest_attempt'
+          ? 'ORDER BY qr.evaluated_at DESC, qr.id DESC'
+          : 'ORDER BY COALESCE(qa.started_at, qr.evaluated_at) ASC, qr.id ASC';
 
       const r = await pool.query(
-        `SELECT DENSE_RANK() OVER (ORDER BY qr.marks_obtained DESC, qr.time_taken_seconds ASC)::int AS rank,
-                qr.attempt_id, qr.student_id, qr.institute_id,
-                qr.marks_obtained, qr.max_marks, qr.percentage,
-                qr.correct_count, qr.incorrect_count, qr.unanswered_count,
-                qr.time_taken_seconds, qr.evaluated_at,
-                s.full_name AS student_name, s.admission_number,
-                i.name AS institute_name
-         FROM public.quiz_results qr
-         LEFT JOIN public.students s ON s.id = qr.student_id
-         LEFT JOIN public.institutes i ON i.id = qr.institute_id
-         WHERE ${conds.join(' AND ')}
-         ORDER BY qr.marks_obtained DESC, qr.time_taken_seconds ASC`,
+        `WITH ranked_attempts AS (
+           SELECT qr.*,
+                  s.full_name AS student_name, s.admission_number,
+                  i.name AS institute_name,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY qr.quiz_id, qr.student_id
+                    ${attemptOrderClause}
+                  ) AS attempt_order
+           FROM public.quiz_results qr
+           LEFT JOIN public.quiz_attempts qa ON qa.id = qr.attempt_id
+           LEFT JOIN public.students s ON s.id = qr.student_id
+           LEFT JOIN public.institutes i ON i.id = qr.institute_id
+           WHERE ${conds.join(' AND ')}
+         )
+         SELECT DENSE_RANK() OVER (ORDER BY marks_obtained DESC, time_taken_seconds ASC)::int AS rank,
+                attempt_id, student_id, institute_id,
+                marks_obtained, max_marks, percentage,
+                correct_count, incorrect_count, unanswered_count,
+                time_taken_seconds, evaluated_at,
+                student_name, admission_number,
+                institute_name
+         FROM ranked_attempts
+         WHERE attempt_order = 1
+         ORDER BY marks_obtained DESC, time_taken_seconds ASC`,
         params
       );
 

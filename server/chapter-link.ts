@@ -51,6 +51,7 @@ interface QuestionFkColumns {
   hasCourseId: boolean;
   hasSubjectId: boolean;
   hasChapterId: boolean;
+  hasExamCategory: boolean;
 }
 
 let cachedFkCols: QuestionFkColumns | null = null;
@@ -69,13 +70,14 @@ export async function getQuestionFkColumns(db: DbLike): Promise<QuestionFkColumn
      FROM information_schema.columns
      WHERE table_schema = 'public'
        AND table_name = 'questions'
-       AND column_name IN ('course_id', 'subject_id', 'chapter_id')`
+       AND column_name IN ('course_id', 'subject_id', 'chapter_id', 'exam_category')`
   );
   const cols = new Set(res.rows.map((r) => String(r.column_name)));
   cachedFkCols = {
     hasCourseId: cols.has('course_id'),
     hasSubjectId: cols.has('subject_id'),
     hasChapterId: cols.has('chapter_id'),
+    hasExamCategory: cols.has('exam_category'),
   };
   return cachedFkCols;
 }
@@ -358,35 +360,65 @@ export async function resolveAndEnsureChapterHierarchy(
  * Fast no-op (~1ms) once all existing rows are linked.
  */
 export async function syncQuestionBankChapterLinks(pool: Pool, force = false): Promise<number> {
-  if (!force && lastSyncCompletedAt > 0 && Date.now() - lastSyncCompletedAt < SYNC_TTL_MS) {
-    return 0;
-  }
   if (syncInFlight && !force) return syncInFlight;
 
   const run = async (): Promise<number> => {
     const fkCols = await getQuestionFkColumns(pool);
-    if (!fkCols.hasChapterId || !fkCols.hasSubjectId) return 0;
+    if (!fkCols.hasChapterId) return 0;
 
-    // 1. Repair any rows that already have chapter_id set so subject_id / course_id align with it
-    if (fkCols.hasCourseId) {
+    const missingPredParts = ['chapter_id IS NULL'];
+    if (fkCols.hasSubjectId) missingPredParts.push('subject_id IS NULL');
+    if (fkCols.hasCourseId) missingPredParts.push('course_id IS NULL');
+    const missingPred = missingPredParts.join(' OR ');
+
+    // Fast path within TTL: still run a ~1ms check for any unlinked row so newly imported/edited questions are never skipped
+    if (!force && lastSyncCompletedAt > 0 && Date.now() - lastSyncCompletedAt < SYNC_TTL_MS) {
+      const checkRes = await pool
+        .query(
+          `SELECT 1 FROM public.questions
+           WHERE source_bank_question_id IS NULL
+             AND (${missingPred})
+           LIMIT 1`
+        )
+        .catch(() => ({ rows: [] as unknown[] }));
+      if (checkRes.rows.length === 0) return 0;
+    }
+
+    // 1. Repair any rows that already have chapter_id set so existing subject_id / course_id columns align with it
+    if (fkCols.hasSubjectId || fkCols.hasCourseId) {
+      const setAlign: string[] = [];
+      const diffAlign: string[] = [];
+      if (fkCols.hasSubjectId) {
+        setAlign.push('subject_id = c.subject_id');
+        diffAlign.push('q.subject_id IS DISTINCT FROM c.subject_id');
+      }
+      if (fkCols.hasCourseId) {
+        setAlign.push('course_id = COALESCE(s.course_id, q.course_id)');
+        diffAlign.push('(s.course_id IS NOT NULL AND q.course_id IS DISTINCT FROM s.course_id)');
+      }
       await pool
         .query(
           `UPDATE public.questions q
-           SET subject_id = c.subject_id,
-               course_id = COALESCE(s.course_id, q.course_id)
+           SET ${setAlign.join(', ')}
            FROM public.chapters c
            JOIN public.subjects s ON s.id = c.subject_id
            WHERE q.chapter_id = c.id
              AND q.source_bank_question_id IS NULL
-             AND (q.subject_id IS DISTINCT FROM c.subject_id OR (s.course_id IS NOT NULL AND q.course_id IS DISTINCT FROM s.course_id))`
+             AND (${diffAlign.join(' OR ')})`
         )
-        .catch(() => {});
+        .catch((err) => {
+          console.warn('[chapter-link] align warning:', err instanceof Error ? err.message : String(err));
+        });
     }
 
-    // 2. Find distinct Question Bank taxonomy groups where chapter_id or subject_id is NULL
+    const examExpr = fkCols.hasExamCategory
+      ? `COALESCE(NULLIF(trim(exam_name), ''), NULLIF(trim(exam_category), ''), 'General')`
+      : `COALESCE(NULLIF(trim(exam_name), ''), 'General')`;
+
+    // 2. Find distinct Question Bank taxonomy groups missing chapter_id (or optional subject_id / course_id)
     const missingGroups = await pool.query(
       `SELECT
-         COALESCE(NULLIF(trim(exam_name), ''), NULLIF(trim(exam_category), ''), 'General') AS eff_exam,
+         ${examExpr} AS eff_exam,
          COALESCE(NULLIF(trim(subject_name), ''), 'General') AS eff_subject,
          COALESCE(NULLIF(trim(chapter_name), ''), 'General') AS eff_chapter,
          MIN(chapter_number) FILTER (WHERE chapter_number IS NOT NULL AND chapter_number > 0) AS chap_num,
@@ -394,7 +426,7 @@ export async function syncQuestionBankChapterLinks(pool: Pool, force = false): P
          COUNT(*)::int AS cnt
        FROM public.questions
        WHERE source_bank_question_id IS NULL
-         AND (chapter_id IS NULL OR subject_id IS NULL${fkCols.hasCourseId ? ' OR course_id IS NULL' : ''})
+         AND (${missingPred})
        GROUP BY 1, 2, 3`
     );
 
@@ -419,53 +451,39 @@ export async function syncQuestionBankChapterLinks(pool: Pool, force = false): P
           standard: stdVal,
         });
 
-        const updSql = fkCols.hasCourseId
-          ? `UPDATE public.questions
-             SET course_id = $1,
-                 subject_id = $2,
-                 chapter_id = $3,
-                 exam_name = COALESCE(NULLIF(trim(exam_name), ''), $4),
-                 subject_name = COALESCE(NULLIF(trim(subject_name), ''), $5),
-                 chapter_name = COALESCE(NULLIF(trim(chapter_name), ''), $6)
-             WHERE source_bank_question_id IS NULL
-               AND (chapter_id IS NULL OR subject_id IS NULL OR course_id IS NULL)
-               AND lower(COALESCE(NULLIF(trim(exam_name), ''), NULLIF(trim(exam_category), ''), 'General')) = lower($7)
-               AND lower(COALESCE(NULLIF(trim(subject_name), ''), 'General')) = lower($8)
-               AND lower(COALESCE(NULLIF(trim(chapter_name), ''), 'General')) = lower($9)`
-          : `UPDATE public.questions
-             SET subject_id = $1,
-                 chapter_id = $2,
-                 exam_name = COALESCE(NULLIF(trim(exam_name), ''), $3),
-                 subject_name = COALESCE(NULLIF(trim(subject_name), ''), $4),
-                 chapter_name = COALESCE(NULLIF(trim(chapter_name), ''), $5)
-             WHERE source_bank_question_id IS NULL
-               AND (chapter_id IS NULL OR subject_id IS NULL)
-               AND lower(COALESCE(NULLIF(trim(exam_name), ''), NULLIF(trim(exam_category), ''), 'General')) = lower($6)
-               AND lower(COALESCE(NULLIF(trim(subject_name), ''), 'General')) = lower($7)
-               AND lower(COALESCE(NULLIF(trim(chapter_name), ''), 'General')) = lower($8)`;
+        const setParts: string[] = [];
+        const params: unknown[] = [];
+        if (fkCols.hasCourseId) {
+          params.push(resolved.courseId);
+          setParts.push(`course_id = $${params.length}`);
+        }
+        if (fkCols.hasSubjectId) {
+          params.push(resolved.subjectId);
+          setParts.push(`subject_id = $${params.length}`);
+        }
+        params.push(resolved.chapterId);
+        setParts.push(`chapter_id = $${params.length}`);
+        params.push(resolved.examName);
+        setParts.push(`exam_name = COALESCE(NULLIF(trim(exam_name), ''), $${params.length})`);
+        params.push(resolved.subjectName);
+        setParts.push(`subject_name = COALESCE(NULLIF(trim(subject_name), ''), $${params.length})`);
+        params.push(resolved.chapterName);
+        setParts.push(`chapter_name = COALESCE(NULLIF(trim(chapter_name), ''), $${params.length})`);
 
-        const params = fkCols.hasCourseId
-          ? [
-              resolved.courseId,
-              resolved.subjectId,
-              resolved.chapterId,
-              resolved.examName,
-              resolved.subjectName,
-              resolved.chapterName,
-              examName,
-              subjectName,
-              chapterName,
-            ]
-          : [
-              resolved.subjectId,
-              resolved.chapterId,
-              resolved.examName,
-              resolved.subjectName,
-              resolved.chapterName,
-              examName,
-              subjectName,
-              chapterName,
-            ];
+        params.push(examName);
+        const pExam = params.length;
+        params.push(subjectName);
+        const pSubj = params.length;
+        params.push(chapterName);
+        const pChap = params.length;
+
+        const updSql = `UPDATE public.questions
+           SET ${setParts.join(', ')}
+           WHERE source_bank_question_id IS NULL
+             AND (${missingPred})
+             AND lower(${examExpr}) = lower($${pExam})
+             AND lower(COALESCE(NULLIF(trim(subject_name), ''), 'General')) = lower($${pSubj})
+             AND lower(COALESCE(NULLIF(trim(chapter_name), ''), 'General')) = lower($${pChap})`;
 
         const upd = await client.query(updSql, params);
         totalUpdated += upd.rowCount || 0;

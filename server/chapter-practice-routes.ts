@@ -685,6 +685,7 @@ export function registerChapterPracticeRoutes(apiApp: Express, deps: ChapterPrac
       }
 
       // Ensure any recently approved/imported questions are linked via chapter_id FK
+      await ensureMhtCet2026PcmBankImported(pool).catch(() => {});
       await ensureMhtCet2026PcbBankImported(pool).catch(() => {});
       await syncQuestionBankChapterLinks(pool).catch(() => {});
 

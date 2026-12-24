@@ -44,8 +44,8 @@ import {
 import { InstituteLogo } from './InstituteLogo';
 import { EnquiryForm } from './EnquiryForm';
 import {
-  UPLOADED_VIDEOS,
   getPrioritizedPhotos,
+  getPrioritizedVideos,
   type SitePhotoItem,
 } from './siteMedia';
 import {
@@ -1112,8 +1112,8 @@ export function InstituteWebsite({
             {/* Owner Speaks — Prof. Anil Karangle */}
             <OwnerSpeaksSection onZoom={openSingleLightbox} />
 
-            {/* Section 2: Video Highlights (Both Uploaded Real Classroom & Counselling Videos) */}
-            <VideoGallerySection videos={UPLOADED_VIDEOS} instituteName={instName} />
+            {/* Section 2: Main Featured Campus Videos & Classroom Highlights */}
+            <VideoGallerySection videos={getPrioritizedVideos(slug)} instituteName={instName} />
 
             {/* Section 3: Continuous Dual-Row Animated Photo Reel (All Uploaded Photos) */}
             <section className="w-full space-y-5">
@@ -1526,7 +1526,7 @@ export function InstituteWebsite({
             </section>
 
             {/* Full Animated Gallery & Videos on About Page too */}
-            <VideoGallerySection videos={UPLOADED_VIDEOS} instituteName={instName} />
+            <VideoGallerySection videos={getPrioritizedVideos(slug)} instituteName={instName} />
             <MediaGallerySection
               photos={allPhotos}
               instituteName={instName}

@@ -17,15 +17,40 @@ export interface SiteVideoItem {
   title: string;
   subtitle: string;
   poster?: string;
+  campus?: InstituteSlug | 'shared';
+  featured?: boolean;
+  badge?: string;
 }
 
 export const UPLOADED_VIDEOS: SiteVideoItem[] = [
+  {
+    id: 'vid-excellence-campus-tour',
+    src: '/assets/aistudio/WhatsApp_Video_2026-12-22_at_9.00.53_PM_8d89bfd0.mp4',
+    title: 'Excellence Coaching Classes — Campus & Live Lectures',
+    subtitle: 'Full walkthrough featuring Physics, Mathematics & Chemistry classroom sessions led by Prof. Anil Karangle.',
+    poster: '/assets/aistudio/borgaon_548ecaab.jpeg',
+    campus: 'excellence',
+    featured: true,
+    badge: 'Main Campus Film',
+  },
+  {
+    id: 'vid-saraswati-campus-highlight',
+    src: '/assets/aistudio/WhatsApp_Video_2026-12-22_at_6.23.24_PM_c37a04a0.mp4',
+    title: 'Saraswati Coaching Classes — Admissions & Classroom Highlights',
+    subtitle: '8th–12th Science, NEET, JEE & MHT-CET classes at Deogaon Rangari — live lectures and student moments.',
+    poster: '/assets/aistudio/WhatsApp_Image_2026-12-22_at_6.23.22_PM_eaafb0ea.jpeg',
+    campus: 'saraswati',
+    featured: true,
+    badge: 'Main Highlight',
+  },
   {
     id: 'vid-classroom-cheer',
     src: '/assets/aistudio/WhatsApp_Video_2026-12-22_at_6.23.05_PM_bf3337fe.mp4',
     title: 'Classroom Spirit & Student Batch',
     subtitle: 'Full science batch celebrating together inside our classroom.',
     poster: '/assets/aistudio/borgaon_548ecaab.jpeg',
+    campus: 'shared',
+    featured: false,
   },
   {
     id: 'vid-counselling',
@@ -33,6 +58,8 @@ export const UPLOADED_VIDEOS: SiteVideoItem[] = [
     title: 'Personal Academic Counselling Session',
     subtitle: 'Dedicated one-to-one faculty mentoring and student study planning.',
     poster: '/assets/aistudio/WhatsApp_Image_2026-12-22_at_6.23.08_PM_a6bb6a52.jpeg',
+    campus: 'shared',
+    featured: false,
   },
 ];
 
@@ -230,4 +257,14 @@ export function getPrioritizedPhotos(slug: InstituteSlug): SitePhotoItem[] {
   const shared = UPLOADED_PHOTOS.filter((p) => p.campus === 'shared');
   const sister = UPLOADED_PHOTOS.filter((p) => p.campus !== slug && p.campus !== 'shared');
   return [...own, ...shared, ...sister];
+}
+
+/**
+ * Returns all uploaded videos with featured main campus videos first, prioritizing the current campus.
+ */
+export function getPrioritizedVideos(slug: InstituteSlug): SiteVideoItem[] {
+  const ownFeatured = UPLOADED_VIDEOS.filter((v) => v.featured && v.campus === slug);
+  const otherFeatured = UPLOADED_VIDEOS.filter((v) => v.featured && v.campus !== slug);
+  const secondary = UPLOADED_VIDEOS.filter((v) => !v.featured);
+  return [...ownFeatured, ...otherFeatured, ...secondary];
 }

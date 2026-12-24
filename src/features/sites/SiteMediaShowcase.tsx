@@ -271,11 +271,16 @@ interface VideoGallerySectionProps {
  * Responsive clay video gallery showcasing uploaded classroom & counselling videos.
  */
 export function VideoGallerySection({ videos, instituteName }: VideoGallerySectionProps) {
+  const featuredVideos = videos.filter((v) => v.featured);
+  const moreVideos = videos.filter((v) => !v.featured);
+  const hasFeaturedSplit = featuredVideos.length > 0 && moreVideos.length > 0;
+  const primaryList = hasFeaturedSplit ? featuredVideos : videos;
+
   return (
-    <section className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8">
+    <section id="videos-section" className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 space-y-6 sm:space-y-8">
       <Reveal>
-        <div className="mb-6 sm:mb-8">
-          <p className="text-xs sm:text-sm font-semibold text-[#D97706]">Video Highlights</p>
+        <div>
+          <p className="text-xs sm:text-sm font-semibold text-[#D97706]">Featured Campus Videos</p>
           <h2
             className="mt-1 font-extrabold text-[#101B3D] leading-tight"
             style={{ fontSize: 'clamp(1.45rem, 2.8vw, 2.25rem)' }}
@@ -283,16 +288,16 @@ export function VideoGallerySection({ videos, instituteName }: VideoGallerySecti
             Inside {instituteName} & Student Life
           </h2>
           <p className="mt-1.5 text-sm text-[#465572] max-w-2xl">
-            Watch real classroom moments and personal mentoring sessions from our coaching community.
+            Watch our main campus walkthrough, live classroom lectures, and mentoring sessions.
           </p>
         </div>
       </Reveal>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 lg:gap-8">
-        {videos.map((vid, idx) => (
-          <Reveal key={vid.id} delayMs={idx * 120}>
-            <div className="clay-surface clay-surface-interactive p-3.5 sm:p-5 flex flex-col h-full">
-              <div className="relative w-full overflow-hidden rounded-[16px] bg-[#0B1430] aspect-[16/10] sm:aspect-video">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 lg:gap-8">
+        {primaryList.map((vid, idx) => (
+          <Reveal key={vid.id} delayMs={idx * 100}>
+            <div className="clay-surface clay-surface-interactive p-4 sm:p-5 flex flex-col h-full border border-amber-200/70">
+              <div className="relative w-full overflow-hidden rounded-[18px] bg-[#0B1430] aspect-[16/10] sm:aspect-video shadow-inner">
                 <video
                   controls
                   playsInline
@@ -306,11 +311,16 @@ export function VideoGallerySection({ videos, instituteName }: VideoGallerySecti
                 </video>
               </div>
               <div className="mt-4 px-1 flex items-start gap-3">
-                <div className="clay-icon-well h-10 w-10 bg-[#EDF2FA] text-[#2563EB] shrink-0">
+                <div className="clay-icon-well h-10 w-10 bg-amber-50 text-[#D97706] shrink-0">
                   <Video className="h-4 w-4" />
                 </div>
                 <div className="min-w-0">
-                  <h3 className="text-sm sm:text-base font-bold text-[#101B3D] leading-snug">{vid.title}</h3>
+                  {vid.badge && (
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#D97706] mb-0.5">
+                      {vid.badge}
+                    </div>
+                  )}
+                  <h3 className="text-base sm:text-lg font-extrabold text-[#101B3D] leading-snug">{vid.title}</h3>
                   <p className="mt-1 text-xs sm:text-sm text-[#465572] leading-relaxed">{vid.subtitle}</p>
                 </div>
               </div>
@@ -318,6 +328,45 @@ export function VideoGallerySection({ videos, instituteName }: VideoGallerySecti
           </Reveal>
         ))}
       </div>
+
+      {hasFeaturedSplit && (
+        <div className="space-y-4 pt-2">
+          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#465572]">
+            <span>More Classroom & Mentoring Clips</span>
+            <span className="h-px flex-1 bg-slate-200/80" />
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 lg:gap-8">
+            {moreVideos.map((vid, idx) => (
+              <Reveal key={vid.id} delayMs={idx * 100}>
+                <div className="clay-surface clay-surface-interactive p-3.5 sm:p-5 flex flex-col h-full">
+                  <div className="relative w-full overflow-hidden rounded-[16px] bg-[#0B1430] aspect-[16/10] sm:aspect-video">
+                    <video
+                      controls
+                      playsInline
+                      preload="metadata"
+                      poster={vid.poster}
+                      className="w-full h-full object-contain bg-[#0B1430]"
+                      aria-label={vid.title}
+                    >
+                      <source src={vid.src} type="video/mp4" />
+                      Your browser does not support video playback.
+                    </video>
+                  </div>
+                  <div className="mt-4 px-1 flex items-start gap-3">
+                    <div className="clay-icon-well h-10 w-10 bg-[#EDF2FA] text-[#2563EB] shrink-0">
+                      <Video className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm sm:text-base font-bold text-[#101B3D] leading-snug">{vid.title}</h3>
+                      <p className="mt-1 text-xs sm:text-sm text-[#465572] leading-relaxed">{vid.subtitle}</p>
+                    </div>
+                  </div>
+                </div>
+              </Reveal>
+            ))}
+          </div>
+        </div>
+      )}
     </section>
   );
 }

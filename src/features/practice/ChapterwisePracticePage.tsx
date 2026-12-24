@@ -1285,7 +1285,7 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
                         : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                     }`}
                   >
-                    All Subjects
+                    All Subjects ({activeExamObj.total_questions})
                   </button>
                   {activeExamObj.subjects.map((sub) => (
                     <button

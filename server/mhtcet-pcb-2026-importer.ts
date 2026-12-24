@@ -61,20 +61,23 @@ export function ensureMhtCet2026PcbBankImported(
   return pcbImportInFlight;
 }
 
-async function attachDiagramAssets(
-  client: PoolClient,
-  questionId: string,
-  diagramUrls: string[],
-  questionCode: string,
-  sourcePdfId: string,
-  pageNumber: number
-) {
-  for (let idx = 0; idx < diagramUrls.length; idx++) {
-    const relUrl = diagramUrls[idx];
+interface PreparedDiagramAsset {
+  relUrl: string;
+  filename: string;
+  buffer: Buffer;
+  storageBucket: string | null;
+  storagePath: string | null;
+}
+
+async function prepareDiagramAssets(diagramUrls: string[]): Promise<PreparedDiagramAsset[]> {
+  const prepared: PreparedDiagramAsset[] = [];
+  for (const relUrl of diagramUrls) {
     const localFsPath = path.join(process.cwd(), relUrl.startsWith('/') ? relUrl.slice(1) : relUrl);
     if (!fs.existsSync(localFsPath)) continue;
 
     const buffer = fs.readFileSync(localFsPath);
+    if (buffer.length === 0) continue;
+
     const filename = path.basename(localFsPath);
     const contentHash = crypto.createHash('sha256').update(buffer).digest('hex');
 
@@ -86,21 +89,60 @@ async function attachDiagramAssets(
       folder: 'quiz-sources',
     }).catch(() => ({ uploaded: false, bucket: null, path: null }));
 
+    prepared.push({
+      relUrl,
+      filename,
+      buffer,
+      storageBucket: storageRes.uploaded ? storageRes.bucket : null,
+      storagePath: storageRes.uploaded ? storageRes.path : null,
+    });
+  }
+  return prepared;
+}
+
+async function attachDiagramAssets(
+  client: PoolClient,
+  questionId: string,
+  preparedAssets: PreparedDiagramAsset[],
+  optionImageMap: Map<string, string>,
+  extraCols: Awaited<ReturnType<typeof getExtraQuestionCols>>,
+  questionCode: string,
+  sourcePdfId: string,
+  pageNumber: number
+) {
+  if (preparedAssets.length === 0) return;
+
+  const existingAssetsRes = await client.query(
+    `SELECT original_filename FROM public.question_assets WHERE question_id = $1`,
+    [questionId]
+  );
+  const existingFilenames = new Set(existingAssetsRes.rows.map((r) => String(r.original_filename)));
+
+  let attachedCount = existingFilenames.size;
+
+  for (let idx = 0; idx < preparedAssets.length; idx++) {
+    const asset = preparedAssets[idx];
+    if (existingFilenames.has(asset.filename)) continue;
+
+    const matchedOptionId = optionImageMap.get(asset.relUrl) ?? null;
+    const assetType = matchedOptionId ? 'option_image' : 'diagram';
+
     const assetIns = await client.query(
       `INSERT INTO public.question_assets (
          question_id, option_id, source_pdf_id, storage_bucket, storage_path,
          original_filename, mime_type, size_bytes, asset_type,
          page_number, display_order, caption, uploaded_by_account_id
-       ) VALUES ($1,NULL,$2,$3,$4,$5,'image/png',$6,'diagram',$7,$8,$9,NULL)
-       ON CONFLICT DO NOTHING
+       ) VALUES ($1,$2,$3,$4,$5,$6,'image/png',$7,$8,$9,$10,$11,NULL)
        RETURNING id`,
       [
         questionId,
+        matchedOptionId,
         sourcePdfId,
-        storageRes.uploaded ? storageRes.bucket : null,
-        storageRes.uploaded ? storageRes.path : null,
-        filename,
-        buffer.length,
+        asset.storageBucket,
+        asset.storagePath,
+        asset.filename,
+        asset.buffer.length,
+        assetType,
         pageNumber,
         idx,
         `${questionCode} Diagram ${idx + 1}`,
@@ -113,17 +155,26 @@ async function attachDiagramAssets(
         `INSERT INTO public.question_asset_blobs (asset_id, content_bytea, mime_type)
          VALUES ($1,$2,'image/png')
          ON CONFLICT (asset_id) DO NOTHING`,
-        [assetId, buffer]
+        [assetId, asset.buffer]
       );
+      existingFilenames.add(asset.filename);
+      attachedCount++;
     }
   }
 
-  await client.query(
-    `UPDATE public.questions
-     SET has_diagram = true, diagram_count = $2
-     WHERE id = $1`,
-    [questionId, diagramUrls.length]
-  );
+  if (attachedCount > 0 && (extraCols.hasHasDiagram || extraCols.hasDiagramCount)) {
+    const updates: string[] = [];
+    const params: unknown[] = [questionId];
+    if (extraCols.hasHasDiagram) updates.push(`has_diagram = true`);
+    if (extraCols.hasDiagramCount) {
+      params.push(attachedCount);
+      updates.push(`diagram_count = $${params.length}`);
+    }
+    await client.query(
+      `UPDATE public.questions SET ${updates.join(', ')} WHERE id = $1`,
+      params
+    );
+  }
 }
 
 async function runMhtCet2026PcbBankImport(
@@ -140,7 +191,7 @@ async function runMhtCet2026PcbBankImport(
        AND source_bank_question_id IS NULL`
   );
   const existingCount = Number(existingCountRes.rows[0]?.cnt || 0);
-  if (existingCount >= 1000) {
+  if (existingCount >= MHTCET_PCB_2026_QUESTIONS.length) {
     return { imported: 0, totalInDb: existingCount, skipped: true };
   }
 
@@ -183,6 +234,15 @@ async function runMhtCet2026PcbBankImport(
 
   for (let cIdx = 0; cIdx < totalChunks; cIdx++) {
     const slice = MHTCET_PCB_2026_QUESTIONS.slice(cIdx * CHUNK_SIZE, (cIdx + 1) * CHUNK_SIZE);
+
+    // Prepare any diagram assets outside the DB transaction so HTTP storage uploads don't hold PG locks
+    const preparedByCode = new Map<string, PreparedDiagramAsset[]>();
+    for (const q of slice) {
+      if (q.has_diagram && q.diagram_urls.length > 0) {
+        preparedByCode.set(q.question_code, await prepareDiagramAssets(q.diagram_urls));
+      }
+    }
+
     const tx = await pool.connect();
 
     try {
@@ -207,88 +267,209 @@ async function runMhtCet2026PcbBankImport(
           resolvedHierarchies.set(hKey, hierarchy);
         }
 
+        // Include unique question_code in fingerprint so identical-stem Assertion-Reason questions do not collide
         const fp = buildQuestionFingerprint({
           exam_name: 'MHT-CET',
           subject_name: q.subject_name,
           standard: q.class_level,
           chapter_name: q.chapter_name,
-          question_text: q.stem,
+          question_text: `${q.question_code} | ${q.stem}`,
         });
 
-        // Insert question record
+        const qtCast =
+          extraCols.questionTypeUdt && /^[a-z0-9_]+$/i.test(extraCols.questionTypeUdt)
+            ? `::${extraCols.questionTypeUdt}`
+            : '';
+        const diffCast =
+          extraCols.difficultyUdt && /^[a-z0-9_]+$/i.test(extraCols.difficultyUdt)
+            ? `::${extraCols.difficultyUdt}`
+            : '';
+
+        const cols: string[] = [
+          qCols.textCol,
+          'question_type',
+          'difficulty',
+          'difficulty_label',
+          'explanation',
+          'marks',
+          'source_method',
+          'approval_status',
+          'exam_name',
+          'subject_name',
+          'standard',
+          'chapter_name',
+          'source_pdf_id',
+          'original_question_number',
+          'correct_option_label',
+          'is_flagged',
+          'import_fingerprint',
+          'is_ai_generated',
+          'language',
+        ];
+        const params: unknown[] = [
+          q.stem,
+          'single_mcq',
+          'medium',
+          'medium',
+          q.explanation || `Shift: ${q.shift_name} · Question ${q.question_number}`,
+          q.marks ?? 1,
+          'imported',
+          'approved',
+          'MHT-CET',
+          q.subject_name,
+          q.class_level,
+          q.chapter_name,
+          sourceId,
+          q.question_number,
+          q.correct_option_label,
+          false,
+          fp,
+          false,
+          'English',
+        ];
+        const valueExprs: string[] = [
+          '$1',
+          `$2${qtCast}`,
+          `$3${diffCast}`,
+          '$4',
+          '$5',
+          '$6',
+          '$7',
+          '$8',
+          '$9',
+          '$10',
+          '$11',
+          '$12',
+          '$13',
+          '$14',
+          '$15',
+          '$16',
+          '$17',
+          '$18',
+          '$19',
+        ];
+
+        const addCol = (name: string, val: unknown, cast = '') => {
+          cols.push(name);
+          params.push(val);
+          valueExprs.push(`$${params.length}${cast}`);
+        };
+
+        if (qCols.hasQuestionNumber) addCol('question_number', q.question_number);
+        if (qCols.hasQuestionNegativeMarks) addCol('negative_marks', 0);
+        if (qCols.hasQuestionIsPublished) addCol('is_published', true);
+        if (extraCols.hasCode) addCol('question_code', q.question_code);
+        if (extraCols.hasPage) addCol('source_page_number', q.source_page);
+        if (extraCols.hasHasDiagram) addCol('has_diagram', Boolean(q.has_diagram && q.diagram_urls.length > 0));
+        if (extraCols.hasDiagramCount) addCol('diagram_count', q.diagram_urls.length);
+        if (extraCols.hasVerStatus) addCol('verification_status', 'verified');
+        if (extraCols.hasExamCategory) addCol('exam_category', 'MHT-CET');
+        if (extraCols.hasPracticePublished) addCol('practice_published', true);
+        if (extraCols.hasPracticePublishedAt) addCol('practice_published_at', new Date().toISOString(), '::timestamptz');
+        if (extraCols.hasIsArchived) addCol('is_archived', false);
+        if (fkCols.hasCourseId) addCol('course_id', hierarchy.courseId, '::uuid');
+        if (fkCols.hasSubjectId) addCol('subject_id', hierarchy.subjectId, '::uuid');
+        if (fkCols.hasChapterId) addCol('chapter_id', hierarchy.chapterId, '::uuid');
+
+        const conflictUpdates: string[] = [
+          `approval_status = 'approved'`,
+          `explanation = EXCLUDED.explanation`,
+          `correct_option_label = EXCLUDED.correct_option_label`,
+          `updated_at = now()`,
+        ];
+        if (qCols.hasQuestionIsPublished) conflictUpdates.push(`is_published = true`);
+        if (extraCols.hasCode) conflictUpdates.push(`question_code = EXCLUDED.question_code`);
+        if (extraCols.hasPage) conflictUpdates.push(`source_page_number = EXCLUDED.source_page_number`);
+        if (extraCols.hasHasDiagram) conflictUpdates.push(`has_diagram = EXCLUDED.has_diagram`);
+        if (extraCols.hasDiagramCount) conflictUpdates.push(`diagram_count = EXCLUDED.diagram_count`);
+        if (extraCols.hasVerStatus) conflictUpdates.push(`verification_status = 'verified'`);
+        if (extraCols.hasExamCategory) conflictUpdates.push(`exam_category = EXCLUDED.exam_category`);
+        if (extraCols.hasPracticePublished) conflictUpdates.push(`practice_published = true`);
+        if (extraCols.hasPracticePublishedAt) {
+          conflictUpdates.push(`practice_published_at = COALESCE(public.questions.practice_published_at, now())`);
+        }
+        if (extraCols.hasIsArchived) conflictUpdates.push(`is_archived = false`);
+        if (fkCols.hasCourseId) conflictUpdates.push(`course_id = COALESCE(public.questions.course_id, EXCLUDED.course_id)`);
+        if (fkCols.hasSubjectId) conflictUpdates.push(`subject_id = COALESCE(public.questions.subject_id, EXCLUDED.subject_id)`);
+        if (fkCols.hasChapterId) conflictUpdates.push(`chapter_id = COALESCE(public.questions.chapter_id, EXCLUDED.chapter_id)`);
+
         const insertQRes = await tx.query(
-          `INSERT INTO public.questions (
-             ${qCols.textCol}, question_type, difficulty, difficulty_label,
-             explanation, marks, source_method, approval_status,
-             exam_name, subject_name, standard, chapter_name,
-             source_pdf_id, original_question_number, correct_option_label,
-             is_flagged, import_fingerprint, is_ai_generated, language,
-             question_code, source_page_number, has_diagram, diagram_count,
-             practice_published, practice_published_at, is_archived
-             ${fkCols.hasCourseId ? ', course_id' : ''}
-             ${fkCols.hasSubjectId ? ', subject_id' : ''}
-             ${fkCols.hasChapterId ? ', chapter_id' : ''}
-           ) VALUES (
-             $1, 'single_mcq', 'medium', 'medium',
-             $2, 1, 'imported', 'approved',
-             'MHT-CET', $3, $4, $5,
-             $6, $7, $8,
-             false, $9, false, 'English',
-             $10, $11, $12, $13,
-             true, now(), false
-             ${fkCols.hasCourseId ? `, '${hierarchy.courseId}'` : ''}
-             ${fkCols.hasSubjectId ? `, '${hierarchy.subjectId}'` : ''}
-             ${fkCols.hasChapterId ? `, '${hierarchy.chapterId}'` : ''}
-           )
-           ON CONFLICT (import_fingerprint) WHERE source_bank_question_id IS NULL
+          `INSERT INTO public.questions (${cols.join(', ')})
+           VALUES (${valueExprs.join(', ')})
+           ON CONFLICT (import_fingerprint) WHERE import_fingerprint IS NOT NULL AND source_bank_question_id IS NULL
            DO UPDATE SET
-             practice_published = true,
-             has_diagram = EXCLUDED.has_diagram,
-             diagram_count = EXCLUDED.diagram_count,
-             updated_at = now()
+             ${conflictUpdates.join(',\n             ')}
            RETURNING id`,
-          [
-            q.stem,
-            q.explanation || `Shift: ${q.shift_name} · Question ${q.question_number}`,
-            q.subject_name,
-            q.class_level,
-            q.chapter_name,
-            sourceId,
-            q.question_number,
-            q.correct_option_label,
-            fp,
-            q.question_code,
-            q.source_page,
-            q.has_diagram,
-            q.diagram_urls.length,
-          ]
+          params
         );
 
         const insertedQuestionId = insertQRes.rows[0]?.id ? String(insertQRes.rows[0].id) : null;
         if (insertedQuestionId) {
           totalInserted++;
 
-          // Insert Options A, B, C, D
+          // Fetch existing options for idempotent option + answer_key sync
+          const existingOptsRes = await tx.query(
+            `SELECT id, option_label FROM public.question_options WHERE question_id = $1`,
+            [insertedQuestionId]
+          );
+          const optIdByLabel = new Map<string, string>(
+            existingOptsRes.rows.map((r) => [String(r.option_label), String(r.id)])
+          );
+
           for (let optIdx = 0; optIdx < q.options.length; optIdx++) {
             const opt = q.options[optIdx];
-            const isCorrect = q.correct_option_label === opt.label;
+            const optText = opt.text || `Option ${opt.label}`;
+            const existingOptId = optIdByLabel.get(opt.label);
+            if (existingOptId) {
+              await tx.query(
+                `UPDATE public.question_options
+                 SET option_text = $2, "${qCols.orderCol}" = $3
+                 WHERE id = $1`,
+                [existingOptId, optText, optIdx + 1]
+              );
+            } else {
+              const insOpt = await tx.query(
+                `INSERT INTO public.question_options (
+                   question_id, option_label, option_text, "${qCols.orderCol}"
+                 ) VALUES ($1, $2, $3, $4)
+                 RETURNING id`,
+                [insertedQuestionId, opt.label, optText, optIdx + 1]
+              );
+              if (insOpt.rows[0]?.id) {
+                optIdByLabel.set(opt.label, String(insOpt.rows[0].id));
+              }
+            }
+          }
+
+          // Link correct answer in answer_keys when known
+          const correctOptId = q.correct_option_label ? optIdByLabel.get(q.correct_option_label) : undefined;
+          if (correctOptId) {
             await tx.query(
-              `INSERT INTO public.question_options (
-                 question_id, option_letter, option_text, is_correct, display_order
-               ) VALUES ($1, $2, $3, $4, $5)
-               ON CONFLICT (question_id, option_letter) DO UPDATE
-                 SET option_text = EXCLUDED.option_text,
-                     is_correct = EXCLUDED.is_correct`,
-              [insertedQuestionId, opt.label, opt.text || `Option ${opt.label}`, isCorrect, optIdx]
+              `INSERT INTO public.answer_keys (question_id, option_id)
+               SELECT $1, $2
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM public.answer_keys ak WHERE ak.question_id = $1 AND ak.option_id = $2
+               )`,
+              [insertedQuestionId, correctOptId]
             );
           }
 
-          // Link Diagrams if present
-          if (q.has_diagram && q.diagram_urls.length > 0) {
+          // Link Diagrams (including option-level images where option.image_url matches)
+          const preparedAssets = preparedByCode.get(q.question_code) || [];
+          if (preparedAssets.length > 0) {
+            const optionImageMap = new Map<string, string>();
+            for (const opt of q.options) {
+              if (opt.image_url) {
+                const oid = optIdByLabel.get(opt.label);
+                if (oid) optionImageMap.set(opt.image_url, oid);
+              }
+            }
             await attachDiagramAssets(
               tx,
               insertedQuestionId,
-              q.diagram_urls,
+              preparedAssets,
+              optionImageMap,
+              extraCols,
               q.question_code,
               sourceId,
               q.source_page

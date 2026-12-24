@@ -53,6 +53,7 @@ async function runIndexes(pool: Pool): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_question_options_qid ON public.question_options(question_id)`,
     `CREATE INDEX IF NOT EXISTS idx_answer_keys_qid ON public.answer_keys(question_id)`,
     `CREATE INDEX IF NOT EXISTS idx_question_assets_qid ON public.question_assets(question_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_exam_questions_qid ON public.exam_questions(question_id)`,
     `CREATE INDEX IF NOT EXISTS idx_spa_student_status ON public.student_practice_attempts(student_id, status)`,
     `CREATE INDEX IF NOT EXISTS idx_spqh_student ON public.student_practice_question_history(student_id)`,
   ];

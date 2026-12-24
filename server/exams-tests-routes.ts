@@ -42,6 +42,76 @@ interface ExamsTestsDeps {
   writeAudit?: (pool: Pool, req: Request & { user?: AuthUser }, action: string, entity: string, entityId: string | null, details?: Record<string, unknown>) => Promise<void>;
 }
 
+interface CachedDiagramBinary {
+  assetId: string;
+  questionId: string;
+  mimeType: string;
+  etag: string;
+  buf: Buffer;
+  size: number;
+}
+
+const MAX_DIAGRAM_CACHE_ENTRIES = 220;
+const MAX_DIAGRAM_CACHE_BYTES = 32 * 1024 * 1024; // 32 MB cap
+const diagramBinaryCache = new Map<string, CachedDiagramBinary>();
+let diagramBinaryCacheBytes = 0;
+
+const assetAccessCache = new Map<string, { allowed: boolean; expiresAt: number }>();
+const MAX_ACCESS_CACHE_ENTRIES = 1500;
+const ACCESS_CACHE_TTL_MS = 60_000;
+
+function getCachedDiagramBinary(assetId: string): CachedDiagramBinary | null {
+  const hit = diagramBinaryCache.get(assetId);
+  if (!hit) return null;
+  diagramBinaryCache.delete(assetId);
+  diagramBinaryCache.set(assetId, hit);
+  return hit;
+}
+
+function setCachedDiagramBinary(entry: CachedDiagramBinary): void {
+  if (entry.size > 4 * 1024 * 1024) return; // Don't cache unusually huge assets in RAM
+  const existing = diagramBinaryCache.get(entry.assetId);
+  if (existing) {
+    diagramBinaryCacheBytes -= existing.size;
+    diagramBinaryCache.delete(entry.assetId);
+  }
+  diagramBinaryCache.set(entry.assetId, entry);
+  diagramBinaryCacheBytes += entry.size;
+  while (diagramBinaryCache.size > MAX_DIAGRAM_CACHE_ENTRIES || diagramBinaryCacheBytes > MAX_DIAGRAM_CACHE_BYTES) {
+    const oldestKey = diagramBinaryCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = diagramBinaryCache.get(oldestKey);
+    diagramBinaryCache.delete(oldestKey);
+    if (oldest) diagramBinaryCacheBytes -= oldest.size;
+  }
+}
+
+function evictCachedDiagramBinary(assetId: string): void {
+  const existing = diagramBinaryCache.get(assetId);
+  if (existing) {
+    diagramBinaryCacheBytes -= existing.size;
+    diagramBinaryCache.delete(assetId);
+  }
+}
+
+function getCachedAssetAccess(key: string): boolean | null {
+  const hit = assetAccessCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    assetAccessCache.delete(key);
+    return null;
+  }
+  return hit.allowed;
+}
+
+function setCachedAssetAccess(key: string, allowed: boolean): void {
+  if (assetAccessCache.size >= MAX_ACCESS_CACHE_ENTRIES) {
+    const oldestKey = assetAccessCache.keys().next().value;
+    if (oldestKey) assetAccessCache.delete(oldestKey);
+  }
+  assetAccessCache.set(key, { allowed, expiresAt: Date.now() + ACCESS_CACHE_TTL_MS });
+}
+
 const imageUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024, files: 10 },
@@ -306,106 +376,154 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
     '/api/question-bank/assets/:assetId',
     requireAuth,
     asyncHandler(async (req, res) => {
-      if (!isValidUuid(req.params.assetId)) {
+      const assetId = String(req.params.assetId || '');
+      if (!isValidUuid(assetId)) {
         res.status(400).json({ error: 'Invalid asset ID.' });
         return;
       }
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
 
-      const aRes = await pool.query(`SELECT * FROM public.question_assets WHERE id = $1`, [req.params.assetId]);
-      const asset = aRes.rows[0];
-      if (!asset) {
-        res.status(404).json({ error: 'Diagram asset not found.' });
-        return;
+      let cachedBin = getCachedDiagramBinary(assetId);
+      let questionId = cachedBin?.questionId || null;
+      let assetRow: Record<string, any> | null = null;
+
+      if (!cachedBin) {
+        const aRes = await pool.query(`SELECT id, question_id, mime_type, original_filename, storage_bucket, storage_path FROM public.question_assets WHERE id = $1`, [assetId]);
+        assetRow = aRes.rows[0] || null;
+        if (!assetRow) {
+          res.status(404).json({ error: 'Diagram asset not found.' });
+          return;
+        }
+        questionId = String(assetRow.question_id);
       }
 
       // Security check: students may only fetch diagrams belonging to an exam assigned to their institute
       // OR an approved, published Chapterwise Practice question visible to their institute/course/batch/class
-      if (req.user!.role === 'student') {
+      if (req.user!.role === 'student' && questionId) {
         const studentInstIds = req.user!.institute_ids || [];
-        const allowedRes = await pool.query(
-          `SELECT 1 FROM public.exam_questions eq
-           JOIN public.quizzes qz ON qz.id = eq.exam_id
-           LEFT JOIN public.quiz_institutes qi ON qi.quiz_id = qz.id
-           WHERE eq.question_id = $1
-             AND (qz.is_published = true OR qz.status IN ('published','live','completed'))
-             AND (qi.institute_id IS NULL OR qi.institute_id = ANY($2::uuid[]))
-           LIMIT 1`,
-          [asset.question_id, studentInstIds]
-        );
-        let allowed = Boolean(allowedRes.rows[0]);
-        if (!allowed && req.user!.student_id) {
-          const stRes = await pool.query(
-            `SELECT s.institute_id, e.course_id, e.batch_id, s.class_standard
-             FROM public.students s
-             LEFT JOIN LATERAL (
-               SELECT course_id, batch_id
-               FROM public.enrollments
-               WHERE student_id = s.id
-               ORDER BY (status = 'active') DESC, enrolled_at DESC
+        const accessKey = `st:${req.user!.id}:${req.user!.student_id || ''}:${studentInstIds.join(',')}:${questionId}`;
+        let allowed = getCachedAssetAccess(accessKey);
+
+        if (allowed === null) {
+          const studentId = req.user!.student_id || null;
+          const allowedRes = await pool.query(
+            `WITH student_scope AS (
+               SELECT s.institute_id, e.course_id, e.batch_id, s.class_standard
+               FROM public.students s
+               LEFT JOIN LATERAL (
+                 SELECT course_id, batch_id
+                 FROM public.enrollments
+                 WHERE student_id = s.id
+                 ORDER BY (status = 'active') DESC, enrolled_at DESC
+                 LIMIT 1
+               ) e ON true
+               WHERE $3::uuid IS NOT NULL AND s.id = $3::uuid
                LIMIT 1
-             ) e ON true
-             WHERE s.id = $1 LIMIT 1`,
-            [req.user!.student_id]
+             )
+             SELECT (
+               EXISTS (
+                 SELECT 1 FROM public.exam_questions eq
+                 JOIN public.quizzes qz ON qz.id = eq.exam_id
+                 LEFT JOIN public.quiz_institutes qi ON qi.quiz_id = qz.id
+                 WHERE eq.question_id = $1
+                   AND (qz.is_published = true OR qz.status IN ('published','live','completed'))
+                   AND (qi.institute_id IS NULL OR qi.institute_id = ANY($2::uuid[]))
+               )
+               OR (
+                 $3::uuid IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM public.questions q
+                   LEFT JOIN student_scope st ON true
+                   WHERE q.id = $1
+                     AND q.source_bank_question_id IS NULL
+                     AND COALESCE(q.is_archived, false) = false
+                     AND q.approval_status = 'approved'
+                     AND COALESCE(q.practice_published, false) = true
+                     AND (q.practice_institute_ids IS NULL OR array_length(q.practice_institute_ids, 1) IS NULL OR (st.institute_id IS NOT NULL AND st.institute_id = ANY(q.practice_institute_ids)))
+                     AND (q.practice_course_ids IS NULL OR array_length(q.practice_course_ids, 1) IS NULL OR (st.course_id IS NOT NULL AND st.course_id = ANY(q.practice_course_ids)))
+                     AND (q.practice_batch_ids IS NULL OR array_length(q.practice_batch_ids, 1) IS NULL OR (st.batch_id IS NOT NULL AND st.batch_id = ANY(q.practice_batch_ids)))
+                     AND (q.practice_class_standards IS NULL OR array_length(q.practice_class_standards, 1) IS NULL OR (st.class_standard IS NOT NULL AND st.class_standard = ANY(q.practice_class_standards)))
+                 )
+               )
+             ) AS allowed`,
+            [questionId, studentInstIds, studentId]
           );
-          const st = stRes.rows[0];
-          const pracRes = await pool.query(
-            `SELECT 1 FROM public.questions q
-             WHERE q.id = $1
-               AND q.source_bank_question_id IS NULL
-               AND COALESCE(q.is_archived, false) = false
-               AND q.approval_status = 'approved'
-               AND COALESCE(q.practice_published, false) = true
-               AND (q.practice_institute_ids IS NULL OR array_length(q.practice_institute_ids, 1) IS NULL OR ($2::uuid IS NOT NULL AND $2::uuid = ANY(q.practice_institute_ids)))
-               AND (q.practice_course_ids IS NULL OR array_length(q.practice_course_ids, 1) IS NULL OR ($3::uuid IS NOT NULL AND $3::uuid = ANY(q.practice_course_ids)))
-               AND (q.practice_batch_ids IS NULL OR array_length(q.practice_batch_ids, 1) IS NULL OR ($4::uuid IS NOT NULL AND $4::uuid = ANY(q.practice_batch_ids)))
-               AND (q.practice_class_standards IS NULL OR array_length(q.practice_class_standards, 1) IS NULL OR ($5::text IS NOT NULL AND $5::text = ANY(q.practice_class_standards)))
-             LIMIT 1`,
-            [asset.question_id, st?.institute_id || null, st?.course_id || null, st?.batch_id || null, st?.class_standard || null]
-          );
-          allowed = Boolean(pracRes.rows[0]);
+          allowed = Boolean(allowedRes.rows[0]?.allowed);
+          setCachedAssetAccess(accessKey, allowed);
         }
+
         if (!allowed) {
           res.status(403).json({ error: 'You do not have access to this diagram.' });
           return;
         }
       }
 
-      let buf: Buffer | null = null;
-      if (asset.storage_bucket && asset.storage_path) {
-        buf = await downloadFromSupabaseStorage(asset.storage_bucket, asset.storage_path);
-      }
-      if (!buf) {
-        const blobRes = await pool.query(
-          `SELECT content_bytea FROM public.question_asset_blobs WHERE asset_id = $1`,
-          [asset.id]
-        );
-        if (blobRes.rows[0]?.content_bytea) {
-          buf = Buffer.from(blobRes.rows[0].content_bytea);
-        }
-      }
-      if (!buf && asset.original_filename) {
-        const localCandidates = [
-          path.resolve(process.cwd(), 'public/assets/diagrams/pcb', asset.original_filename),
-          path.resolve(process.cwd(), 'public/assets/diagrams', asset.original_filename),
-        ];
-        for (const loc of localCandidates) {
-          if (fs.existsSync(loc)) {
-            buf = fs.readFileSync(loc);
-            break;
+      if (!cachedBin && assetRow) {
+        let buf: Buffer | null = null;
+        // 1. Check local bundled diagram files first (<1ms disk read, avoids remote Storage round-trip)
+        if (assetRow.original_filename) {
+          const safeBase = path.basename(String(assetRow.original_filename));
+          const localCandidates = [
+            path.resolve(process.cwd(), 'public/assets/diagrams/pcb', safeBase),
+            path.resolve(process.cwd(), 'public/assets/diagrams', safeBase),
+          ];
+          for (const loc of localCandidates) {
+            if (fs.existsSync(loc)) {
+              try {
+                buf = fs.readFileSync(loc);
+                break;
+              } catch {
+                // fallback to DB/Storage
+              }
+            }
           }
         }
+        // 2. Check Postgres bytea blob table (single fast indexed PK lookup)
+        if (!buf) {
+          const blobRes = await pool.query(
+            `SELECT content_bytea FROM public.question_asset_blobs WHERE asset_id = $1`,
+            [assetRow.id]
+          );
+          if (blobRes.rows[0]?.content_bytea) {
+            buf = Buffer.from(blobRes.rows[0].content_bytea);
+          }
+        }
+        // 3. Fallback to Supabase Storage only when not bundled locally or in DB blobs
+        if (!buf && assetRow.storage_bucket && assetRow.storage_path) {
+          buf = await downloadFromSupabaseStorage(assetRow.storage_bucket, assetRow.storage_path);
+        }
+        if (!buf) {
+          res.status(404).json({ error: 'Diagram image binary is unavailable.' });
+          return;
+        }
+
+        const etag = `"${crypto.createHash('sha1').update(buf).digest('hex').slice(0, 20)}"`;
+        cachedBin = {
+          assetId: String(assetRow.id),
+          questionId: String(assetRow.question_id),
+          mimeType: assetRow.mime_type || 'image/png',
+          etag,
+          buf,
+          size: buf.length,
+        };
+        setCachedDiagramBinary(cachedBin);
       }
-      if (!buf) {
+
+      if (!cachedBin) {
         res.status(404).json({ error: 'Diagram image binary is unavailable.' });
         return;
       }
 
-      res.setHeader('Content-Type', asset.mime_type || 'image/png');
-      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Content-Type', cachedBin.mimeType);
+      res.setHeader('ETag', cachedBin.etag);
+      res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.send(buf);
+
+      if (req.headers['if-none-match'] === cachedBin.etag) {
+        res.status(304).end();
+        return;
+      }
+      res.send(cachedBin.buf);
     })
   );
 
@@ -483,6 +601,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
         res.status(404).json({ error: 'Diagram asset not found.' });
         return;
       }
+      evictCachedDiagramBinary(String(upd.rows[0].id));
       res.json({ asset: { ...upd.rows[0], url: `/api/question-bank/assets/${upd.rows[0].id}` } });
     })
   );
@@ -507,6 +626,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       if (removed.storage_bucket && removed.storage_path) {
         await deleteFromSupabaseStorage(removed.storage_bucket, removed.storage_path);
       }
+      evictCachedDiagramBinary(String(removed.id));
       const diagramCount = await syncQuestionDiagramCounts(pool, removed.question_id);
       await safeAudit(deps, pool, req, 'question_asset_deleted', 'question_assets', removed.id, {
         question_id: removed.question_id,

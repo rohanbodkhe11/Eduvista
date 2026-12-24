@@ -24,7 +24,7 @@ import {
 import { apiRequest } from '../../services/api';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { formatDuration } from '../../utils/format';
-import { SecureAssetImage } from '../exams-tests/SecureAssetImage';
+import { SecureAssetImage, prefetchSecureAssets } from '../exams-tests/SecureAssetImage';
 
 interface PracticePolicy {
   is_timed: boolean;
@@ -598,6 +598,27 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
     if (reviewFilter === 'all') return reviewItems;
     return reviewItems.filter((item) => item.status === reviewFilter);
   }, [reviewFilter, reviewItems]);
+
+  // Prefetch diagrams for the active question and upcoming questions in the background
+  useEffect(() => {
+    if (view !== 'quiz' || !active) return;
+    const urls: string[] = [];
+    const start = Math.max(0, qIndex - 1);
+    const end = Math.min(active.questions.length, qIndex + 6);
+    for (let i = start; i < end; i++) {
+      const item = active.questions[i];
+      if (!item) continue;
+      for (const a of item.assets || []) {
+        if (a?.url) urls.push(a.url);
+      }
+      for (const o of item.options || []) {
+        for (const oa of o.assets || []) {
+          if (oa?.url) urls.push(oa.url);
+        }
+      }
+    }
+    if (urls.length > 0) prefetchSecureAssets(urls, 3);
+  }, [view, active, qIndex]);
 
   // -------------------------------------------------------------------------
   // ACTIVE QUIZ PLAYER VIEW

@@ -8,6 +8,7 @@ import { requirePool } from './server/db-service.js';
 import { ensureStandardCourses } from './server/courses-seed.js';
 import { ensureMhtCet2026PcmBankImported } from './server/mhtcet-pcm-2026-importer.js';
 import { ensureMhtCet2026PcbBankImported } from './server/mhtcet-pcb-2026-importer.js';
+import { ensurePerformanceIndexes } from './server/perf-indexes.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const app = express();
@@ -44,15 +45,26 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      '/assets',
+      express.static(path.join(distPath, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(express.static(distPath, { maxAge: '1h', index: false }));
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'API route not found.' });
         return;
       }
       const indexFile = path.join(distPath, 'index.html');
-      if (fs.existsSync(indexFile)) res.sendFile(indexFile);
-      else res.status(404).send('Build output not found');
+      if (fs.existsSync(indexFile)) {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found');
+      }
     });
   }
 
@@ -60,6 +72,7 @@ async function startServer() {
     console.log(`EduVista – Coaching ERP + LMS running on http://localhost:${PORT} (pg_configured: ${isPgConfigured()})`);
     if (isPgConfigured()) {
       const pool = requirePool();
+      void ensurePerformanceIndexes(pool);
       void ensureMhtCet2026PcmBankImported(pool).catch((err) => {
         console.warn('[EduVista PCM Bank] Startup auto-import skipped:', err instanceof Error ? err.message : err);
       });

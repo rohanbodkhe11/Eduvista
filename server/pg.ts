@@ -103,11 +103,13 @@ export function getPgPool(): pg.Pool | null {
   const pool = new Pool({
     connectionString: connString,
     ssl: sslConfig,
-    max: isServerless ? 3 : 10,
-    min: 0,
-    idleTimeoutMillis: isServerless ? 10000 : 30000,
+    max: isServerless ? 3 : 12,
+    min: isServerless ? 0 : 2,
+    idleTimeoutMillis: isServerless ? 10000 : 60000,
     connectionTimeoutMillis: 10000,
-    allowExitOnIdle: true,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
+    allowExitOnIdle: isServerless,
     statement_timeout: 15000,
   });
 

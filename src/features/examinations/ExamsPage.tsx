@@ -35,7 +35,7 @@ import { apiRequest } from '../../services/api';
 import { formatDuration } from '../../utils/format';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { EduVistaDocumentFooter, EduVistaDocumentHeader } from '../../components/brand/EduVistaBrand';
-import { SecureAssetImage } from '../exams-tests/SecureAssetImage';
+import { SecureAssetImage, prefetchSecureAssets } from '../exams-tests/SecureAssetImage';
 import { ExamSecuritySettingsSection } from '../exams-tests/ExamSecuritySettingsSection';
 import { StrictExamInstructions, type PrecheckExamData } from '../exams-tests/StrictExamInstructions';
 
@@ -949,6 +949,27 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
       : 'Candidate';
     return `${who} • ${attempt.quiz.title}`;
   }, [attempt]);
+
+  // Prefetch diagrams for the current question and upcoming questions in the background
+  useEffect(() => {
+    if (!attempt) return;
+    const urls: string[] = [];
+    const start = Math.max(0, currentIdx - 1);
+    const end = Math.min(attempt.questions.length, currentIdx + 6);
+    for (let i = start; i < end; i++) {
+      const item = attempt.questions[i];
+      if (!item) continue;
+      for (const a of item.assets || []) {
+        if (a?.url) urls.push(a.url);
+      }
+      for (const o of item.options || []) {
+        for (const oa of o.assets || []) {
+          if (oa?.url) urls.push(oa.url);
+        }
+      }
+    }
+    if (urls.length > 0) prefetchSecureAssets(urls, 3);
+  }, [attempt, currentIdx]);
 
   // -------------------------------------------------------------------------
   // ACTIVE EXAM FULL-SCREEN DISTRACTION-FREE OVERLAY

@@ -28,6 +28,7 @@ export interface UpgradeRoutesDeps {
   isValidUuid: (val: unknown) => val is string;
   asyncHandler: (fn: (req: AuthedRequest, res: Response) => Promise<void>) => (req: AuthedRequest, res: Response, next: (err?: unknown) => void) => void;
   getCurrentAcademicYearId: (pool: Pool) => Promise<string>;
+  invalidateSessionCacheForAccount?: (accountId: string) => void;
 }
 
 function getSupabaseAdminClient() {
@@ -1015,6 +1016,7 @@ export function registerProvisioningRoutes(apiApp: Express, deps: UpgradeRoutesD
           await client.query(`UPDATE public.teachers SET account_status = 'revoked', updated_at = now() WHERE id = $1`, [acc.teacher_id]);
         }
         await client.query('COMMIT');
+        deps.invalidateSessionCacheForAccount?.(String(acc.id));
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
         throw err;

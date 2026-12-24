@@ -7,6 +7,7 @@ import { getQuizSchemaInfo } from './quiz-schema.js';
 import { getQuestionFkColumns, syncQuestionBankChapterLinks } from './chapter-link.js';
 import { ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
 import { ensureMhtCet2026PcbBankImported } from './mhtcet-pcb-2026-importer.js';
+import { getServerCache, setServerCache } from './perf-indexes.js';
 
 export interface ChapterPracticeDeps {
   requirePool: () => Pool;
@@ -405,10 +406,18 @@ export function registerChapterPracticeRoutes(apiApp: Express, deps: ChapterPrac
     requireRole('student'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
-      await ensureExamsTestsSchema(pool);
-      await ensureMhtCet2026PcmBankImported(pool).catch(() => {});
-      await ensureMhtCet2026PcbBankImported(pool).catch(() => {});
-      await syncQuestionBankChapterLinks(pool).catch(() => {});
+      interface BaseCatalogSnapshot {
+        questions: Array<Record<string, any>>;
+        rules: VisibilityRuleRow[];
+      }
+      const SNAPSHOT_CACHE_KEY = 'chapter_practice:base_snapshot_v1';
+      let snapshot = getServerCache<BaseCatalogSnapshot>(SNAPSHOT_CACHE_KEY);
+      if (!snapshot) {
+        await ensureExamsTestsSchema(pool);
+        await ensureMhtCet2026PcmBankImported(pool).catch(() => {});
+        await ensureMhtCet2026PcbBankImported(pool).catch(() => {});
+        await syncQuestionBankChapterLinks(pool).catch(() => {});
+      }
 
       const scope = await resolveStudentScope(pool, req.user!);
       if (!scope) {
@@ -416,41 +425,54 @@ export function registerChapterPracticeRoutes(apiApp: Express, deps: ChapterPrac
         return;
       }
 
-      const fkCols = await getQuestionFkColumns(pool);
-      const courseSelect = fkCols.hasCourseId ? 'q.course_id' : 'NULL::uuid AS course_id';
-      const subjectSelect = fkCols.hasSubjectId ? 'q.subject_id' : 'c.subject_id AS subject_id';
-      const resolvedCourseExpr = fkCols.hasCourseId ? 'COALESCE(q.course_id, s.course_id)' : 's.course_id';
+      const basePromise = snapshot
+        ? Promise.resolve(snapshot)
+        : (async () => {
+            const fkCols = await getQuestionFkColumns(pool);
+            const courseSelect = fkCols.hasCourseId ? 'q.course_id' : 'NULL::uuid AS course_id';
+            const subjectSelect = fkCols.hasSubjectId ? 'q.subject_id' : 'c.subject_id AS subject_id';
+            const resolvedCourseExpr = fkCols.hasCourseId ? 'COALESCE(q.course_id, s.course_id)' : 's.course_id';
+            const [qRes, rRes] = await Promise.all([
+              pool.query(
+                `SELECT q.id,
+                        q.chapter_id,
+                        ${subjectSelect},
+                        ${courseSelect},
+                        q.difficulty,
+                        q.difficulty_label,
+                        q.practice_institute_ids,
+                        q.practice_course_ids,
+                        q.practice_batch_ids,
+                        q.practice_class_standards,
+                        COALESCE(NULLIF(trim(q.exam_name), ''), NULLIF(trim(cr.exam_target), ''), NULLIF(trim(cr.name), ''), 'General') AS exam_name,
+                        c.name AS chapter_name,
+                        c.chapter_number,
+                        s.id AS joined_subject_id,
+                        s.name AS subject_name,
+                        ${resolvedCourseExpr} AS resolved_course_id
+                 FROM public.questions q
+                 INNER JOIN public.chapters c ON c.id = q.chapter_id
+                 INNER JOIN public.subjects s ON s.id = c.subject_id
+                 LEFT JOIN public.courses cr ON cr.id = ${resolvedCourseExpr}
+                 WHERE q.source_bank_question_id IS NULL
+                   AND COALESCE(q.is_archived, false) = false
+                   AND q.approval_status = 'approved'
+                   AND COALESCE(q.practice_published, false) = true
+                   AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])`,
+                [PRACTICE_ALLOWED_TYPES]
+              ),
+              pool.query(`SELECT * FROM public.practice_visibility_rules`),
+            ]);
+            const fresh: BaseCatalogSnapshot = {
+              questions: qRes.rows,
+              rules: rRes.rows as VisibilityRuleRow[],
+            };
+            setServerCache(SNAPSHOT_CACHE_KEY, fresh, 45_000);
+            return fresh;
+          })();
 
-      const [questionsRes, rulesRes, histRes, bestRes] = await Promise.all([
-        pool.query(
-          `SELECT q.id,
-                  q.chapter_id,
-                  ${subjectSelect},
-                  ${courseSelect},
-                  q.difficulty,
-                  q.difficulty_label,
-                  q.practice_institute_ids,
-                  q.practice_course_ids,
-                  q.practice_batch_ids,
-                  q.practice_class_standards,
-                  COALESCE(NULLIF(trim(q.exam_name), ''), NULLIF(trim(cr.exam_target), ''), NULLIF(trim(cr.name), ''), 'General') AS exam_name,
-                  c.name AS chapter_name,
-                  c.chapter_number,
-                  s.id AS joined_subject_id,
-                  s.name AS subject_name,
-                  ${resolvedCourseExpr} AS resolved_course_id
-           FROM public.questions q
-           INNER JOIN public.chapters c ON c.id = q.chapter_id
-           INNER JOIN public.subjects s ON s.id = c.subject_id
-           LEFT JOIN public.courses cr ON cr.id = ${resolvedCourseExpr}
-           WHERE q.source_bank_question_id IS NULL
-             AND COALESCE(q.is_archived, false) = false
-             AND q.approval_status = 'approved'
-             AND COALESCE(q.practice_published, false) = true
-             AND COALESCE(NULLIF(trim(q.question_type::text), ''), 'single_mcq') = ANY($1::text[])`,
-          [PRACTICE_ALLOWED_TYPES]
-        ),
-        pool.query(`SELECT * FROM public.practice_visibility_rules`),
+      const [baseSnapshot, histRes, bestRes] = await Promise.all([
+        basePromise,
         pool.query(
           `SELECT question_id
            FROM public.student_practice_question_history
@@ -471,7 +493,8 @@ export function registerChapterPracticeRoutes(apiApp: Express, deps: ChapterPrac
         ),
       ]);
 
-      const rules = rulesRes.rows as VisibilityRuleRow[];
+      const questionsRes = { rows: baseSnapshot.questions };
+      const rules = baseSnapshot.rules;
       const attemptedSet = new Set(histRes.rows.map((r) => String(r.question_id)));
 
       const bestByChapterId = new Map<string, { attempts_count: number; best_score_pct: number }>();

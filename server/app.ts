@@ -1,5 +1,6 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import multer from 'multer';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
@@ -148,6 +149,43 @@ apiApp.use((_req, res, next) => {
   next();
 });
 
+// Lightweight built-in gzip compression for JSON/text payloads >= 1 KB (zero extra dependencies)
+apiApp.use((req, res, next) => {
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (!acceptEnc.includes('gzip') || req.method === 'HEAD') {
+    next();
+    return;
+  }
+  const origJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    try {
+      const jsonStr = JSON.stringify(body);
+      if (!jsonStr || jsonStr.length < 1024 || res.headersSent || res.getHeader('Content-Encoding')) {
+        return origJson(body);
+      }
+      const rawBuf = Buffer.from(jsonStr, 'utf8');
+      zlib.gzip(rawBuf, { level: zlib.constants.Z_BEST_SPEED }, (err, compressed) => {
+        if (err || res.headersSent) {
+          if (!res.headersSent) {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.send(rawBuf);
+          }
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(compressed.length));
+        res.end(compressed);
+      });
+      return res;
+    } catch {
+      return origJson(body);
+    }
+  }) as Response['json'];
+  next();
+});
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 15 * 1024 * 1024 },
@@ -180,6 +218,63 @@ function asyncHandler(fn: (req: AuthedRequest, res: Response, next: NextFunction
 const SESSION_COOKIE_NAME = 'eduvista_session';
 const SESSION_TTL_MS = 180 * 24 * 60 * 60 * 1000; // 180 days sliding until explicit logout
 const SESSION_RENEW_THRESHOLD_MS = 90 * 24 * 60 * 60 * 1000;
+const SESSION_CACHE_TTL_MS = 30_000; // 30s short-lived auth cache keyed by SHA-256 token hash
+const MAX_SESSION_CACHE_ENTRIES = 1000;
+
+interface CachedSessionEntry {
+  user: AuthUser;
+  accountId: string;
+  sessionExpiresMs: number;
+  cacheExpiresMs: number;
+}
+
+const sessionAuthCache = new Map<string, CachedSessionEntry>();
+
+export function invalidateSessionCache(tokenHash?: string): void {
+  if (!tokenHash) {
+    sessionAuthCache.clear();
+    return;
+  }
+  sessionAuthCache.delete(tokenHash);
+}
+
+export function invalidateSessionCacheForAccount(accountId: string): void {
+  if (!accountId) return;
+  for (const [key, entry] of sessionAuthCache.entries()) {
+    if (entry.accountId === accountId) {
+      sessionAuthCache.delete(key);
+    }
+  }
+}
+
+export function invalidateSessionCacheForAccounts(accountIds: string[]): void {
+  if (!accountIds || accountIds.length === 0) return;
+  const set = new Set(accountIds.map(String));
+  for (const [key, entry] of sessionAuthCache.entries()) {
+    if (set.has(entry.accountId)) {
+      sessionAuthCache.delete(key);
+    }
+  }
+}
+
+function getCachedSession(tokenHash: string): CachedSessionEntry | null {
+  const entry = sessionAuthCache.get(tokenHash);
+  if (!entry) return null;
+  const now = Date.now();
+  if (now > entry.cacheExpiresMs || now > entry.sessionExpiresMs) {
+    sessionAuthCache.delete(tokenHash);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedSession(tokenHash: string, entry: CachedSessionEntry): void {
+  if (sessionAuthCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+    const oldestKey = sessionAuthCache.keys().next().value;
+    if (oldestKey) sessionAuthCache.delete(oldestKey);
+  }
+  sessionAuthCache.set(tokenHash, entry);
+}
 
 function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;
@@ -295,8 +390,16 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       upgradeSchemaChecked = true;
     }
 
-    // 1. Check custom hashed PostgreSQL session token
+    // 1. Check custom hashed PostgreSQL session token (fast short-lived in-memory cache first)
     const tHash = hashToken(token);
+    const cachedSess = getCachedSession(tHash);
+    if (cachedSess) {
+      req.user = cachedSess.user;
+      req.tokenHash = tHash;
+      next();
+      return;
+    }
+
     const sessRes = await pool.query(
       `SELECT a.id, a.email, a.full_name, a.phone, a.role, a.status,
               coalesce(a.account_status, a.status::text) AS account_status,
@@ -310,26 +413,31 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     if (row) {
       const expiresMs = new Date(row.expires_at).getTime();
       if (expiresMs < Date.now()) {
+        invalidateSessionCache(tHash);
         await pool.query('DELETE FROM app_sessions WHERE token_hash = $1', [tHash]);
         if (viaCookie) clearSessionCookie(req, res);
         res.status(401).json({ error: 'Session expired. Please sign in again.' });
         return;
       }
       if (row.account_status === 'revoked') {
+        invalidateSessionCacheForAccount(String(row.id));
         await pool.query('DELETE FROM app_sessions WHERE account_id = $1', [row.id]).catch(() => {});
         if (viaCookie) clearSessionCookie(req, res);
         res.status(403).json({ error: 'Your account has been revoked by an administrator. Contact your institute office.' });
         return;
       }
       if (row.status !== 'active') {
+        invalidateSessionCacheForAccount(String(row.id));
         if (viaCookie) clearSessionCookie(req, res);
         res.status(403).json({ error: 'Account has been deactivated. Contact your administrator.' });
         return;
       }
 
       // Sliding renewal: keep user logged in across refreshes until explicit logout
+      let effectiveExpiresMs = expiresMs;
       if (expiresMs - Date.now() < SESSION_RENEW_THRESHOLD_MS) {
         const nextExpiry = new Date(Date.now() + SESSION_TTL_MS);
+        effectiveExpiresMs = nextExpiry.getTime();
         pool
           .query('UPDATE app_sessions SET expires_at = $1 WHERE token_hash = $2', [nextExpiry, tHash])
           .catch(() => {});
@@ -338,7 +446,7 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
         }
       }
 
-      req.user = {
+      const authUser: AuthUser = {
         id: row.id,
         email: row.email,
         full_name: row.full_name,
@@ -350,6 +458,13 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
         student_id: row.student_id ?? null,
         last_login_at: row.last_login_at ? new Date(row.last_login_at).toISOString() : undefined,
       };
+      setCachedSession(tHash, {
+        user: authUser,
+        accountId: String(row.id),
+        sessionExpiresMs: effectiveExpiresMs,
+        cacheExpiresMs: Date.now() + SESSION_CACHE_TTL_MS,
+      });
+      req.user = authUser;
       req.tokenHash = tHash;
       next();
       return;
@@ -516,7 +631,7 @@ apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
   }
   const hit = publicSiteCache.get(slug);
   if (hit && Date.now() < hit.expiresAt) {
-    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
     res.json(hit.data);
     return;
   }
@@ -593,8 +708,8 @@ apiApp.get('/api/public/site/:slug', asyncHandler(async (req, res) => {
     faculty: facultyRes.rows,
     syllabus_pdfs: syllabusPdfsRes.rows,
   };
-  publicSiteCache.set(slug, { data: payload, expiresAt: Date.now() + 60_000 });
-  res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+  publicSiteCache.set(slug, { data: payload, expiresAt: Date.now() + 300_000 });
+  res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
   res.json(payload);
 }));
 
@@ -822,6 +937,7 @@ apiApp.post('/api/auth/logout', asyncHandler(async (req, res) => {
   const rawToken = bearer || cookieToken;
   if (rawToken && pool) {
     const tHash = hashToken(rawToken);
+    invalidateSessionCache(tHash);
     const delRes = await pool.query('DELETE FROM app_sessions WHERE token_hash = $1 RETURNING account_id', [tHash]).catch(() => ({ rows: [] }));
     const accId = delRes.rows[0]?.account_id;
     if (accId) {
@@ -1100,6 +1216,7 @@ apiApp.post('/api/institutes', requireAuth, requireRole('superadmin', 'owner'), 
   await pool.query('INSERT INTO institute_settings (institute_id) VALUES ($1) ON CONFLICT DO NOTHING', [inst.id]);
   if (req.user) {
     await pool.query(`UPDATE app_accounts SET institute_ids = array_append(institute_ids, $1::uuid) WHERE id = $2 AND NOT ($1::uuid = ANY(institute_ids))`, [inst.id, req.user.id]);
+    invalidateSessionCacheForAccount(req.user.id);
   }
   clearPublicSiteCache();
   await logAuditPg(pool, req.user, 'INSTITUTE_CREATED', 'institutes', inst.id, inst.id, { name: inst.name });
@@ -1440,6 +1557,7 @@ registerProvisioningRoutes(apiApp, {
   isValidUuid,
   asyncHandler,
   getCurrentAcademicYearId,
+  invalidateSessionCacheForAccount,
 });
 
 registerFeeUpgradeRoutes(apiApp, {
@@ -1782,6 +1900,7 @@ apiApp.delete('/api/students/:id', requireAuth, requireRole('superadmin', 'owner
     const accRows = await client.query(`SELECT id FROM app_accounts WHERE student_id = $1`, [req.params.id]);
     const accIds = accRows.rows.map((r) => r.id);
     if (accIds.length > 0) {
+      invalidateSessionCacheForAccounts(accIds.map(String));
       await client.query(`DELETE FROM app_sessions WHERE account_id = ANY($1::uuid[])`, [accIds]);
       await client.query(`DELETE FROM account_activation_tokens WHERE account_id = ANY($1::uuid[])`, [accIds]);
       await client.query(`DELETE FROM app_accounts WHERE id = ANY($1::uuid[])`, [accIds]);
@@ -1969,6 +2088,7 @@ apiApp.delete('/api/teachers/:id', requireAuth, requireRole('superadmin', 'owner
     const accRows = await client.query(`SELECT id FROM app_accounts WHERE teacher_id = $1`, [req.params.id]);
     const accIds = accRows.rows.map((r) => r.id);
     if (accIds.length > 0) {
+      invalidateSessionCacheForAccounts(accIds.map(String));
       await client.query(`DELETE FROM app_sessions WHERE account_id = ANY($1::uuid[])`, [accIds]);
       await client.query(`DELETE FROM account_activation_tokens WHERE account_id = ANY($1::uuid[])`, [accIds]);
       await client.query(`DELETE FROM app_accounts WHERE id = ANY($1::uuid[])`, [accIds]);

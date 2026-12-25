@@ -65,6 +65,11 @@ import {
   type PublicSyllabusPdfItem,
 } from './CourseSyllabusPanel';
 import { formatINR } from '../../utils/format';
+import { DownloadEduVistaApp } from './DownloadEduVistaApp';
+import {
+  PUBLIC_CONTACT,
+  PUBLIC_EDUVISTA_ICON_PATH,
+} from './publicAppInfo';
 
 interface PublicSiteData {
   institute: {
@@ -368,8 +373,9 @@ export function InstituteWebsite({
 
   const instName = siteData?.institute.name || config.displayName;
   const instLocation = siteData?.institute.location || config.defaultLocation;
-  const instPhone = siteData?.institute.contact_phone || '';
-  const instEmail = siteData?.institute.email || '';
+  const instPhone1 = PUBLIC_CONTACT.phone1;
+  const instPhone2 = PUBLIC_CONTACT.phone2;
+  const instEmail = PUBLIC_CONTACT.email;
   const instAddress = siteData?.institute.address || `${instLocation}, Maharashtra`;
   const academicYear = siteData?.institute.academic_year || '2026-27';
   const courses = siteData?.courses || [];
@@ -380,11 +386,11 @@ export function InstituteWebsite({
   const faculty = siteData?.faculty || [];
   const modalCourse = modalCourseId ? courses.find((c) => c.id === modalCourseId) || null : null;
 
-  const phoneHref = instPhone ? `tel:${instPhone.replace(/\s+/g, '')}` : '';
-  const waDigits = instPhone ? normalizeWhatsAppDigits(instPhone) : '';
-  const waHref = waDigits
-    ? `https://wa.me/${waDigits}?text=${encodeURIComponent(`Hello ${instName}, I would like information about admissions for ${academicYear}.`)}`
-    : '';
+  const phone1Href = PUBLIC_CONTACT.phone1Href;
+  const phone2Href = PUBLIC_CONTACT.phone2Href;
+  const emailHref = PUBLIC_CONTACT.emailHref;
+  const wa1Href = PUBLIC_CONTACT.whatsapp1Href;
+  const wa2Href = PUBLIC_CONTACT.whatsapp2Href;
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -500,24 +506,27 @@ export function InstituteWebsite({
                 style={{ clipPath: 'polygon(100% 0, 100% 100%, 0 0)' }}
               />
               <div className="flex flex-wrap items-center gap-x-3 sm:gap-x-4 gap-y-1 min-w-0">
-                {phoneHref && (
-                  <a
-                    href={phoneHref}
-                    className="inline-flex items-center gap-1.5 font-medium text-white/95 hover:text-[#F5B942] transition whitespace-nowrap tabular-nums"
-                  >
-                    <Phone className="h-3 w-3 shrink-0 text-[#93C5FD]" />
-                    <span>{instPhone}</span>
-                  </a>
-                )}
-                {instEmail && (
-                  <a
-                    href={`mailto:${instEmail}`}
-                    className="hidden sm:inline-flex items-center gap-1.5 font-medium text-white/95 hover:text-[#F5B942] transition truncate max-w-[200px] md:max-w-none"
-                  >
-                    <Mail className="h-3 w-3 shrink-0 text-[#93C5FD]" />
-                    <span>{instEmail}</span>
-                  </a>
-                )}
+                <a
+                  href={phone1Href}
+                  className="inline-flex items-center gap-1.5 font-medium text-white/95 hover:text-[#F5B942] transition whitespace-nowrap tabular-nums"
+                >
+                  <Phone className="h-3 w-3 shrink-0 text-[#93C5FD]" />
+                  <span>{instPhone1}</span>
+                </a>
+                <a
+                  href={phone2Href}
+                  className="inline-flex items-center gap-1.5 font-medium text-white/95 hover:text-[#F5B942] transition whitespace-nowrap tabular-nums"
+                >
+                  <Phone className="h-3 w-3 shrink-0 text-[#93C5FD]" />
+                  <span>{instPhone2}</span>
+                </a>
+                <a
+                  href={emailHref}
+                  className="hidden sm:inline-flex items-center gap-1.5 font-medium text-white/95 hover:text-[#F5B942] transition truncate max-w-[230px] md:max-w-none"
+                >
+                  <Mail className="h-3 w-3 shrink-0 text-[#93C5FD]" />
+                  <span>{instEmail}</span>
+                </a>
               </div>
 
               <div className="flex items-center gap-2 sm:gap-3 shrink-0">
@@ -790,46 +799,51 @@ export function InstituteWebsite({
                   <span>Student / Staff ERP Login</span>
                 </button>
                 <div className="grid grid-cols-2 gap-2.5">
-                  {phoneHref ? (
-                    <a href={phoneHref} className="clay-btn clay-btn-royal w-full text-xs">
-                      <Phone className="h-4 w-4" />
-                      <span>Call Campus</span>
-                    </a>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => navigatePage('contact')}
-                      className="clay-btn clay-btn-royal w-full text-xs"
-                    >
-                      <Phone className="h-4 w-4" />
-                      <span>Contact Office</span>
-                    </button>
-                  )}
-                  {waHref ? (
-                    <a
-                      href={waHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="clay-btn w-full text-xs text-white"
-                      style={{
-                        background: 'linear-gradient(145deg, #22C55E, #15803D)',
-                        boxShadow:
-                          '5px 7px 14px rgba(21, 128, 61, 0.28), inset 0 2px 3px rgba(255, 255, 255, 0.3)',
-                      }}
-                    >
-                      <MessageCircle className="h-4 w-4" />
-                      <span>WhatsApp</span>
-                    </a>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => navigatePage('admissions')}
-                      className="clay-btn clay-btn-light w-full text-xs"
-                    >
-                      <span>Enquire Now</span>
-                    </button>
-                  )}
+                  <a href={phone1Href} className="clay-btn clay-btn-royal w-full text-xs">
+                    <Phone className="h-4 w-4" />
+                    <span>{instPhone1}</span>
+                  </a>
+                  <a
+                    href={wa1Href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="clay-btn w-full text-xs text-white"
+                    style={{
+                      background: 'linear-gradient(145deg, #22C55E, #15803D)',
+                      boxShadow:
+                        '5px 7px 14px rgba(21, 128, 61, 0.28), inset 0 2px 3px rgba(255, 255, 255, 0.3)',
+                    }}
+                  >
+                    <MessageCircle className="h-4 w-4" />
+                    <span>WhatsApp</span>
+                  </a>
+                  <a href={phone2Href} className="clay-btn clay-btn-royal w-full text-xs">
+                    <Phone className="h-4 w-4" />
+                    <span>{instPhone2}</span>
+                  </a>
+                  <a
+                    href={wa2Href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="clay-btn w-full text-xs text-white"
+                    style={{
+                      background: 'linear-gradient(145deg, #22C55E, #15803D)',
+                      boxShadow:
+                        '5px 7px 14px rgba(21, 128, 61, 0.28), inset 0 2px 3px rgba(255, 255, 255, 0.3)',
+                    }}
+                  >
+                    <MessageCircle className="h-4 w-4" />
+                    <span>WhatsApp</span>
+                  </a>
                 </div>
+                <a
+                  href={emailHref}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-[#102A6B] hover:bg-slate-50 break-all"
+                >
+                  <Mail className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" />
+                  <span>{instEmail}</span>
+                </a>
+                <DownloadEduVistaApp variant="compact" accentColor={config.activeTabBg} />
               </div>
 
               {/* Quick Campus Switcher */}
@@ -887,13 +901,16 @@ export function InstituteWebsite({
             })}
           </div>
 
-          <button
-            type="button"
-            onClick={() => navigatePage('admissions')}
-            className="rounded-full border border-white/40 bg-white/10 hover:bg-[#E08A1E] hover:border-[#E08A1E] text-white text-xs sm:text-sm font-semibold px-6 py-2 transition whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#F5B942]"
-          >
-            Apply Now
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <DownloadEduVistaApp variant="nav" />
+            <button
+              type="button"
+              onClick={() => navigatePage('admissions')}
+              className="rounded-full border border-white/40 bg-white/10 hover:bg-[#E08A1E] hover:border-[#E08A1E] text-white text-xs sm:text-sm font-semibold px-5 py-2 transition whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#F5B942]"
+            >
+              Apply Now
+            </button>
+          </div>
         </div>
       </nav>
 
@@ -951,7 +968,7 @@ export function InstituteWebsite({
               {/* Left-Aligned Hero Content (Exact Order from Reference Screenshot) */}
               <div className="relative z-10 max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 min-h-[450px] sm:min-h-[510px] lg:min-h-[560px] py-14 sm:py-16 lg:py-20 flex flex-col justify-center">
                 <div className="max-w-3xl">
-                  {/* 1. Two Crisp White Pill-Shaped CTA Buttons */}
+                  {/* 1. Prominent Hero CTAs + Download EduVista App Button */}
                   <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
@@ -969,6 +986,7 @@ export function InstituteWebsite({
                       <span>Courses &amp; Syllabus</span>
                       <ArrowRight className="h-4 w-4 shrink-0" />
                     </button>
+                    <DownloadEduVistaApp variant="hero" />
                   </div>
 
                   {/* 2. Large Bold Uppercase Institute Name */}
@@ -1322,6 +1340,11 @@ export function InstituteWebsite({
               </div>
             </section>
 
+            {/* Download EduVista Android App Banner & Installation Instructions */}
+            <section className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8">
+              <DownloadEduVistaApp variant="banner" accentColor={config.activeTabBg} />
+            </section>
+
             {/* Home Admission Enquiry Form */}
             <section className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8">
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
@@ -1341,22 +1364,42 @@ export function InstituteWebsite({
                       <MapPin className="h-4 w-4 shrink-0 mt-1 text-[#2563EB]" />
                       <span>{instAddress}</span>
                     </div>
-                    {phoneHref && (
-                      <div className="flex items-center gap-2.5">
-                        <Phone className="h-4 w-4 shrink-0 text-[#2563EB]" />
-                        <a href={phoneHref} className="font-semibold hover:text-[#2563EB] tabular-nums">
-                          {instPhone}
-                        </a>
-                      </div>
-                    )}
-                    {instEmail && (
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <Mail className="h-4 w-4 shrink-0 text-[#2563EB]" />
-                        <a href={`mailto:${instEmail}`} className="font-medium hover:text-[#2563EB] break-all">
-                          {instEmail}
-                        </a>
-                      </div>
-                    )}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                      <Phone className="h-4 w-4 shrink-0 text-[#2563EB]" />
+                      <a href={phone1Href} className="font-semibold hover:text-[#2563EB] tabular-nums">
+                        {instPhone1}
+                      </a>
+                      <a
+                        href={wa1Href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        WhatsApp
+                      </a>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                      <Phone className="h-4 w-4 shrink-0 text-[#2563EB]" />
+                      <a href={phone2Href} className="font-semibold hover:text-[#2563EB] tabular-nums">
+                        {instPhone2}
+                      </a>
+                      <a
+                        href={wa2Href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        WhatsApp
+                      </a>
+                    </div>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Mail className="h-4 w-4 shrink-0 text-[#2563EB]" />
+                      <a href={emailHref} className="font-medium hover:text-[#2563EB] break-all">
+                        {instEmail}
+                      </a>
+                    </div>
                   </div>
                 </div>
                 <div className="lg:col-span-7 clay-surface p-6 sm:p-8 min-w-0">
@@ -1746,49 +1789,59 @@ export function InstituteWebsite({
                       <div className="text-sm font-semibold text-[#101B3D] mt-0.5 leading-relaxed">{instAddress}</div>
                     </div>
                   </div>
-                  {phoneHref && (
-                    <div className="flex items-start gap-3.5">
-                      <div className="clay-icon-well h-11 w-11 bg-[#EDF2FA] text-[#2563EB] shrink-0">
-                        <Phone className="h-5 w-5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#465572]">Phone & WhatsApp</div>
-                        <div className="flex flex-wrap items-center gap-3 mt-1">
-                          <a href={phoneHref} className="text-sm font-bold text-[#101B3D] hover:text-[#2563EB] tabular-nums">
-                            {instPhone}
-                          </a>
-                          {waHref && (
-                            <a
-                              href={waHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
-                            >
-                              <MessageCircle className="h-3.5 w-3.5" />
-                              Chat on WhatsApp
-                            </a>
-                          )}
-                        </div>
-                      </div>
+                  <div className="flex items-start gap-3.5">
+                    <div className="clay-icon-well h-11 w-11 bg-[#EDF2FA] text-[#2563EB] shrink-0">
+                      <Phone className="h-5 w-5" />
                     </div>
-                  )}
-                  {instEmail && (
-                    <div className="flex items-start gap-3.5">
-                      <div className="clay-icon-well h-11 w-11 bg-[#EDF2FA] text-[#2563EB] shrink-0">
-                        <Mail className="h-5 w-5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#465572]">Email</div>
+                    <div className="min-w-0 space-y-2">
+                      <div className="text-xs font-semibold text-[#465572]">Phone &amp; WhatsApp</div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <a href={phone1Href} className="text-sm font-bold text-[#101B3D] hover:text-[#2563EB] tabular-nums">
+                          {instPhone1}
+                        </a>
                         <a
-                          href={`mailto:${instEmail}`}
-                          className="text-sm font-semibold text-[#101B3D] mt-0.5 hover:text-[#2563EB] break-all block"
+                          href={wa1Href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
                         >
-                          {instEmail}
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          WhatsApp
+                        </a>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <a href={phone2Href} className="text-sm font-bold text-[#101B3D] hover:text-[#2563EB] tabular-nums">
+                          {instPhone2}
+                        </a>
+                        <a
+                          href={wa2Href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          WhatsApp
                         </a>
                       </div>
                     </div>
-                  )}
+                  </div>
+                  <div className="flex items-start gap-3.5">
+                    <div className="clay-icon-well h-11 w-11 bg-[#EDF2FA] text-[#2563EB] shrink-0">
+                      <Mail className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#465572]">Email</div>
+                      <a
+                        href={emailHref}
+                        className="text-sm font-semibold text-[#101B3D] mt-0.5 hover:text-[#2563EB] break-all block"
+                      >
+                        {instEmail}
+                      </a>
+                    </div>
+                  </div>
                 </div>
+
+                <DownloadEduVistaApp variant="card" accentColor={config.activeTabBg} />
 
                 {/* Direct Student & Teacher Portal Login Card */}
                 <div className="clay-surface-navy p-6 sm:p-7">
@@ -1840,15 +1893,51 @@ export function InstituteWebsite({
           <div className="min-w-0 sm:col-span-2 lg:col-span-1">
             <InstituteLogo config={config} name={instName} location={instLocation} inverted />
             <p className="mt-4 text-xs sm:text-sm text-slate-300 leading-relaxed">{instAddress}</p>
-            {phoneHref && (
+            <div className="mt-2.5 space-y-1.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <a
+                  href={phone1Href}
+                  className="inline-flex items-center gap-1.5 font-semibold text-white hover:text-[#F5B942] tabular-nums"
+                >
+                  <Phone className="h-3.5 w-3.5 shrink-0" />
+                  <span>{instPhone1}</span>
+                </a>
+                <a
+                  href={wa1Href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-emerald-300 hover:text-emerald-200"
+                >
+                  <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span>WhatsApp</span>
+                </a>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <a
+                  href={phone2Href}
+                  className="inline-flex items-center gap-1.5 font-semibold text-white hover:text-[#F5B942] tabular-nums"
+                >
+                  <Phone className="h-3.5 w-3.5 shrink-0" />
+                  <span>{instPhone2}</span>
+                </a>
+                <a
+                  href={wa2Href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-emerald-300 hover:text-emerald-200"
+                >
+                  <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span>WhatsApp</span>
+                </a>
+              </div>
               <a
-                href={phoneHref}
-                className="mt-2 inline-flex items-center gap-1.5 text-xs font-semibold text-white hover:text-[#F5B942] tabular-nums"
+                href={emailHref}
+                className="inline-flex items-center gap-1.5 text-slate-200 hover:text-[#F5B942] break-all"
               >
-                <Phone className="h-3.5 w-3.5 shrink-0" />
-                <span>{instPhone}</span>
+                <Mail className="h-3.5 w-3.5 shrink-0" />
+                <span>{instEmail}</span>
               </a>
-            )}
+            </div>
             <div className="mt-4">
               <button
                 type="button"
@@ -1899,11 +1988,19 @@ export function InstituteWebsite({
             </ul>
           </div>
           <div>
-            <div className="text-xs font-bold text-white mb-3.5">EduVista Platform</div>
-            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+            <div className="flex items-center gap-2.5 mb-3">
+              <img
+                src={PUBLIC_EDUVISTA_ICON_PATH}
+                alt="EduVista logo"
+                className="h-9 w-9 rounded-lg bg-white p-0.5 object-contain shadow-sm shrink-0"
+              />
+              <div className="text-xs font-bold text-white">EduVista Platform</div>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed mb-3">
               Learn <span aria-hidden="true">•</span> Practice <span aria-hidden="true">•</span> Excel. Powered by EduVista – Coaching ERP + LMS.
             </p>
-            <p className="mt-3 text-[11px] text-slate-400 break-all">{config.subdomain}</p>
+            <DownloadEduVistaApp variant="compact" theme="dark" accentColor={config.activeTabBg} />
+            <p className="mt-2.5 text-[11px] text-slate-400 break-all">{config.subdomain}</p>
           </div>
         </div>
         <div className="border-t border-white/10 pt-5 pb-2 px-4 text-center text-[11px] sm:text-xs text-slate-300">
@@ -1952,38 +2049,21 @@ export function InstituteWebsite({
       {/* Uses real DB phone/WhatsApp only; never invents fake numbers.      */}
       {/* ------------------------------------------------------------------ */}
       <div className="no-print fixed bottom-4 right-3 sm:bottom-5 sm:right-5 z-40 flex flex-col gap-2.5 items-center">
-        {waHref ? (
-          <a
-            href={waHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={`Message ${instName} on WhatsApp`}
-            title="Contact / WhatsApp"
-            className="clay-fab text-white"
-            style={{
-              background: 'linear-gradient(145deg, #F09D2A, #D97706)',
-              boxShadow:
-                '0 8px 20px rgba(217, 119, 6, 0.38), inset 0 2px 3px rgba(255, 255, 255, 0.32)',
-            }}
-          >
-            <MessageCircle className="h-5 w-5" />
-          </a>
-        ) : (
-          <button
-            type="button"
-            onClick={() => navigatePage('contact')}
-            aria-label={`Contact ${instName}`}
-            title="Contact Campus"
-            className="clay-fab text-white"
-            style={{
-              background: 'linear-gradient(145deg, #F09D2A, #D97706)',
-              boxShadow:
-                '0 8px 20px rgba(217, 119, 6, 0.38), inset 0 2px 3px rgba(255, 255, 255, 0.32)',
-            }}
-          >
-            <MessageCircle className="h-5 w-5" />
-          </button>
-        )}
+        <a
+          href={wa1Href}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`Message ${instName} on WhatsApp (${instPhone1})`}
+          title={`WhatsApp ${instPhone1}`}
+          className="clay-fab text-white"
+          style={{
+            background: 'linear-gradient(145deg, #F09D2A, #D97706)',
+            boxShadow:
+              '0 8px 20px rgba(217, 119, 6, 0.38), inset 0 2px 3px rgba(255, 255, 255, 0.32)',
+          }}
+        >
+          <MessageCircle className="h-5 w-5" />
+        </a>
         {showScrollTop && (
           <button
             type="button"

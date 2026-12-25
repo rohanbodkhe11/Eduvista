@@ -16,6 +16,7 @@ import {
   Play,
   RotateCcw,
   Send,
+  SlidersHorizontal,
   Target,
   Timer,
   X,
@@ -25,6 +26,7 @@ import { apiRequest } from '../../services/api';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { formatDuration } from '../../utils/format';
 import { SecureAssetImage, prefetchSecureAssets } from '../exams-tests/SecureAssetImage';
+import { StudentQuestionExplorer } from './StudentQuestionExplorer';
 
 interface PracticePolicy {
   is_timed: boolean;
@@ -232,7 +234,7 @@ function isAnswered(entry?: AnswerEntry): boolean {
 }
 
 export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePageProps) {
-  const [tab, setTab] = useState<'catalog' | 'history'>('catalog');
+  const [tab, setTab] = useState<'catalog' | 'explorer' | 'history'>('catalog');
   const [view, setView] = useState<'browse' | 'quiz' | 'result'>('browse');
 
   // Catalog state
@@ -1210,6 +1212,17 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
           </button>
           <button
             type="button"
+            onClick={() => setTab('explorer')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              tab === 'explorer'
+                ? 'bg-gradient-to-r from-[#2563EB] to-[#7C3AED] text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" /> Browse All Questions
+          </button>
+          <button
+            type="button"
             onClick={() => setTab('history')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
               tab === 'history'
@@ -1221,6 +1234,8 @@ export function ChapterwisePracticePage({ onNotify }: ChapterwisePracticePagePro
           </button>
         </div>
       </div>
+
+      {tab === 'explorer' && <StudentQuestionExplorer onNotify={onNotify} />}
 
       {tab === 'catalog' && (
         <>

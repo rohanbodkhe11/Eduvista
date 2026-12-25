@@ -104,6 +104,10 @@ interface ReviewItem {
   assets?: SafeAsset[];
   options?: Array<{ id: string; label: string; text: string; assets?: SafeAsset[] }>;
   explanation?: string;
+  detailed_solution?: string;
+  formula_used?: string;
+  concept_tested?: string;
+  diagram_explanation?: string;
 }
 
 interface WarningNotice {
@@ -1613,12 +1617,32 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
                         )}
                       </div>
 
-                      {item.explanation && (
-                        <div className="rounded-lg border border-blue-200 dark:border-blue-900/50 bg-blue-50/70 dark:bg-blue-950/30 p-3 text-slate-700 dark:text-slate-200 leading-relaxed">
-                          <div className="text-[11px] font-bold text-[#2563EB] dark:text-blue-400 mb-0.5">
-                            Explanation / Solution
+                      {(item.explanation || item.detailed_solution) && (
+                        <div className="rounded-lg border border-blue-200 dark:border-blue-900/50 bg-blue-50/70 dark:bg-blue-950/30 p-3 text-slate-700 dark:text-slate-200 leading-relaxed space-y-1.5">
+                          <div className="text-[11px] font-bold text-[#2563EB] dark:text-blue-400">
+                            Explanation / Complete Solution
                           </div>
-                          {item.explanation}
+                          {item.explanation && <p className="whitespace-pre-wrap">{item.explanation}</p>}
+                          {item.formula_used && (
+                            <p className="text-[11px] text-blue-800 dark:text-blue-200">
+                              <strong>Formula:</strong> {item.formula_used}
+                            </p>
+                          )}
+                          {item.detailed_solution && item.detailed_solution !== item.explanation && (
+                            <p className="pt-1 border-t border-blue-200/70 dark:border-blue-800/50 whitespace-pre-wrap">
+                              <strong>Step-by-Step Solution:</strong> {item.detailed_solution}
+                            </p>
+                          )}
+                          {item.concept_tested && (
+                            <p className="text-[11px] text-slate-500">
+                              <strong>Concept Tested:</strong> {item.concept_tested}
+                            </p>
+                          )}
+                          {item.diagram_explanation && (
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                              <strong>Diagram Explanation:</strong> {item.diagram_explanation}
+                            </p>
+                          )}
                         </div>
                       )}
                     </div>

@@ -6,6 +6,7 @@ import { extractText, getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
 import { ensureQuestionBankImportSchema, ensureQuizEngineSchema, getQuizSchemaInfo, type QuestionSchemaInfo } from './quiz-schema.js';
 import { ensureExamsTestsSchema } from './exams-schema.js';
+import { ensureAiAuditSchema } from './ai-audit-schema.js';
 import { extractSecurityPolicy, isStudentEligibleForQuiz, logExamActivityServer } from './exam-security-routes.js';
 import {
   computeQuestionFingerprint,
@@ -2656,7 +2657,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
         return;
       }
       const pool = requirePool();
-      await ensureExamsTestsSchema(pool);
+      await ensureAiAuditSchema(pool);
       const qCols = await getQuizSchemaInfo(pool);
 
       const client = await pool.connect();
@@ -2712,8 +2713,8 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
           `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type,
                   COALESCE(eq.marks_override, q.marks) AS marks,
                   eq.negative_marks_override,
-                  q.explanation, q.correct_answer_text,
-                  q.topic, q.chapter_name,
+                  q.explanation, q.detailed_solution, q.formula_used, q.concept_tested, q.diagram_explanation,
+                  q.correct_answer_text, q.topic, q.chapter_name,
                   qa.selected_option_ids, qa.text_answer
            FROM public.exam_questions eq
            JOIN public.questions q ON q.id = eq.question_id
@@ -2728,8 +2729,8 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
             : await client.query(
                 `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type, q.marks,
                         NULL::numeric AS negative_marks_override,
-                        q.explanation, q.correct_answer_text,
-                        q.topic, q.chapter_name,
+                        q.explanation, q.detailed_solution, q.formula_used, q.concept_tested, q.diagram_explanation,
+                        q.correct_answer_text, q.topic, q.chapter_name,
                         qa.selected_option_ids, qa.text_answer
                  FROM questions q
                  LEFT JOIN quiz_answers qa ON qa.attempt_id = $1 AND qa.question_id = q.id
@@ -2896,6 +2897,10 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
             options: optsByQ.get(String(q.id)) || [],
             assets: assetsByQ.get(String(q.id)) || [],
             explanation: String(q.explanation || ''),
+            detailed_solution: String(q.detailed_solution || ''),
+            formula_used: String(q.formula_used || ''),
+            concept_tested: String(q.concept_tested || ''),
+            diagram_explanation: String(q.diagram_explanation || ''),
           });
         }
 
@@ -3006,6 +3011,10 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
                 correct_option_ids: showAns ? b.correct_option_ids : undefined,
                 correct_answer: showAns ? b.correct_answer : undefined,
                 explanation: showExp ? b.explanation : undefined,
+                detailed_solution: showExp ? b.detailed_solution : undefined,
+                formula_used: showExp ? b.formula_used : undefined,
+                concept_tested: showExp ? b.concept_tested : undefined,
+                diagram_explanation: showExp ? b.diagram_explanation : undefined,
               }))
             : [];
 

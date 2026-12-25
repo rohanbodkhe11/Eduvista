@@ -46,6 +46,7 @@ import {
 import { registerChapterwisePracticeRoutes } from './chapterwise-practice-routes.js';
 import { registerChapterPracticeRoutes } from './chapter-practice-routes.js';
 import { registerBulkPublishRoutes } from './bulk-publish-routes.js';
+import { registerAiAuditPyqRoutes } from './ai-audit-pyq-routes.js';
 import {
   ensurePerformanceIndexes,
   getServerCache,
@@ -4024,6 +4025,15 @@ registerBulkPublishRoutes(apiApp, {
   asyncHandler,
   writeAudit: (pool, req, action, entity, entityId, details) =>
     logAuditPg(pool, req.user, action, entity, entityId, req.user?.institute_ids?.[0] || null, details || {}),
+});
+
+registerAiAuditPyqRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
+  canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
 });
 
 apiApp.get('/api/exams/:quizId/leaderboard', requireAuth, asyncHandler(async (req, res) => {

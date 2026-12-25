@@ -1,5 +1,5 @@
 export const PUBLIC_EDUVISTA_APK_URL =
-  'https://zkxzoqfaneevytqeagbm.supabase.co/storage/v1/object/public/public-downloads/eduvista/latest/Eduvista.apk';
+  'https://zkxzoqfaneevytqeagbm.supabase.co/storage/v1/object/public/public-downloads./eduvista/latest/Eduvista.apk';
 
 export const PUBLIC_EDUVISTA_APK_SIZE = '6.6 MB';
 

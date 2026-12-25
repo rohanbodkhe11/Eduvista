@@ -494,7 +494,7 @@ export function registerBulkPublishRoutes(apiApp: Express, deps: BulkPublishDeps
   apiApp.get(
     '/api/practice/bulk-publish/classification',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
@@ -754,7 +754,7 @@ export function registerBulkPublishRoutes(apiApp: Express, deps: BulkPublishDeps
   apiApp.post(
     '/api/practice/bulk-publish/preview',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         mode: z.enum(['all_chapters', 'selected_chapters', 'selected_subjects', 'only_unpublished']).default('all_chapters'),
@@ -872,7 +872,7 @@ export function registerBulkPublishRoutes(apiApp: Express, deps: BulkPublishDeps
   apiApp.post(
     '/api/practice/bulk-publish/jobs',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         mode: z.enum(['all_chapters', 'selected_chapters', 'selected_subjects', 'only_unpublished']),
@@ -980,7 +980,7 @@ export function registerBulkPublishRoutes(apiApp: Express, deps: BulkPublishDeps
   apiApp.get(
     '/api/practice/bulk-publish/jobs/:jobId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.jobId)) {
         res.status(400).json({ error: 'Invalid job ID.' });
@@ -1008,7 +1008,7 @@ export function registerBulkPublishRoutes(apiApp: Express, deps: BulkPublishDeps
   apiApp.post(
     '/api/practice/bulk-publish/jobs/:jobId/step',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.jobId)) {
         res.status(400).json({ error: 'Invalid job ID.' });
@@ -1316,7 +1316,7 @@ export function registerBulkPublishRoutes(apiApp: Express, deps: BulkPublishDeps
   apiApp.post(
     '/api/practice/bulk-publish/jobs/:jobId/pause',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.jobId)) {
         res.status(400).json({ error: 'Invalid job ID.' });
@@ -1352,7 +1352,7 @@ export function registerBulkPublishRoutes(apiApp: Express, deps: BulkPublishDeps
   apiApp.post(
     '/api/practice/bulk-publish/jobs/:jobId/retry-failed',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.jobId)) {
         res.status(400).json({ error: 'Invalid job ID.' });

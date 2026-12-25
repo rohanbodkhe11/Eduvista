@@ -8,6 +8,7 @@ import ExcelJS from 'exceljs';
 import PDFDocument from 'pdfkit';
 import { z } from 'zod';
 import { ensureExamsTestsSchema } from './exams-schema.js';
+import { validateQuestionQuality } from './question-quality.js';
 import {
   examSecurityInputSchema,
   extractSecurityPolicy,
@@ -260,7 +261,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.post(
     '/api/question-bank/questions/:id/assets',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     imageUpload.single('file'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
@@ -530,7 +531,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.patch(
     '/api/question-bank/assets/reorder',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         question_id: z.string().uuid(),
@@ -556,7 +557,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.patch(
     '/api/question-bank/assets/:assetId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.assetId)) {
         res.status(400).json({ error: 'Invalid asset ID.' });
@@ -609,7 +610,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.delete(
     '/api/question-bank/assets/:assetId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.assetId)) {
         res.status(400).json({ error: 'Invalid asset ID.' });
@@ -641,7 +642,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.get(
     '/api/question-bank/v2/summary',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
@@ -735,7 +736,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.get(
     '/api/question-bank/v2/questions',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
@@ -948,7 +949,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.post(
     '/api/question-bank/questions',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         stem: z.string().min(4).max(4000),
@@ -1058,7 +1059,20 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           'is_ai_generated',
           'created_by_account_id',
         ];
-        const isApproved = d.approval_status === 'approved';
+        const qcCreate = validateQuestionQuality({
+          stem: d.stem.trim(),
+          question_type: d.question_type,
+          subject_name: resolvedHierarchy.subjectName,
+          chapter_name: resolvedHierarchy.chapterName,
+          options: d.options.map((o) => ({ label: o.label.toUpperCase(), text: o.text.trim(), is_correct: o.is_correct })),
+          correct_option_label: correctLabel,
+          correct_answer_text: d.correct_answer_text,
+          explanation: d.explanation || '',
+          is_ai_generated: false,
+          manually_verified: d.approval_status === 'approved',
+        });
+        const effectiveStatus = d.approval_status === 'approved' && !qcCreate.ok ? 'pending_review' : d.approval_status;
+        const isApproved = effectiveStatus === 'approved' && qcCreate.ok;
         const isPracticePublished = d.practice_published !== undefined ? Boolean(d.practice_published && isApproved) : isApproved;
         const vals: unknown[] = [
           d.stem.trim(),
@@ -1080,7 +1094,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           d.topic || resolvedHierarchy.chapterName || null,
           d.language,
           'manual',
-          d.approval_status,
+          effectiveStatus,
           isApproved ? 'verified' : 'pending_review',
           isPracticePublished,
           isPracticePublished ? new Date().toISOString() : null,
@@ -1149,7 +1163,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.patch(
     '/api/question-bank/v2/questions/:id',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid question ID.' });
@@ -1204,7 +1218,8 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
       try {
         await client.query('BEGIN');
         const exists = await client.query(
-          `SELECT id, exam_name, exam_category, subject_name, chapter_name, chapter_number, standard,
+          `SELECT id, ${qCols.textCol} AS stem, question_type, explanation, correct_option_label, correct_answer_text,
+                  exam_name, exam_category, subject_name, chapter_name, chapter_number, standard, is_ai_generated,
                   ${fkCols.hasCourseId ? 'course_id,' : 'NULL::uuid AS course_id,'}
                   ${fkCols.hasSubjectId ? 'subject_id,' : 'NULL::uuid AS subject_id,'}
                   ${fkCols.hasChapterId ? 'chapter_id,' : 'NULL::uuid AS chapter_id,'}
@@ -1217,6 +1232,45 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           await client.query('ROLLBACK');
           res.status(404).json({ error: 'Question not found.' });
           return;
+        }
+
+        if (d.approval_status === 'approved' || d.practice_published === true) {
+          const [optsCurRes, assetsCurRes] = await Promise.all([
+            client.query(`SELECT option_label AS label, option_text AS text FROM public.question_options WHERE question_id = $1`, [req.params.id]),
+            client.query(`SELECT count(*)::int AS c FROM public.question_assets WHERE question_id = $1`, [req.params.id]).catch(() => ({ rows: [{ c: 0 }] })),
+          ]);
+          const effectiveOptions = d.options
+            ? d.options.map((o) => ({ label: o.label.toUpperCase(), text: o.text.trim(), is_correct: o.is_correct }))
+            : optsCurRes.rows.map((o: { label: string; text: string }) => ({
+                label: o.label,
+                text: o.text,
+                is_correct: curRow.correct_option_label === o.label,
+              }));
+          const effCorrectLabel = d.options
+            ? d.options.filter((o) => o.is_correct).map((o) => o.label.toUpperCase()).join(',')
+            : curRow.correct_option_label;
+          const qc = validateQuestionQuality({
+            stem: d.stem ?? curRow.stem ?? '',
+            question_type: d.question_type ?? curRow.question_type ?? 'single_mcq',
+            subject_name: d.subject_name ?? curRow.subject_name ?? '',
+            chapter_name: (d.chapter_name !== undefined ? d.chapter_name : curRow.chapter_name) || '',
+            options: effectiveOptions,
+            correct_option_label: effCorrectLabel,
+            correct_answer_text: d.correct_answer_text !== undefined ? d.correct_answer_text : curRow.correct_answer_text,
+            explanation: d.explanation !== undefined ? d.explanation : curRow.explanation,
+            asset_count: Number(assetsCurRes.rows[0]?.c || 0),
+            is_ai_generated: Boolean(curRow.is_ai_generated),
+            manually_verified: true,
+          });
+          if (!qc.ok) {
+            await client.query('ROLLBACK');
+            res.status(400).json({
+              error: `Question cannot be approved yet: ${qc.issues.join(' ')}`,
+              issues: qc.issues,
+              warnings: qc.warnings,
+            });
+            return;
+          }
         }
 
         const sets: string[] = [`updated_at = now()`];
@@ -1372,7 +1426,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.patch(
     '/api/question-bank/questions/:id/archive',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid question ID.' });
@@ -1400,7 +1454,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.delete(
     '/api/question-bank/questions/:id',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid question ID.' });
@@ -1451,7 +1505,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.post(
     '/api/question-bank/questions/bulk-action',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         question_ids: z.array(z.string().uuid()).min(1).max(200),
@@ -1536,7 +1590,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.get(
     '/api/question-bank/imports/:importId/pdf',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.importId)) {
         res.status(400).json({ error: 'Invalid import ID.' });
@@ -1578,7 +1632,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.get(
     '/api/question-bank/imports/:importId/pages',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.importId)) {
         res.status(400).json({ error: 'Invalid import ID.' });
@@ -1598,7 +1652,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.post(
     '/api/question-bank/imports/:importId/ai-extract',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.importId)) {
         res.status(400).json({ error: 'Invalid import ID.' });
@@ -1872,7 +1926,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.post(
     '/api/exams',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       // Validate subject_id explicitly before schema parsing so users get exact actionable errors
       const rawSubjectId = req.body?.subject_id;
@@ -2483,7 +2537,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.patch(
     '/api/exams/:examId/detail',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.examId)) {
         res.status(400).json({ error: 'Invalid exam ID.' });
@@ -2609,7 +2663,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.post(
     '/api/exams/:examId/assignments',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.examId)) {
         res.status(400).json({ error: 'Invalid exam ID.' });
@@ -2670,7 +2724,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.delete(
     '/api/exams/:examId/assignments/:assignmentId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.examId) || !isValidUuid(req.params.assignmentId)) {
         res.status(400).json({ error: 'Invalid ID.' });
@@ -2864,7 +2918,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
   apiApp.get(
     '/api/exams/reports/export',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const format = String(req.query.format || 'csv').toLowerCase();
       const examId = typeof req.query.examId === 'string' && isValidUuid(req.query.examId) ? req.query.examId : null;

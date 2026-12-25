@@ -612,7 +612,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/extract-pdf',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     pdfUpload.single('file'),
     asyncHandler(async (req, res) => {
       if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
@@ -771,7 +771,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/extract-questions',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     pdfUpload.single('file'),
     asyncHandler(async (req, res) => {
       if (!isGeminiConfigured()) {
@@ -980,7 +980,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/documents',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureQuizEngineSchema(pool);
@@ -1003,7 +1003,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/documents/:id',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid document ID.' });
@@ -1036,7 +1036,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/jobs',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureQuizEngineSchema(pool);
@@ -1317,7 +1317,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/jobs',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureQuizEngineSchema(pool);
@@ -1336,7 +1336,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/jobs/:jobId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.jobId)) {
         res.status(400).json({ error: 'Invalid job ID.' });
@@ -1361,7 +1361,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/jobs/:jobId/process-batch',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.jobId)) {
         res.status(400).json({ error: 'Invalid job ID.' });
@@ -1392,7 +1392,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/jobs/:jobId/retry-failed',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.jobId)) {
         res.status(400).json({ error: 'Invalid job ID.' });
@@ -1435,7 +1435,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/jobs/:jobId/cancel',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.jobId)) {
         res.status(400).json({ error: 'Invalid job ID.' });
@@ -1501,7 +1501,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/quizzes',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureQuizEngineSchema(pool);
@@ -1608,7 +1608,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/quizzes/:quizId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.quizId)) {
         res.status(400).json({ error: 'Invalid quiz ID.' });
@@ -1695,7 +1695,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/quizzes/:quizId/questions',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.quizId)) {
         res.status(400).json({ error: 'Invalid quiz ID.' });
@@ -1798,7 +1798,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.patch(
     '/api/quiz-generator/questions/:id',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid question ID.' });
@@ -1911,7 +1911,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/questions/:id/regenerate',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid question ID.' });
@@ -2028,7 +2028,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/quizzes/:quizId/approve-all',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.quizId)) {
         res.status(400).json({ error: 'Invalid quiz ID.' });
@@ -2055,7 +2055,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.post(
     '/api/quiz-generator/quizzes/:quizId/publish',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.quizId)) {
         res.status(400).json({ error: 'Invalid quiz ID.' });
@@ -2278,7 +2278,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.delete(
     '/api/quiz-generator/quizzes/:quizId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.quizId)) {
         res.status(400).json({ error: 'Invalid quiz ID.' });
@@ -2739,10 +2739,43 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
               );
 
         const qIds = qsRes.rows.map((q) => q.id);
-        const [keysRes, optsRes] = await Promise.all([
+        const [keysRes, optsRes, assetsRes] = await Promise.all([
           client.query('SELECT question_id, option_id FROM answer_keys WHERE question_id = ANY($1::uuid[])', [qIds]),
-          client.query('SELECT id, question_id, option_label, option_text FROM question_options WHERE question_id = ANY($1::uuid[])', [qIds]),
+          client.query(
+            `SELECT id, question_id, option_label, option_text
+             FROM question_options
+             WHERE question_id = ANY($1::uuid[])
+             ORDER BY "${qCols.orderCol}" ASC, option_label ASC`,
+            [qIds]
+          ),
+          client.query(
+            `SELECT id, question_id, option_id, caption, asset_type
+             FROM public.question_assets
+             WHERE question_id = ANY($1::uuid[])
+             ORDER BY display_order ASC, created_at ASC`,
+            [qIds]
+          ).catch(() => ({ rows: [] })),
         ]);
+
+        const assetsByQ = new Map<string, Array<{ id: string; url: string; caption?: string | null; asset_type: string }>>();
+        const assetsByOpt = new Map<string, Array<{ id: string; url: string; caption?: string | null }>>();
+        for (const a of assetsRes.rows) {
+          const entry = {
+            id: String(a.id),
+            url: `/api/question-bank/assets/${a.id}`,
+            caption: a.caption || null,
+            asset_type: String(a.asset_type || 'diagram'),
+          };
+          if (a.option_id) {
+            const list = assetsByOpt.get(String(a.option_id)) || [];
+            list.push(entry);
+            assetsByOpt.set(String(a.option_id), list);
+          } else {
+            const list = assetsByQ.get(String(a.question_id)) || [];
+            list.push(entry);
+            assetsByQ.set(String(a.question_id), list);
+          }
+        }
 
         const keysByQ = new Map<string, string[]>();
         for (const k of keysRes.rows) {
@@ -2751,6 +2784,20 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
           keysByQ.set(k.question_id, list);
         }
         const optsById = new Map(optsRes.rows.map((o) => [String(o.id), o]));
+        const optsByQ = new Map<
+          string,
+          Array<{ id: string; label: string; text: string; assets: Array<{ id: string; url: string; caption?: string | null }> }>
+        >();
+        for (const o of optsRes.rows) {
+          const list = optsByQ.get(String(o.question_id)) || [];
+          list.push({
+            id: String(o.id),
+            label: String(o.option_label || ''),
+            text: String(o.option_text || ''),
+            assets: assetsByOpt.get(String(o.id)) || [],
+          });
+          optsByQ.set(String(o.question_id), list);
+        }
 
         const negEnabled = Boolean(quiz.negative_marking);
         const negMarks = negEnabled ? Number(quiz.negative_marks_per_wrong || 0) : 0;
@@ -2844,6 +2891,10 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
             max_marks: qMarks,
             selected: qType === 'fill_blank' || qType === 'numerical' ? txtAns : selectedLabels.join(', '),
             correct_answer: qType === 'fill_blank' || qType === 'numerical' ? String(q.correct_answer_text || '') : correctLabels.join(', '),
+            selected_option_ids: selIds,
+            correct_option_ids: correctIds,
+            options: optsByQ.get(String(q.id)) || [],
+            assets: assetsByQ.get(String(q.id)) || [],
             explanation: String(q.explanation || ''),
           });
         }
@@ -2943,11 +2994,16 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
                 question_id: b.question_id,
                 stem: b.stem,
                 chapter_name: b.chapter_name,
+                question_type: b.question_type,
                 status: b.status,
                 is_correct: b.is_correct,
                 marks_awarded: b.marks_awarded,
                 max_marks: b.max_marks,
                 selected: b.selected,
+                selected_option_ids: b.selected_option_ids,
+                options: b.options,
+                assets: b.assets,
+                correct_option_ids: showAns ? b.correct_option_ids : undefined,
                 correct_answer: showAns ? b.correct_answer : undefined,
                 explanation: showExp ? b.explanation : undefined,
               }))
@@ -2987,7 +3043,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/analytics/overview',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureQuizEngineSchema(pool);
@@ -3073,7 +3129,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/quizzes/:quizId/analytics',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.quizId)) {
         res.status(400).json({ error: 'Invalid quiz ID.' });
@@ -3183,7 +3239,7 @@ export function registerQuizRoutes(apiApp: Express, deps: QuizRoutesDeps) {
   apiApp.get(
     '/api/quiz-generator/quizzes/:quizId/export-csv',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.quizId)) {
         res.status(400).json({ error: 'Invalid quiz ID.' });

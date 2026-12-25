@@ -98,6 +98,18 @@ async function getQuestionRelationCols(pool: Pool): Promise<QuestionRelCols> {
 }
 
 async function resolveStudentScope(pool: Pool, user: AuthUser): Promise<StudentScope | null> {
+  if (user.role === 'teacher') {
+    const instId = user.institute_ids?.[0] || null;
+    if (!instId) return null;
+    return {
+      studentId: String(user.id),
+      instituteId: String(instId),
+      courseId: null,
+      batchId: null,
+      classStandard: null,
+      examPreferences: [],
+    };
+  }
   const studentId = user.student_id;
   if (!studentId) return null;
   const r = await pool.query(
@@ -129,6 +141,11 @@ async function resolveStudentScope(pool: Pool, user: AuthUser): Promise<StudentS
     classStandard: s.class_standard ? String(s.class_standard).trim() : null,
     examPreferences: prefs,
   };
+}
+
+function getPracticeParticipantId(user: AuthUser): string | null {
+  if (user.role === 'teacher') return user.id || null;
+  return user.student_id || null;
 }
 
 function isQuestionVisibleToStudent(q: Record<string, any>, scope: StudentScope): boolean {
@@ -589,7 +606,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.get(
     '/api/practice/catalog',
     requireAuth,
-    requireRole('student'),
+    requireRole('student', 'teacher'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
@@ -597,7 +614,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       await ensureMhtCet2026PcbBankImported(pool).catch(() => {});
       const scope = await resolveStudentScope(pool, req.user!);
       if (!scope) {
-        res.status(400).json({ error: 'Only enrolled student accounts can access Chapterwise Practice.' });
+        res.status(400).json({ error: 'Only assigned student or teacher accounts can access Chapterwise Practice.' });
         return;
       }
 
@@ -662,7 +679,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.post(
     '/api/practice/start',
     requireAuth,
-    requireRole('student'),
+    requireRole('student', 'teacher'),
     asyncHandler(async (req, res) => {
       const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
       const reqChapterId = typeof rawBody.chapter_id === 'string' ? rawBody.chapter_id.trim() : '';
@@ -688,7 +705,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
       const qCols = await getQuizSchemaInfo(pool);
       const scope = await resolveStudentScope(pool, req.user!);
       if (!scope) {
-        res.status(400).json({ error: 'Only enrolled student accounts can start practice quizzes.' });
+        res.status(400).json({ error: 'Only assigned student or teacher accounts can start practice quizzes.' });
         return;
       }
 
@@ -997,7 +1014,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.get(
     '/api/practice/attempts/:attemptId',
     requireAuth,
-    requireRole('student'),
+    requireRole('student', 'teacher'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.attemptId)) {
         res.status(400).json({ error: 'Invalid practice attempt ID.' });
@@ -1013,7 +1030,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         res.status(404).json({ error: 'Practice attempt not found.' });
         return;
       }
-      if (String(att.student_id) !== String(req.user!.student_id)) {
+      if (String(att.student_id) !== String(getPracticeParticipantId(req.user!))) {
         res.status(403).json({ error: 'Unauthorized attempt access.' });
         return;
       }
@@ -1115,7 +1132,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.post(
     '/api/practice/attempts/:attemptId/answer',
     requireAuth,
-    requireRole('student'),
+    requireRole('student', 'teacher'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.attemptId)) {
         res.status(400).json({ error: 'Invalid practice attempt ID.' });
@@ -1142,7 +1159,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
           res.status(404).json({ error: 'Practice attempt not found.' });
           return;
         }
-        if (String(att.student_id) !== String(req.user!.student_id)) {
+        if (String(att.student_id) !== String(getPracticeParticipantId(req.user!))) {
           await client.query('ROLLBACK');
           res.status(403).json({ error: 'Unauthorized attempt access.' });
           return;
@@ -1339,7 +1356,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.post(
     '/api/practice/attempts/:attemptId/submit',
     requireAuth,
-    requireRole('student'),
+    requireRole('student', 'teacher'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.attemptId)) {
         res.status(400).json({ error: 'Invalid practice attempt ID.' });
@@ -1361,7 +1378,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
           res.status(404).json({ error: 'Practice attempt not found.' });
           return;
         }
-        if (String(att.student_id) !== String(req.user!.student_id)) {
+        if (String(att.student_id) !== String(getPracticeParticipantId(req.user!))) {
           await client.query('ROLLBACK');
           res.status(403).json({ error: 'Unauthorized attempt access.' });
           return;
@@ -1541,13 +1558,13 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.get(
     '/api/practice/history',
     requireAuth,
-    requireRole('student'),
+    requireRole('student', 'teacher'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
-      const studentId = req.user!.student_id;
+      const studentId = getPracticeParticipantId(req.user!);
       if (!studentId) {
-        res.status(400).json({ error: 'Student account required.' });
+        res.status(400).json({ error: 'Student or teacher account required.' });
         return;
       }
 
@@ -1610,7 +1627,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.get(
     '/api/practice/attempts/:attemptId/review',
     requireAuth,
-    requireRole('student'),
+    requireRole('student', 'teacher'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.attemptId)) {
         res.status(400).json({ error: 'Invalid practice attempt ID.' });
@@ -1624,7 +1641,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
         res.status(404).json({ error: 'Practice attempt not found.' });
         return;
       }
-      if (String(att.student_id) !== String(req.user!.student_id)) {
+      if (String(att.student_id) !== String(getPracticeParticipantId(req.user!))) {
         res.status(403).json({ error: 'Unauthorized attempt access.' });
         return;
       }
@@ -1670,7 +1687,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.get(
     '/api/practice/admin/overview',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
@@ -1759,7 +1776,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.post(
     '/api/practice/admin/chapters/publish',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         exam_name: z.string().min(1).max(120),
@@ -1855,7 +1872,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.post(
     '/api/practice/admin/publish-all',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         approve_pending: z.boolean().optional().default(false),
@@ -1941,7 +1958,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.post(
     '/api/practice/admin/visibility',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         id: z.string().uuid().optional(),
@@ -2033,7 +2050,7 @@ export function registerChapterwisePracticeRoutes(apiApp: Express, deps: Chapter
   apiApp.delete(
     '/api/practice/admin/visibility/:id',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid rule ID.' });

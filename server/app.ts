@@ -1027,7 +1027,8 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
            coalesce((SELECT bandwidth_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1), 2147483648) AS bw_quota`,
         [allowedInstIds, targetIds, user.student_id]
       )
-    : pool.query(
+    : isFinance
+    ? pool.query(
         `SELECT
            (SELECT count(*)::int FROM institutes WHERE is_active = true AND id = ANY($1::uuid[])) AS total_institutes,
            (SELECT count(*)::int FROM app_accounts WHERE role = 'owner') AS total_owners,
@@ -1042,6 +1043,27 @@ apiApp.get('/api/dashboard/summary', requireAuth, asyncHandler(async (req, res) 
            coalesce((SELECT sum(fa.total_paid)::numeric FROM student_fee_accounts fa JOIN students s ON s.id = fa.student_id WHERE fa.institute_id = ANY($2::uuid[]) AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false), 0) AS collected,
            coalesce((SELECT sum(fa.balance_due)::numeric FROM student_fee_accounts fa JOIN students s ON s.id = fa.student_id WHERE fa.institute_id = ANY($2::uuid[]) AND s.status = 'active' AND COALESCE(s.is_hidden, false) = false), 0) AS pending,
            coalesce((SELECT sum(amount_paid)::numeric FROM staff_payment_records WHERE institute_id = ANY($2::uuid[])), 0) AS payroll_paid,
+           coalesce((SELECT sum(size_bytes)::bigint FROM file_metadata), 0) AS storage_used,
+           coalesce((SELECT sum(bytes_delta)::bigint FROM storage_usage_logs WHERE event_type IN ('download','signed_url') AND created_at >= now() - interval '30 days'), 0) AS bw_30d,
+           coalesce((SELECT storage_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1), 1073741824) AS storage_quota,
+           coalesce((SELECT bandwidth_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1), 2147483648) AS bw_quota`,
+        [allowedInstIds, targetIds]
+      )
+    : pool.query(
+        `SELECT
+           (SELECT count(*)::int FROM institutes WHERE is_active = true AND id = ANY($1::uuid[])) AS total_institutes,
+           (SELECT count(*)::int FROM app_accounts WHERE role = 'owner') AS total_owners,
+           (SELECT count(distinct ta.teacher_id)::int FROM teacher_assignments ta WHERE ta.institute_id = ANY($2::uuid[]) AND ta.is_active = true) AS total_teachers,
+           (SELECT count(*)::int FROM students WHERE institute_id = ANY($2::uuid[]) AND status = 'active' AND COALESCE(is_hidden, false) = false) AS total_students,
+           (SELECT count(*)::int FROM app_accounts WHERE status = 'active') AS active_users,
+           (SELECT count(*)::int FROM courses WHERE is_active = true) AS total_courses,
+           (SELECT count(*)::int FROM quizzes WHERE is_published = true OR status = 'published') AS active_exams,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'present'), 0) AS present,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'absent'), 0) AS absent,
+           coalesce((SELECT count(*)::int FROM attendance_records ar JOIN attendance_sessions s ON s.id = ar.session_id WHERE s.institute_id = ANY($2::uuid[]) AND s.session_date = current_date AND ar.status = 'late'), 0) AS late,
+           0::numeric AS collected,
+           0::numeric AS pending,
+           0::numeric AS payroll_paid,
            coalesce((SELECT sum(size_bytes)::bigint FROM file_metadata), 0) AS storage_used,
            coalesce((SELECT sum(bytes_delta)::bigint FROM storage_usage_logs WHERE event_type IN ('download','signed_url') AND created_at >= now() - interval '30 days'), 0) AS bw_30d,
            coalesce((SELECT storage_quota_bytes FROM platform_settings ORDER BY created_at ASC LIMIT 1), 1073741824) AS storage_quota,
@@ -1452,7 +1474,7 @@ apiApp.delete('/api/academics/subjects/:id', requireAuth, requireRole('superadmi
   res.json({ ok: true });
 }));
 
-apiApp.post('/api/academics/chapters', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.post('/api/academics/chapters', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   await ensureSyllabusSchema(pool);
   const { subject_id, chapter_number, name, weightage_marks, class_level, section_group } = req.body;
@@ -1665,42 +1687,77 @@ apiApp.get('/api/students', requireAuth, asyncHandler(async (req, res) => {
   const hiddenCountRes = { rows: [{ cnt: countsRes.rows[0]?.hidden_cnt ?? 0 }] };
   res.setHeader('Server-Timing', `students;dur=${Date.now() - t0}`);
 
-  const items = rowsRes.rows.map((r) => ({
-    id: r.id,
-    institute_id: r.institute_id,
-    admission_number: r.admission_number,
-    student_code: r.student_code || null,
-    account_id: r.account_id || null,
-    account_status: r.account_status || 'pending_activation',
-    class_standard: r.class_standard || null,
-    roll_number: r.roll_number || null,
-    exam_preferences: Array.isArray(r.exam_preferences) ? r.exam_preferences : [],
-    custom_exam_preferences: Array.isArray(r.custom_exam_preferences) ? r.custom_exam_preferences : [],
-    subject_preferences: Array.isArray(r.subject_preferences) ? r.subject_preferences : [],
-    previous_school: r.previous_school || null,
-    previous_academic_details: r.previous_academic_details || null,
-    admission_remarks: r.admission_remarks || null,
-    full_name: r.full_name,
-    date_of_birth: r.date_of_birth,
-    gender: r.gender,
-    phone: r.phone,
-    email: r.email,
-    address: r.address,
-    target_exam: r.target_exam || '',
-    course_id: r.course_id || '',
-    batch_id: r.batch_id || '',
-    academic_year: '2026-27',
-    admission_date: r.admission_date,
-    guardian: {
-      full_name: r.guardian_name,
-      relationship: r.guardian_relationship,
-      phone: r.guardian_phone,
-    },
-    status: r.status,
-    is_hidden: Boolean(r.is_hidden),
-    hidden_at: r.hidden_at || null,
-    created_at: r.created_at,
-  }));
+  const items = rowsRes.rows.map((r) =>
+    user.role === 'teacher'
+      ? {
+          id: r.id,
+          institute_id: r.institute_id,
+          admission_number: r.admission_number,
+          student_code: r.student_code || null,
+          account_id: null,
+          account_status: r.account_status || 'pending_activation',
+          class_standard: r.class_standard || null,
+          roll_number: r.roll_number || null,
+          exam_preferences: [],
+          custom_exam_preferences: [],
+          subject_preferences: [],
+          previous_school: null,
+          previous_academic_details: null,
+          admission_remarks: null,
+          full_name: r.full_name,
+          date_of_birth: null,
+          gender: r.gender,
+          phone: '',
+          email: null,
+          address: null,
+          target_exam: r.target_exam || '',
+          course_id: r.course_id || '',
+          batch_id: r.batch_id || '',
+          academic_year: '2026-27',
+          admission_date: r.admission_date,
+          guardian: { full_name: '', relationship: 'Guardian', phone: '' },
+          status: r.status,
+          is_hidden: Boolean(r.is_hidden),
+          hidden_at: r.hidden_at || null,
+          created_at: r.created_at,
+        }
+      : {
+          id: r.id,
+          institute_id: r.institute_id,
+          admission_number: r.admission_number,
+          student_code: r.student_code || null,
+          account_id: r.account_id || null,
+          account_status: r.account_status || 'pending_activation',
+          class_standard: r.class_standard || null,
+          roll_number: r.roll_number || null,
+          exam_preferences: Array.isArray(r.exam_preferences) ? r.exam_preferences : [],
+          custom_exam_preferences: Array.isArray(r.custom_exam_preferences) ? r.custom_exam_preferences : [],
+          subject_preferences: Array.isArray(r.subject_preferences) ? r.subject_preferences : [],
+          previous_school: r.previous_school || null,
+          previous_academic_details: r.previous_academic_details || null,
+          admission_remarks: r.admission_remarks || null,
+          full_name: r.full_name,
+          date_of_birth: r.date_of_birth,
+          gender: r.gender,
+          phone: r.phone,
+          email: r.email,
+          address: r.address,
+          target_exam: r.target_exam || '',
+          course_id: r.course_id || '',
+          batch_id: r.batch_id || '',
+          academic_year: '2026-27',
+          admission_date: r.admission_date,
+          guardian: {
+            full_name: r.guardian_name,
+            relationship: r.guardian_relationship,
+            phone: r.guardian_phone,
+          },
+          status: r.status,
+          is_hidden: Boolean(r.is_hidden),
+          hidden_at: r.hidden_at || null,
+          created_at: r.created_at,
+        }
+  );
 
   const total = totalRes.rows[0]?.cnt ?? 0;
   const hidden_count = hiddenCountRes.rows[0]?.cnt ?? 0;
@@ -1932,7 +1989,7 @@ apiApp.delete('/api/students/:id', requireAuth, requireRole('superadmin', 'owner
 // ---------------------------------------------------------------------------
 // SHARED TEACHERS DIRECTORY
 // ---------------------------------------------------------------------------
-apiApp.get('/api/teachers', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.get('/api/teachers', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   const user = req.user!;
   const showHidden = String(req.query.showHidden || '') === 'true';
@@ -2305,6 +2362,23 @@ apiApp.get('/api/materials', requireAuth, asyncHandler(async (req, res) => {
     params.push(user.institute_ids);
     conds.push(`EXISTS (SELECT 1 FROM material_visibility mv WHERE mv.material_id = m.id AND mv.institute_id = ANY($${params.length}::uuid[]))`);
   }
+  if (user.role === 'student') {
+    conds.push(`coalesce(m.is_published, true) = true`);
+    const enRes = user.student_id
+      ? await pool
+          .query(`SELECT batch_id FROM public.enrollments WHERE student_id = $1 AND status = 'active' AND batch_id IS NOT NULL`, [
+            user.student_id,
+          ])
+          .catch(() => ({ rows: [] as Array<{ batch_id: string }> }))
+      : { rows: [] as Array<{ batch_id: string }> };
+    const studentBatchIds = enRes.rows.map((r) => String(r.batch_id));
+    if (studentBatchIds.length > 0) {
+      params.push(studentBatchIds);
+      conds.push(`(coalesce(array_length(m.batch_ids, 1), 0) = 0 OR m.batch_ids && $${params.length}::uuid[])`);
+    } else {
+      conds.push(`coalesce(array_length(m.batch_ids, 1), 0) = 0`);
+    }
+  }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
   const rows = await pool.query(
     `SELECT m.id, m.course_id, m.subject_id, m.chapter_id, m.title, m.description,
@@ -2474,10 +2548,10 @@ apiApp.post('/api/materials/upload', requireAuth, requireRole('superadmin', 'own
     const batchIds = parseInstituteIdsField(req.body?.batch_ids);
 
     const matIns = await client.query(
-      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, file_id, allow_download, is_published, folder_category, exam_type, class_standard, batch_ids, custom_folder_id)
-       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,$8,true,$9,$10,$11,$12::uuid[],$13)
+      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, file_id, allow_download, is_published, folder_category, exam_type, class_standard, batch_ids, custom_folder_id, created_by_account_id)
+       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,$8,true,$9,$10,$11,$12::uuid[],$13,$14)
        RETURNING *`,
-      [courseId, subjectId, chapterId, title, description, verified.materialType, fileRecord.id, allowDownload, folderCategory, examType, classStandard, batchIds, customFolderId]
+      [courseId, subjectId, chapterId, title, description, verified.materialType, fileRecord.id, allowDownload, folderCategory, examType, classStandard, batchIds, customFolderId, req.user!.id]
     );
     const mat = matIns.rows[0];
     for (const instId of requestedInsts) {
@@ -2647,8 +2721,8 @@ apiApp.post('/api/materials', requireAuth, requireRole('superadmin', 'owner', 't
   try {
     await client.query('BEGIN');
     const ins = await client.query(
-      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, external_url, is_published, folder_category, exam_type, class_standard, batch_ids, custom_folder_id)
-       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,true,$8,$9,$10,$11::uuid[],$12) RETURNING *`,
+      `INSERT INTO study_materials (course_id, subject_id, chapter_id, title, description, material_type, external_url, is_published, folder_category, exam_type, class_standard, batch_ids, custom_folder_id, created_by_account_id)
+       VALUES ($1,$2,$3,$4,$5,$6::material_type,$7,true,$8,$9,$10,$11::uuid[],$12,$13) RETURNING *`,
       [
         isValidUuid(course_id) ? course_id : null,
         subject_id,
@@ -2662,6 +2736,7 @@ apiApp.post('/api/materials', requireAuth, requireRole('superadmin', 'owner', 't
         typeof class_standard === 'string' && class_standard.trim() ? class_standard.trim().slice(0, 40) : null,
         safeBatches,
         isValidUuid(custom_folder_id) ? custom_folder_id : null,
+        req.user!.id,
       ]
     );
     const mat = ins.rows[0];
@@ -2684,8 +2759,9 @@ apiApp.delete('/api/materials/:id', requireAuth, requireRole('superadmin', 'owne
     return;
   }
   const pool = requirePool();
+  await ensureStudyMaterialFolderSchema(pool);
   const matRes = await pool.query(
-    `SELECT m.id, m.title, m.file_id,
+    `SELECT m.id, m.title, m.file_id, m.created_by_account_id,
             fm.storage_bucket, fm.storage_path,
             coalesce((SELECT array_agg(mv.institute_id) FROM material_visibility mv WHERE mv.material_id = m.id), '{}') AS institute_ids
      FROM study_materials m
@@ -2701,6 +2777,10 @@ apiApp.delete('/api/materials/:id', requireAuth, requireRole('superadmin', 'owne
   const instIds: string[] = Array.isArray(row.institute_ids) ? row.institute_ids : [];
   if (req.user!.role !== 'superadmin' && !instIds.some((id) => canAccessInstitute(req.user!, id))) {
     res.status(403).json({ error: 'You do not have permission to delete this material.' });
+    return;
+  }
+  if (req.user!.role === 'teacher' && (!row.created_by_account_id || String(row.created_by_account_id) !== String(req.user!.id))) {
+    res.status(403).json({ error: 'You can only delete study materials you uploaded.' });
     return;
   }
 
@@ -2940,8 +3020,23 @@ apiApp.post('/api/attendance', requireAuth, requireRole('superadmin', 'owner', '
       [institute_id, course_id, batch_id, session_date, slot_label || 'Morning']
     );
     const sessId = sessRes.rows[0].id;
+    const studentIds = Array.from(
+      new Set(
+        records
+          .map((r) => (r && typeof r.student_id === 'string' ? r.student_id : ''))
+          .filter((id) => isValidUuid(id))
+      )
+    );
+    const validStudRes =
+      studentIds.length > 0
+        ? await client.query(
+            `SELECT id FROM students WHERE id = ANY($1::uuid[]) AND institute_id = $2`,
+            [studentIds, institute_id]
+          )
+        : { rows: [] };
+    const allowedStudentIds = new Set(validStudRes.rows.map((row) => String(row.id)));
     for (const r of records) {
-      if (!isValidUuid(r.student_id)) continue;
+      if (!isValidUuid(r.student_id) || !allowedStudentIds.has(String(r.student_id))) continue;
       await client.query(
         `INSERT INTO attendance_records (session_id, institute_id, student_id, status, remarks)
          VALUES ($1,$2,$3,$4::attendance_status,$5)
@@ -2963,7 +3058,7 @@ apiApp.post('/api/attendance', requireAuth, requireRole('superadmin', 'owner', '
 // ---------------------------------------------------------------------------
 // FEES & IMMUTABLE LEDGER (Strictly isolated by institute & student)
 // ---------------------------------------------------------------------------
-apiApp.get('/api/fees', requireAuth, requireRole('superadmin', 'owner', 'student'), asyncHandler(async (req, res) => {
+apiApp.get('/api/fees', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   const user = req.user!;
   const instFilter = typeof req.query.instituteId === 'string' && req.query.instituteId !== 'all' ? req.query.instituteId : null;
@@ -3229,7 +3324,7 @@ registerReceiptRoutes(apiApp, {
 // ---------------------------------------------------------------------------
 // STAFF PAYROLL (Isolated by institute; teachers see own records only)
 // ---------------------------------------------------------------------------
-apiApp.get('/api/payroll', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.get('/api/payroll', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   if (!payrollSchemaChecked) {
     await ensureStaffPayrollSchema(pool);
@@ -3306,7 +3401,7 @@ registerPayrollRoutes(apiApp, {
 // ---------------------------------------------------------------------------
 // AI QUIZ GENERATOR (Real Gemini API + Real PostgreSQL persistence)
 // ---------------------------------------------------------------------------
-apiApp.post('/api/ai/extract-pdf', requireAuth, requireRole('superadmin', 'owner', 'teacher'), upload.single('file'), asyncHandler(async (req, res) => {
+apiApp.post('/api/ai/extract-pdf', requireAuth, requireRole('superadmin', 'owner'), upload.single('file'), asyncHandler(async (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: 'Please upload a PDF file.' });
     return;
@@ -3326,7 +3421,7 @@ apiApp.post('/api/ai/extract-pdf', requireAuth, requireRole('superadmin', 'owner
   });
 }));
 
-apiApp.post('/api/ai/generate-quiz', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.post('/api/ai/generate-quiz', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   if (!isGeminiConfigured()) {
     res.status(503).json({ error: 'GEMINI_API_KEY is not configured in server environment variables.' });
@@ -3495,7 +3590,7 @@ apiApp.post('/api/ai/generate-quiz', requireAuth, requireRole('superadmin', 'own
 // ---------------------------------------------------------------------------
 // QUESTION BANK, QUIZZES, SERVER-AUTHORITATIVE EXAMS & LEADERBOARDS
 // ---------------------------------------------------------------------------
-apiApp.get('/api/questions', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.get('/api/questions', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   const qCols = await getQuestionSchema(pool);
   const status = typeof req.query.status === 'string' && req.query.status !== 'all' ? req.query.status : null;
@@ -3556,7 +3651,7 @@ apiApp.get('/api/questions', requireAuth, requireRole('superadmin', 'owner', 'te
   res.json({ items });
 }));
 
-apiApp.patch('/api/questions/:id', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.patch('/api/questions/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   if (!isValidUuid(req.params.id)) {
     res.status(400).json({ error: 'Invalid question ID.' });
     return;
@@ -3594,7 +3689,7 @@ apiApp.patch('/api/questions/:id', requireAuth, requireRole('superadmin', 'owner
   res.json({ item: upd.rows[0] });
 }));
 
-apiApp.delete('/api/questions/:id', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.delete('/api/questions/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   if (!isValidUuid(req.params.id)) {
     res.status(400).json({ error: 'Invalid question ID.' });
     return;
@@ -3664,7 +3759,7 @@ apiApp.get('/api/quizzes', requireAuth, asyncHandler(async (req, res) => {
   });
 }));
 
-apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
 
   const rawSubjectId = req.body?.subject_id;
@@ -3838,7 +3933,7 @@ apiApp.post('/api/quizzes', requireAuth, requireRole('superadmin', 'owner', 'tea
   }
 }));
 
-apiApp.patch('/api/quizzes/:id', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.patch('/api/quizzes/:id', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   if (!isValidUuid(req.params.id)) {
     res.status(400).json({ error: 'Invalid quiz ID.' });
     return;
@@ -4041,10 +4136,19 @@ apiApp.get('/api/notifications', requireAuth, asyncHandler(async (req, res) => {
          ORDER BY created_at DESC LIMIT 50`,
         [user.id, user.role, user.institute_ids]
       );
-  res.json({ items: rows.rows });
+  const isFinanceRole = user.role === 'superadmin' || user.role === 'owner';
+  const items = isFinanceRole
+    ? rows.rows
+    : rows.rows.filter((n) => {
+        const key = String(n.event_key || '').toLowerCase();
+        const text = `${n.title || ''} ${n.body || ''}`.toLowerCase();
+        if (/(fee|receipt|installment|payment|refund|payroll|salary)/.test(key)) return false;
+        return !/\b(fee|fees|receipt|installment|payment|refund|payroll|salary)\b/.test(text);
+      });
+  res.json({ items });
 }));
 
-apiApp.post('/api/notifications', requireAuth, requireRole('superadmin', 'owner', 'teacher'), asyncHandler(async (req, res) => {
+apiApp.post('/api/notifications', requireAuth, requireRole('superadmin', 'owner'), asyncHandler(async (req, res) => {
   const pool = requirePool();
   const { title, body, recipient_role, institute_id } = req.body;
   if (!title || !body) {

@@ -14,6 +14,7 @@ import {
   Loader2,
   Search,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trophy,
@@ -39,11 +40,13 @@ import { QuestionBankManager } from './QuestionBankManager';
 import { ExamSecuritySettingsSection } from './ExamSecuritySettingsSection';
 import { ExamActivityTimelineModal } from './ExamActivityTimelineModal';
 import { PracticeAdminPanel } from '../practice/PracticeAdminPanel';
+import { QuestionQualityDashboard } from '../ai-quiz/QuestionQualityDashboard';
 
 export type ExamsHubSection =
   | 'dashboard'
   | 'create'
   | 'bank'
+  | 'quality'
   | 'practice'
   | 'imports'
   | 'scheduled'
@@ -389,6 +392,7 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
     { id: 'dashboard', label: 'Exam Dashboard', icon: LayoutDashboard },
     { id: 'create', label: 'Create New Exam', icon: FilePlus2 },
     { id: 'bank', label: 'Question Bank', icon: Database },
+    { id: 'quality', label: 'Quality Dashboard', icon: ShieldAlert },
     { id: 'practice', label: 'Chapterwise Practice', icon: BookOpenCheck },
     { id: 'imports', label: 'PDF Import History', icon: History },
     { id: 'scheduled', label: 'Scheduled Exams', icon: CalendarClock },
@@ -638,7 +642,12 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
         />
       )}
 
-      {/* 3b. CHAPTERWISE PRACTICE CONTROLS */}
+      {/* 3b. QUESTION QUALITY DASHBOARD */}
+      {section === 'quality' && (
+        <QuestionQualityDashboard onNotify={onNotify} onOpenBank={() => setSection('bank')} />
+      )}
+
+      {/* 3c. CHAPTERWISE PRACTICE CONTROLS */}
       {section === 'practice' && (
         <PracticeAdminPanel
           institutes={institutes}

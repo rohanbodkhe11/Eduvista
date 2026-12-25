@@ -95,7 +95,7 @@ const NAV_ITEMS: NavItem[] = [
     },
   },
   {
-    id: 'students', label: 'Admissions & Students', icon: GraduationCap, roles: ['superadmin', 'owner', 'teacher'], group: 'People',
+    id: 'students', label: 'Admissions & Students', icon: GraduationCap, roles: ['superadmin', 'owner'], group: 'People',
     color: {
       iconBg: 'bg-violet-100 dark:bg-violet-500/20', iconText: 'text-violet-600 dark:text-violet-300',
       hover: 'hover:bg-violet-50/80 hover:text-violet-700 dark:hover:bg-violet-500/10 dark:hover:text-violet-200',
@@ -104,7 +104,7 @@ const NAV_ITEMS: NavItem[] = [
     },
   },
   {
-    id: 'teachers', label: 'Teachers Directory', icon: Users, roles: ['superadmin', 'owner', 'teacher'], group: 'People',
+    id: 'teachers', label: 'Teachers Directory', icon: Users, roles: ['superadmin', 'owner'], group: 'People',
     color: {
       iconBg: 'bg-cyan-100 dark:bg-cyan-500/20', iconText: 'text-cyan-600 dark:text-cyan-300',
       hover: 'hover:bg-cyan-50/80 hover:text-cyan-700 dark:hover:bg-cyan-500/10 dark:hover:text-cyan-200',
@@ -140,7 +140,7 @@ const NAV_ITEMS: NavItem[] = [
     },
   },
   {
-    id: 'ai-quiz', label: 'Exams & Tests', icon: Sparkles, roles: ['superadmin', 'owner', 'teacher'], group: 'Assessment',
+    id: 'ai-quiz', label: 'Exams & Tests', icon: Sparkles, roles: ['superadmin', 'owner'], group: 'Assessment',
     color: {
       iconBg: 'bg-purple-100 dark:bg-purple-500/20', iconText: 'text-purple-600 dark:text-purple-300',
       hover: 'hover:bg-purple-50/80 hover:text-purple-700 dark:hover:bg-purple-500/10 dark:hover:text-purple-200',
@@ -149,7 +149,7 @@ const NAV_ITEMS: NavItem[] = [
     },
   },
   {
-    id: 'practice', label: 'Chapterwise Practice', icon: BookOpenCheck, roles: ['student'], group: 'Assessment',
+    id: 'practice', label: 'Chapterwise Practice', icon: BookOpenCheck, roles: ['student', 'teacher'], group: 'Assessment',
     color: {
       iconBg: 'bg-sky-100 dark:bg-sky-500/20', iconText: 'text-sky-600 dark:text-sky-300',
       hover: 'hover:bg-sky-50/80 hover:text-sky-700 dark:hover:bg-sky-500/10 dark:hover:text-sky-200',
@@ -176,7 +176,7 @@ const NAV_ITEMS: NavItem[] = [
     },
   },
   {
-    id: 'fees', label: 'Fees & Receipts', icon: Wallet, roles: ['superadmin', 'owner', 'student'], group: 'Finance',
+    id: 'fees', label: 'Fees & Receipts', icon: Wallet, roles: ['superadmin', 'owner'], group: 'Finance',
     color: {
       iconBg: 'bg-orange-100 dark:bg-orange-500/20', iconText: 'text-orange-600 dark:text-orange-300',
       hover: 'hover:bg-orange-50/80 hover:text-orange-700 dark:hover:bg-orange-500/10 dark:hover:text-orange-200',
@@ -185,7 +185,7 @@ const NAV_ITEMS: NavItem[] = [
     },
   },
   {
-    id: 'payroll', label: 'Staff Payroll', icon: Banknote, roles: ['superadmin', 'owner', 'teacher'], group: 'Finance',
+    id: 'payroll', label: 'Staff Payroll', icon: Banknote, roles: ['superadmin', 'owner'], group: 'Finance',
     color: {
       iconBg: 'bg-yellow-100 dark:bg-yellow-500/20', iconText: 'text-yellow-700 dark:text-yellow-300',
       hover: 'hover:bg-yellow-50/80 hover:text-yellow-800 dark:hover:bg-yellow-500/10 dark:hover:text-yellow-200',
@@ -203,7 +203,7 @@ const NAV_ITEMS: NavItem[] = [
     },
   },
   {
-    id: 'reports', label: 'Reports & Export', icon: BarChart3, roles: ['superadmin', 'owner', 'teacher'], group: 'Operations',
+    id: 'reports', label: 'Reports & Export', icon: BarChart3, roles: ['superadmin', 'owner'], group: 'Operations',
     color: {
       iconBg: 'bg-sky-100 dark:bg-sky-500/20', iconText: 'text-sky-600 dark:text-sky-300',
       hover: 'hover:bg-sky-50/80 hover:text-sky-700 dark:hover:bg-sky-500/10 dark:hover:text-sky-200',

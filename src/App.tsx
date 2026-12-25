@@ -78,6 +78,52 @@ const VALID_NAV_ROUTES: ReadonlySet<NavRoute> = new Set<NavRoute>([
   'backups',
 ]);
 
+const ALLOWED_ROUTES_BY_ROLE: Record<string, ReadonlySet<NavRoute>> = {
+  superadmin: VALID_NAV_ROUTES,
+  owner: new Set<NavRoute>([
+    'dashboard',
+    'institutes',
+    'students',
+    'teachers',
+    'academics',
+    'lms',
+    'attendance',
+    'fees',
+    'payroll',
+    'ai-quiz',
+    'exams',
+    'leaderboards',
+    'notifications',
+    'reports',
+    'backups',
+  ]),
+  teacher: new Set<NavRoute>([
+    'dashboard',
+    'academics',
+    'lms',
+    'attendance',
+    'practice',
+    'exams',
+    'leaderboards',
+    'notifications',
+  ]),
+  student: new Set<NavRoute>([
+    'dashboard',
+    'academics',
+    'lms',
+    'attendance',
+    'practice',
+    'exams',
+    'leaderboards',
+    'notifications',
+  ]),
+};
+
+function isRouteAllowedForRole(role: string | undefined, next: NavRoute): boolean {
+  if (!role) return next === 'dashboard';
+  return (ALLOWED_ROUTES_BY_ROLE[role] || ALLOWED_ROUTES_BY_ROLE.student).has(next);
+}
+
 function AuthenticatedWorkspace() {
   const { user, systemInfo, signOut } = useAuth();
   const routeStorageKey = user ? `eduvista_active_route_${user.id}` : null;
@@ -92,17 +138,24 @@ function AuthenticatedWorkspace() {
   });
   const setRoute = useCallback(
     (next: NavRoute) => {
-      setRouteState(next);
+      const safeNext = isRouteAllowedForRole(user?.role, next) ? next : 'dashboard';
+      setRouteState(safeNext);
       if (routeStorageKey && typeof window !== 'undefined') {
         try {
-          window.sessionStorage.setItem(routeStorageKey, next);
+          window.sessionStorage.setItem(routeStorageKey, safeNext);
         } catch {
           // ignore storage quota errors
         }
       }
     },
-    [routeStorageKey]
+    [routeStorageKey, user?.role]
   );
+
+  useEffect(() => {
+    if (user && !isRouteAllowedForRole(user.role, route)) {
+      setRoute('dashboard');
+    }
+  }, [user, route, setRoute]);
   const [selectedInstituteId, setSelectedInstituteId] = useState<string>('all');
   const [globalSearch, setGlobalSearch] = useState('');
   const [toast, setToast] = useState<string | null>(null);
@@ -209,7 +262,8 @@ function AuthenticatedWorkspace() {
       : institutes.find((i) => i.id === selectedInstituteId)?.name || 'Selected Institute';
 
   const renderPage = () => {
-    switch (route) {
+    const safeRoute: NavRoute = isRouteAllowedForRole(user.role, route) ? route : 'dashboard';
+    switch (safeRoute) {
       case 'institutes':
         return <InstitutesPage institutes={institutes} onRefresh={handleRefreshWorkspace} onNotify={notify} />;
       case 'students':

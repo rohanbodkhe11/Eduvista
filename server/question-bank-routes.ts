@@ -19,6 +19,7 @@ import { parseQuestionBankPdf, type ParsedBankQuestion, type ParsedChapterSummar
 import { getExtraQuestionCols, insertClassifiedQuestionBatch, MHT_CET_2026_PCM_FILENAME, MHT_CET_2026_PCM_REL_PATH, ensureMhtCet2026PcmBankImported } from './mhtcet-pcm-2026-importer.js';
 import { ensureMhtCet2026PcbBankImported, MHT_CET_2026_PCB_PAPERS } from './mhtcet-pcb-2026-importer.js';
 import { uploadPdfToSupabaseStorage } from './storage.js';
+import { validateQuestionQuality } from './question-quality.js';
 import type { AppRole, AuthUser } from '../src/types/erp.js';
 
 interface AuthedRequest extends Request {
@@ -291,6 +292,20 @@ async function insertBankQuestionWithOptions(
     'language',
     'is_ai_generated',
   ];
+  const qc = validateQuestionQuality({
+    stem: q.question_text,
+    question_type: 'single_mcq',
+    subject_name: q.subject_name,
+    chapter_name: q.chapter_name,
+    options: q.options.map((o) => ({ label: o.label, text: o.text, is_correct: q.correct_option_label === o.label })),
+    correct_option_label: q.correct_option_label,
+    explanation: q.explanation || '',
+    has_diagram: false,
+    is_ai_generated: false,
+  });
+  const effectiveFlagged = Boolean(q.is_flagged || qc.status === 'needs_review');
+  const combinedReason = [q.flag_reason, ...qc.issues].filter(Boolean).join(' | ').slice(0, 500) || null;
+
   const vals: unknown[] = [
     q.question_text,
     'single_mcq',
@@ -308,8 +323,8 @@ async function insertBankQuestionWithOptions(
     sourcePdfId,
     q.original_question_number,
     q.correct_option_label,
-    q.is_flagged,
-    q.flag_reason,
+    effectiveFlagged,
+    combinedReason,
     q.import_fingerprint,
     accountId,
     q.topic || null,
@@ -387,7 +402,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.get(
     '/api/question-bank/workspace-pdfs',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (_req, res) => {
       const items = WORKSPACE_PDF_ALLOWLIST.filter((entry) => fs.existsSync(path.resolve(process.cwd(), entry.relPath))).map(
         (entry) => {
@@ -411,7 +426,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.post(
     '/api/question-bank/imports',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     (req, res, next) => {
       if (req.is('multipart/form-data')) {
         pdfUpload.single('file')(req, res, (err) => {
@@ -624,7 +639,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.post(
     '/api/question-bank/imports/:importId/process-batch',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.importId)) {
         res.status(400).json({ error: 'Invalid import ID.' });
@@ -731,7 +746,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.post(
     '/api/question-bank/imports/:importId/retry-failed',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.importId)) {
         res.status(400).json({ error: 'Invalid import ID.' });
@@ -755,7 +770,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.get(
     '/api/question-bank/imports',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (_req, res) => {
       const pool = requirePool();
       await ensureQuestionBankImportSchema(pool);
@@ -788,7 +803,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.get(
     '/api/question-bank/imports/:importId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.importId)) {
         res.status(400).json({ error: 'Invalid import ID.' });
@@ -809,7 +824,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.get(
     '/api/question-bank/summary',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureQuestionBankImportSchema(pool);
@@ -894,7 +909,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.get(
     '/api/question-bank/questions',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureQuestionBankImportSchema(pool);
@@ -996,7 +1011,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.patch(
     '/api/question-bank/questions/:id',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid question ID.' });
@@ -1044,7 +1059,8 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
       try {
         await client.query('BEGIN');
         const exists = await client.query(
-          `SELECT id, correct_option_label, exam_name, exam_category, subject_name, chapter_name, chapter_number, standard,
+          `SELECT id, ${qCols.textCol} AS stem, question_type, explanation, correct_option_label, correct_answer_text,
+                  exam_name, exam_category, subject_name, chapter_name, chapter_number, standard, is_ai_generated,
                   ${fkCols.hasCourseId ? 'course_id,' : 'NULL::uuid AS course_id,'}
                   ${fkCols.hasSubjectId ? 'subject_id,' : 'NULL::uuid AS subject_id,'}
                   ${fkCols.hasChapterId ? 'chapter_id,' : 'NULL::uuid AS chapter_id,'}
@@ -1057,6 +1073,43 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
           await client.query('ROLLBACK');
           res.status(404).json({ error: 'Question not found.' });
           return;
+        }
+
+        // Validate effective merged question before allowing approval/publication
+        if (d.approval_status === 'approved' || d.practice_published === true) {
+          const [optsCurRes, assetsCurRes] = await Promise.all([
+            client.query(`SELECT option_label AS label, option_text AS text FROM question_options WHERE question_id = $1`, [req.params.id]),
+            client.query(`SELECT count(*)::int AS c FROM public.question_assets WHERE question_id = $1`, [req.params.id]).catch(() => ({ rows: [{ c: 0 }] })),
+          ]);
+          const effectiveOptions = d.options ? d.options : optsCurRes.rows;
+          const effectiveCorrectLabel =
+            d.correct_option_label !== undefined ? d.correct_option_label : curRow.correct_option_label;
+          const qc = validateQuestionQuality({
+            stem: d.stem ?? curRow.stem ?? '',
+            question_type: curRow.question_type || 'single_mcq',
+            subject_name: d.subject_name ?? curRow.subject_name ?? '',
+            chapter_name: d.chapter_name ?? curRow.chapter_name ?? '',
+            options: effectiveOptions.map((o: { label: string; text: string }) => ({
+              label: o.label,
+              text: o.text,
+              is_correct: effectiveCorrectLabel === o.label,
+            })),
+            correct_option_label: effectiveCorrectLabel,
+            correct_answer_text: curRow.correct_answer_text,
+            explanation: d.explanation !== undefined ? d.explanation : curRow.explanation,
+            asset_count: Number(assetsCurRes.rows[0]?.c || 0),
+            is_ai_generated: Boolean(curRow.is_ai_generated),
+            manually_verified: true,
+          });
+          if (!qc.ok) {
+            await client.query('ROLLBACK');
+            res.status(400).json({
+              error: `Question cannot be approved yet: ${qc.issues.join(' ')}`,
+              issues: qc.issues,
+              warnings: qc.warnings,
+            });
+            return;
+          }
         }
 
         const sets: string[] = [];
@@ -1187,7 +1240,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.post(
     '/api/question-bank/questions/bulk-status',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         status: z.enum(['approved', 'rejected', 'pending_review']),
@@ -1241,8 +1294,9 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         return;
       }
 
-      if (d.status === 'approved' && d.skipFlagged) {
-        conds.push(`is_flagged = false AND correct_option_label IS NOT NULL`);
+      if (d.status === 'approved') {
+        // Never allow bulk-publishing flagged or missing-answer-key questions
+        conds.push(`COALESCE(is_flagged, false) = false AND NULLIF(TRIM(COALESCE(correct_option_label, correct_answer_text, '')), '') IS NOT NULL`);
       }
 
       await ensureExamsTestsSchema(pool);
@@ -1268,7 +1322,7 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
   apiApp.post(
     '/api/question-bank/create-chapter-quiz',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         title: z.string().min(2).max(180),
@@ -1741,6 +1795,239 @@ export function registerQuestionBankRoutes(apiApp: Express, deps: QuestionBankDe
         return;
       }
       res.status(404).json({ error: 'MHT-CET PCB dataset not found.' });
+    })
+  );
+
+  // -------------------------------------------------------------------------
+  // Question Bank Quality Dashboard (Owner / Superadmin only)
+  // -------------------------------------------------------------------------
+  apiApp.get(
+    '/api/question-bank/quality-summary',
+    requireAuth,
+    requireRole('superadmin', 'owner'),
+    asyncHandler(async (req, res) => {
+      const pool = requirePool();
+      await ensureExamsTestsSchema(pool);
+      const qCols = await getQuizSchemaInfo(pool);
+      const fkCols = await getQuestionFkColumns(pool);
+
+      const user = req.user!;
+      const instituteId =
+        typeof req.query.instituteId === 'string' && req.query.instituteId !== 'all' && isValidUuid(req.query.instituteId)
+          ? req.query.instituteId
+          : null;
+      if (instituteId && !canAccessInstitute(user, instituteId)) {
+        res.status(403).json({ error: 'Unauthorized institute access.' });
+        return;
+      }
+      const examType =
+        typeof req.query.examType === 'string' && req.query.examType !== 'all' ? req.query.examType.trim() : null;
+      const subjectId =
+        typeof req.query.subjectId === 'string' && req.query.subjectId !== 'all' && isValidUuid(req.query.subjectId)
+          ? req.query.subjectId
+          : null;
+      const chapterId =
+        typeof req.query.chapterId === 'string' && req.query.chapterId !== 'all' && isValidUuid(req.query.chapterId)
+          ? req.query.chapterId
+          : null;
+      const verificationStatus =
+        typeof req.query.verificationStatus === 'string' && req.query.verificationStatus !== 'all'
+          ? req.query.verificationStatus.trim()
+          : null;
+      const limit = Math.min(Math.max(Number.parseInt(String(req.query.limit || '60'), 10) || 60, 10), 200);
+      const offset = Math.max(Number.parseInt(String(req.query.offset || '0'), 10) || 0, 0);
+
+      const conds: string[] = ['q.source_bank_question_id IS NULL'];
+      const params: unknown[] = [];
+
+      if (instituteId) {
+        params.push(instituteId);
+        // Scope to questions used in exams/quizzes belonging to this institute OR global bank questions
+        conds.push(
+          `(q.quiz_id IS NULL OR EXISTS (SELECT 1 FROM public.quizzes qz WHERE qz.id = q.quiz_id AND (qz.institute_id = $${params.length} OR qz.institute_id IS NULL)))`
+        );
+      } else if (user.role !== 'superadmin' && user.institute_ids.length > 0) {
+        params.push(user.institute_ids);
+        conds.push(
+          `(q.quiz_id IS NULL OR EXISTS (SELECT 1 FROM public.quizzes qz WHERE qz.id = q.quiz_id AND (qz.institute_id = ANY($${params.length}::uuid[]) OR qz.institute_id IS NULL)))`
+        );
+      }
+
+      if (examType) {
+        params.push(examType);
+        conds.push(`COALESCE(NULLIF(TRIM(q.exam_name), ''), NULLIF(TRIM(q.exam_category), '')) = $${params.length}`);
+      }
+      if (subjectId && fkCols.hasSubjectId) {
+        params.push(subjectId);
+        conds.push(`q.subject_id = $${params.length}`);
+      }
+      if (chapterId && fkCols.hasChapterId) {
+        params.push(chapterId);
+        conds.push(`q.chapter_id = $${params.length}`);
+      }
+      const baseWhere = conds.join(' AND ');
+
+      const [institutesRes, examsRes, subjectsRes, chaptersRes, metricsRes, dupRes] = await Promise.all([
+        user.role === 'superadmin'
+          ? pool.query(`SELECT id, name FROM public.institutes ORDER BY name ASC`)
+          : pool.query(`SELECT id, name FROM public.institutes WHERE id = ANY($1::uuid[]) ORDER BY name ASC`, [
+              user.institute_ids,
+            ]),
+        pool.query(
+          `SELECT DISTINCT COALESCE(NULLIF(TRIM(exam_name), ''), NULLIF(TRIM(exam_category), '')) AS exam_type
+           FROM public.questions
+           WHERE source_bank_question_id IS NULL
+             AND COALESCE(NULLIF(TRIM(exam_name), ''), NULLIF(TRIM(exam_category), '')) IS NOT NULL
+           ORDER BY exam_type ASC`
+        ),
+        pool.query(
+          `SELECT id, name FROM public.subjects ORDER BY name ASC`
+        ),
+        fkCols.hasSubjectId && subjectId
+          ? pool.query(`SELECT id, name, subject_id FROM public.chapters WHERE subject_id = $1 ORDER BY name ASC`, [subjectId])
+          : pool.query(`SELECT id, name, subject_id FROM public.chapters ORDER BY name ASC LIMIT 500`),
+        pool.query(
+          `SELECT
+             COUNT(*)::int AS total_imported,
+             COUNT(*) FILTER (WHERE NULLIF(TRIM(COALESCE(q.${qCols.textCol}, '')), '') IS NOT NULL AND length(TRIM(COALESCE(q.${qCols.textCol}, ''))) >= 8)::int AS successfully_extracted,
+             COUNT(*) FILTER (WHERE q.approval_status = 'approved' AND COALESCE(q.is_flagged, false) = false AND NULLIF(TRIM(COALESCE(q.correct_option_label, q.correct_answer_text, '')), '') IS NOT NULL)::int AS verified,
+             COUNT(*) FILTER (WHERE q.approval_status = 'pending_review' OR COALESCE(q.is_flagged, false) = true)::int AS requiring_review,
+             COUNT(*) FILTER (WHERE NULLIF(TRIM(COALESCE(q.correct_option_label, q.correct_answer_text, '')), '') IS NULL AND NOT EXISTS (SELECT 1 FROM public.answer_keys ak WHERE ak.question_id = q.id))::int AS missing_answers,
+             COUNT(*) FILTER (WHERE length(TRIM(COALESCE(q.explanation, ''))) < 18)::int AS missing_explanations,
+             COUNT(*) FILTER (
+               WHERE q.${qCols.textCol} ~* '\\m(fig\\.?|figure|diagram|graph|circuit|shown below|shown above|as shown|given image|following image|given diagram|given graph|following figure|ray diagram)\\M'
+                 AND NOT EXISTS (SELECT 1 FROM public.question_assets qa WHERE qa.question_id = q.id)
+             )::int AS diagram_errors,
+             COUNT(*) FILTER (WHERE q.approval_status = 'approved' AND COALESCE(q.practice_published, false) = true)::int AS published
+           FROM public.questions q
+           WHERE ${baseWhere}`,
+          params
+        ),
+        pool.query(
+          `SELECT COALESCE(SUM(cnt - 1), 0)::int AS duplicate_count
+           FROM (
+             SELECT lower(regexp_replace(TRIM(COALESCE(q.${qCols.textCol}, '')), '\\s+', ' ', 'g')) AS norm_stem,
+                    COUNT(*)::int AS cnt
+             FROM public.questions q
+             WHERE ${baseWhere}
+               AND length(TRIM(COALESCE(q.${qCols.textCol}, ''))) >= 8
+             GROUP BY norm_stem
+             HAVING COUNT(*) > 1
+           ) d`,
+          params
+        ),
+      ]);
+
+      const m = metricsRes.rows[0] || {};
+      const metrics = {
+        total_imported: Number(m.total_imported || 0),
+        successfully_extracted: Number(m.successfully_extracted || 0),
+        verified: Number(m.verified || 0),
+        requiring_review: Number(m.requiring_review || 0),
+        missing_answers: Number(m.missing_answers || 0),
+        missing_explanations: Number(m.missing_explanations || 0),
+        duplicates: Number(dupRes.rows[0]?.duplicate_count || 0),
+        diagram_errors: Number(m.diagram_errors || 0),
+        published: Number(m.published || 0),
+      };
+
+      const itemConds = [...conds];
+      const itemParams = [...params];
+      if (verificationStatus === 'verified') {
+        itemConds.push(`q.approval_status = 'approved' AND COALESCE(q.is_flagged, false) = false`);
+      } else if (verificationStatus === 'requiring_review') {
+        itemConds.push(`(q.approval_status = 'pending_review' OR COALESCE(q.is_flagged, false) = true)`);
+      } else if (verificationStatus === 'missing_answers') {
+        itemConds.push(`NULLIF(TRIM(COALESCE(q.correct_option_label, q.correct_answer_text, '')), '') IS NULL AND NOT EXISTS (SELECT 1 FROM public.answer_keys ak WHERE ak.question_id = q.id)`);
+      } else if (verificationStatus === 'missing_explanations') {
+        itemConds.push(`length(TRIM(COALESCE(q.explanation, ''))) < 18`);
+      } else if (verificationStatus === 'diagram_errors') {
+        itemConds.push(`q.${qCols.textCol} ~* '\\m(fig\\.?|figure|diagram|graph|circuit|shown below|shown above|as shown|given image|following image|given diagram|given graph|following figure|ray diagram)\\M' AND NOT EXISTS (SELECT 1 FROM public.question_assets qa WHERE qa.question_id = q.id)`);
+      } else if (verificationStatus === 'published') {
+        itemConds.push(`q.approval_status = 'approved' AND COALESCE(q.practice_published, false) = true`);
+      } else if (verificationStatus === 'rejected') {
+        itemConds.push(`q.approval_status = 'rejected'`);
+      }
+
+      itemParams.push(limit, offset);
+      const listRes = await pool.query(
+        `SELECT q.id, q.${qCols.textCol} AS stem, q.question_type,
+                COALESCE(NULLIF(TRIM(q.exam_name), ''), q.exam_category) AS exam_name,
+                q.subject_name, q.chapter_name, q.approval_status,
+                COALESCE(q.practice_published, false) AS practice_published,
+                COALESCE(q.is_flagged, false) AS is_flagged, q.flag_reason,
+                q.correct_option_label, q.correct_answer_text, q.explanation,
+                COALESCE(q.is_ai_generated, false) AS is_ai_generated,
+                (SELECT count(*)::int FROM public.question_assets qa WHERE qa.question_id = q.id) AS asset_count
+         FROM public.questions q
+         WHERE ${itemConds.join(' AND ')}
+         ORDER BY COALESCE(q.is_flagged, false) DESC,
+                  (CASE WHEN q.approval_status = 'pending_review' THEN 0 WHEN q.approval_status = 'rejected' THEN 1 ELSE 2 END) ASC,
+                  q.created_at DESC
+         LIMIT $${itemParams.length - 1} OFFSET $${itemParams.length}`,
+        itemParams
+      );
+
+      const qIds = listRes.rows.map((r) => String(r.id));
+      const optsByQ = new Map<string, Array<{ label: string; text: string }>>();
+      if (qIds.length > 0) {
+        const optsRes = await pool.query(
+          `SELECT question_id, option_label, option_text FROM public.question_options WHERE question_id = ANY($1::uuid[])`,
+          [qIds]
+        );
+        for (const o of optsRes.rows) {
+          const arr = optsByQ.get(String(o.question_id)) || [];
+          arr.push({ label: String(o.option_label || ''), text: String(o.option_text || '') });
+          optsByQ.set(String(o.question_id), arr);
+        }
+      }
+
+      const items = listRes.rows.map((r) => {
+        const opts = optsByQ.get(String(r.id)) || [];
+        const qc = validateQuestionQuality({
+          stem: String(r.stem || ''),
+          question_type: r.question_type,
+          subject_name: r.subject_name,
+          chapter_name: r.chapter_name,
+          options: opts.map((o) => ({ label: o.label, text: o.text, is_correct: r.correct_option_label === o.label })),
+          correct_option_label: r.correct_option_label,
+          correct_answer_text: r.correct_answer_text,
+          explanation: r.explanation,
+          asset_count: Number(r.asset_count || 0),
+          is_ai_generated: Boolean(r.is_ai_generated),
+          manually_verified: r.approval_status === 'approved',
+        });
+        return {
+          id: r.id,
+          stem: r.stem,
+          exam_name: r.exam_name,
+          subject_name: r.subject_name,
+          chapter_name: r.chapter_name,
+          approval_status: r.approval_status,
+          practice_published: r.practice_published,
+          is_flagged: r.is_flagged,
+          flag_reason: r.flag_reason,
+          quality_score: qc.score,
+          quality_status: qc.status,
+          issues: qc.issues,
+          warnings: qc.warnings,
+          missing_answer: qc.missing_answer,
+          missing_explanation: qc.missing_explanation,
+          diagram_error: qc.diagram_error,
+          asset_count: Number(r.asset_count || 0),
+        };
+      });
+
+      res.json({
+        metrics,
+        facets: {
+          institutes: institutesRes.rows,
+          exams: examsRes.rows.map((r) => String(r.exam_type)),
+          subjects: subjectsRes.rows,
+          chapters: chaptersRes.rows,
+        },
+        items,
+      });
     })
   );
 }

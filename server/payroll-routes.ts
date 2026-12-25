@@ -578,7 +578,7 @@ export function registerPayrollRoutes(apiApp: Express, deps: PayrollRoutesDeps) 
   apiApp.get(
     '/api/payroll/:id/receipt',
     requireAuth,
-    requireRole('superadmin', 'owner', 'teacher'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.id)) {
         res.status(400).json({ error: 'Invalid payroll record ID.' });

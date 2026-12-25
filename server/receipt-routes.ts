@@ -471,7 +471,7 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
   apiApp.get(
     '/api/receipts',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureReceiptSystemSchema(pool);
@@ -580,7 +580,7 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
   apiApp.get(
     '/api/receipts/:receiptId',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.receiptId)) {
         res.status(400).json({ error: 'Invalid receipt ID.' });
@@ -805,7 +805,7 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
   apiApp.get(
     '/api/receipts/:receiptId/download',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.receiptId)) {
         res.status(400).json({ error: 'Invalid receipt ID.' });
@@ -956,7 +956,7 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
   apiApp.post(
     '/api/fees/razorpay/create-order',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const rzp = getRazorpayConfig();
       if (!rzp.configured) {
@@ -1048,7 +1048,7 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
   apiApp.post(
     '/api/fees/razorpay/verify',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const rzp = getRazorpayConfig();
       if (!rzp.configured) {
@@ -1142,7 +1142,7 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
   apiApp.post(
     '/api/fees/razorpay/cancel',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const orderId = String(req.body?.razorpay_order_id || '').trim();
       if (!orderId) {
@@ -1397,7 +1397,7 @@ export function registerReceiptRoutes(apiApp: Express, deps: ReceiptRoutesDeps) 
   apiApp.get(
     '/api/fees/refunds/:refundId/download',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       if (!isValidUuid(req.params.refundId)) {
         res.status(400).json({ error: 'Invalid refund ID.' });

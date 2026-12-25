@@ -91,12 +91,18 @@ interface PendingAnswerItem {
 interface ReviewItem {
   question_id: string;
   stem: string;
+  chapter_name?: string;
+  question_type?: string;
   status?: string;
   is_correct: boolean;
   marks_awarded?: number;
   max_marks?: number;
   selected?: string;
   correct_answer?: string;
+  selected_option_ids?: string[];
+  correct_option_ids?: string[];
+  assets?: SafeAsset[];
+  options?: Array<{ id: string; label: string; text: string; assets?: SafeAsset[] }>;
   explanation?: string;
 }
 
@@ -1499,33 +1505,125 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
             </div>
           ) : (
             submittedResult.review.length > 0 && (
-              <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800 pt-3">
-                {submittedResult.review.map((item, idx) => (
-                  <div key={item.question_id} className="py-3 text-xs space-y-1">
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="font-medium text-[#101B3D] dark:text-white">
-                        {idx + 1}. {item.stem}
-                      </span>
-                      <span
-                        className={`font-semibold shrink-0 ${
-                          item.is_correct ? 'text-emerald-600' : item.status === 'unanswered' ? 'text-slate-500' : 'text-rose-600'
-                        }`}
-                      >
-                        {item.is_correct ? 'Correct' : item.status === 'unanswered' ? 'Unanswered' : 'Incorrect'}
-                        {typeof item.marks_awarded === 'number'
-                          ? ` (${item.marks_awarded >= 0 ? '+' : ''}${item.marks_awarded})`
-                          : ''}
-                      </span>
-                    </div>
-                    {item.selected && <div className="text-slate-500">Your answer: {item.selected}</div>}
-                    {item.correct_answer && (
-                      <div className="text-emerald-700 dark:text-emerald-400 font-medium">
-                        Correct answer: {item.correct_answer}
+              <div className="space-y-4 border-t border-slate-200 dark:border-slate-800 pt-4">
+                <div className="text-xs font-semibold text-[#101B3D] dark:text-white">
+                  Detailed Answer & Explanation Review ({submittedResult.review.length} Questions)
+                </div>
+                {submittedResult.review.map((item, idx) => {
+                  const selectedSet = new Set(item.selected_option_ids || []);
+                  const correctSet = new Set(item.correct_option_ids || []);
+                  return (
+                    <div
+                      key={item.question_id}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/30 p-4 text-xs space-y-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1 flex-1 min-w-[200px]">
+                          {item.chapter_name && (
+                            <div className="text-[11px] font-medium text-[#2563EB] dark:text-blue-400">
+                              {item.chapter_name}
+                            </div>
+                          )}
+                          <p className="font-semibold text-[#101B3D] dark:text-white leading-relaxed">
+                            Q{idx + 1}. {item.stem}
+                          </p>
+                        </div>
+                        <span
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold shrink-0 ${
+                            item.is_correct
+                              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                              : item.status === 'unanswered'
+                              ? 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                              : 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                          }`}
+                        >
+                          {item.is_correct ? 'Correct' : item.status === 'unanswered' ? 'Unanswered' : 'Incorrect'}
+                          {typeof item.marks_awarded === 'number'
+                            ? ` (${item.marks_awarded >= 0 ? '+' : ''}${item.marks_awarded}${item.max_marks ? ` / ${item.max_marks}` : ''})`
+                            : ''}
+                        </span>
                       </div>
-                    )}
-                    {item.explanation && <p className="text-slate-500 dark:text-slate-400">{item.explanation}</p>}
-                  </div>
-                ))}
+
+                      {item.assets && item.assets.length > 0 && (
+                        <div className="flex flex-wrap gap-3">
+                          {item.assets.map((a) => (
+                            <SecureAssetImage key={a.id} url={a.url} alt={a.caption || 'Question diagram'} caption={a.caption} />
+                          ))}
+                        </div>
+                      )}
+
+                      {item.options && item.options.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {item.options.map((opt) => {
+                            const isSelected = selectedSet.has(opt.id);
+                            const isCorrectOpt = correctSet.has(opt.id);
+                            let cls =
+                              'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1733] text-slate-700 dark:text-slate-200';
+                            if (isCorrectOpt) {
+                              cls =
+                                'border-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 font-medium';
+                            } else if (isSelected && !isCorrectOpt) {
+                              cls =
+                                'border-rose-400 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200';
+                            }
+                            return (
+                              <div key={opt.id} className={`rounded-lg border px-3 py-2 space-y-1.5 ${cls}`}>
+                                <div className="flex items-start justify-between gap-2">
+                                  <span>
+                                    <span className="font-bold mr-1.5">{opt.label}.</span>
+                                    {opt.text}
+                                  </span>
+                                  {isCorrectOpt && (
+                                    <span className="shrink-0 text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300">
+                                      Correct
+                                    </span>
+                                  )}
+                                  {isSelected && !isCorrectOpt && (
+                                    <span className="shrink-0 text-[10px] font-bold uppercase text-rose-700 dark:text-rose-300">
+                                      Your Choice
+                                    </span>
+                                  )}
+                                </div>
+                                {opt.assets && opt.assets.length > 0 && (
+                                  <div className="flex flex-wrap gap-2 pt-1">
+                                    {opt.assets.map((oa) => (
+                                      <SecureAssetImage
+                                        key={oa.id}
+                                        url={oa.url}
+                                        alt={oa.caption || `Option ${opt.label} diagram`}
+                                        caption={oa.caption}
+                                      />
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap gap-x-5 gap-y-1 text-[11px] pt-1">
+                        <span className="text-slate-600 dark:text-slate-300">
+                          <span className="font-semibold">Your Answer:</span> {item.selected || 'Not answered'}
+                        </span>
+                        {item.correct_answer && (
+                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                            Correct Answer: {item.correct_answer}
+                          </span>
+                        )}
+                      </div>
+
+                      {item.explanation && (
+                        <div className="rounded-lg border border-blue-200 dark:border-blue-900/50 bg-blue-50/70 dark:bg-blue-950/30 p-3 text-slate-700 dark:text-slate-200 leading-relaxed">
+                          <div className="text-[11px] font-bold text-[#2563EB] dark:text-blue-400 mb-0.5">
+                            Explanation / Solution
+                          </div>
+                          {item.explanation}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )
           )}

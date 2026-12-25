@@ -357,7 +357,7 @@ export function registerFeeUpgradeRoutes(apiApp: Express, deps: UpgradeRoutesDep
   apiApp.get(
     '/api/fees/installments',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureUpgradeSchema(pool);
@@ -472,7 +472,7 @@ export function registerFeeUpgradeRoutes(apiApp: Express, deps: UpgradeRoutesDep
   apiApp.get(
     '/api/fees/cash-requests',
     requireAuth,
-    requireRole('superadmin', 'owner', 'student'),
+    requireRole('superadmin', 'owner'),
     asyncHandler(async (req, res) => {
       const pool = requirePool();
       await ensureUpgradeSchema(pool);
@@ -503,7 +503,7 @@ export function registerFeeUpgradeRoutes(apiApp: Express, deps: UpgradeRoutesDep
   apiApp.post(
     '/api/fees/cash-requests',
     requireAuth,
-    requireRole('student', 'owner', 'superadmin'),
+    requireRole('owner', 'superadmin'),
     asyncHandler(async (req, res) => {
       const schema = z.object({
         fee_account_id: z.string().uuid(),

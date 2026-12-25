@@ -46,6 +46,14 @@ export function NotificationsPage({ role, notifications, onRefresh, onNotify }: 
     onRefresh();
   };
 
+  const isOwnerOrAdmin = role === 'superadmin' || role === 'owner';
+  const visibleNotifications = isOwnerOrAdmin
+    ? notifications
+    : notifications.filter((n) => {
+        const text = `${n.title || ''} ${n.body || ''}`.toLowerCase();
+        return !/\b(fee|fees|receipt|installment|payment|refund|payroll|salary)\b/.test(text);
+      });
+
   return (
     <div className="space-y-6">
       <div>
@@ -55,7 +63,7 @@ export function NotificationsPage({ role, notifications, onRefresh, onNotify }: 
         </p>
       </div>
 
-      {(role === 'superadmin' || role === 'owner' || role === 'teacher') && (
+      {isOwnerOrAdmin && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <form onSubmit={handleBroadcast} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
             <h2 className="font-display text-base font-semibold">Post In-App Announcement</h2>
@@ -95,10 +103,10 @@ export function NotificationsPage({ role, notifications, onRefresh, onNotify }: 
       )}
 
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800">
-        {notifications.length === 0 ? (
+        {visibleNotifications.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-400">No notifications yet.</div>
         ) : (
-          notifications.map((n) => (
+          visibleNotifications.map((n) => (
             <div key={n.id} className="p-4 flex items-start justify-between gap-4">
               <div className="flex items-start gap-3">
                 <Bell className={`h-4 w-4 mt-1 shrink-0 ${n.is_read ? 'text-slate-400' : 'text-blue-600'}`} />

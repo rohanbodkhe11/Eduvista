@@ -59,6 +59,7 @@ async function runFolderSchema(pool: Pool): Promise<void> {
     `ALTER TABLE public.study_materials ADD COLUMN IF NOT EXISTS class_standard text`,
     `ALTER TABLE public.study_materials ADD COLUMN IF NOT EXISTS batch_ids uuid[] NOT NULL DEFAULT '{}'::uuid[]`,
     `ALTER TABLE public.study_materials ADD COLUMN IF NOT EXISTS custom_folder_id uuid REFERENCES public.study_material_folders(id) ON DELETE SET NULL`,
+    `ALTER TABLE public.study_materials ADD COLUMN IF NOT EXISTS created_by_account_id uuid`,
     `ALTER TABLE public.study_materials ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()`,
   ];
   for (const sql of alters) {
@@ -515,7 +516,7 @@ export function registerStudyMaterialFolderRoutes(apiApp: Express, deps: StudyMa
       }
       const pool = requirePool();
       await ensureStudyMaterialFolderSchema(pool);
-      const fRes = await pool.query('SELECT id, institute_ids FROM public.study_material_folders WHERE id = $1', [req.params.id]);
+      const fRes = await pool.query('SELECT id, institute_ids, created_by_account_id FROM public.study_material_folders WHERE id = $1', [req.params.id]);
       const folder = fRes.rows[0];
       if (!folder) {
         res.status(404).json({ error: 'Folder not found.' });
@@ -524,6 +525,10 @@ export function registerStudyMaterialFolderRoutes(apiApp: Express, deps: StudyMa
       const fInsts: string[] = Array.isArray(folder.institute_ids) ? folder.institute_ids : [];
       if (req.user!.role !== 'superadmin' && fInsts.length > 0 && !fInsts.some((id) => canAccessInstitute(req.user!, id))) {
         res.status(403).json({ error: 'Unauthorized to delete this folder.' });
+        return;
+      }
+      if (req.user!.role === 'teacher' && (!folder.created_by_account_id || String(folder.created_by_account_id) !== String(req.user!.id))) {
+        res.status(403).json({ error: 'You can only delete folders you created.' });
         return;
       }
       await pool.query('DELETE FROM public.study_material_folders WHERE id = $1', [folder.id]);
@@ -573,7 +578,8 @@ export function registerStudyMaterialFolderRoutes(apiApp: Express, deps: StudyMa
       await ensureStudyMaterialFolderSchema(pool);
 
       const curRes = await pool.query(
-        `SELECT m.id, coalesce((SELECT array_agg(mv.institute_id) FROM public.material_visibility mv WHERE mv.material_id = m.id), '{}'::uuid[]) AS institute_ids
+        `SELECT m.id, m.created_by_account_id,
+                coalesce((SELECT array_agg(mv.institute_id) FROM public.material_visibility mv WHERE mv.material_id = m.id), '{}'::uuid[]) AS institute_ids
          FROM public.study_materials m WHERE m.id = $1`,
         [req.params.id]
       );
@@ -585,6 +591,10 @@ export function registerStudyMaterialFolderRoutes(apiApp: Express, deps: StudyMa
       const curInsts: string[] = Array.isArray(cur.institute_ids) ? cur.institute_ids : [];
       if (req.user!.role !== 'superadmin' && !curInsts.some((id) => canAccessInstitute(req.user!, id))) {
         res.status(403).json({ error: 'Unauthorized to edit this material.' });
+        return;
+      }
+      if (req.user!.role === 'teacher' && (!cur.created_by_account_id || String(cur.created_by_account_id) !== String(req.user!.id))) {
+        res.status(403).json({ error: 'You can only edit study materials you uploaded.' });
         return;
       }
       if (d.institute_ids && d.institute_ids.some((id) => !canAccessInstitute(req.user!, id))) {

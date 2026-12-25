@@ -9,6 +9,7 @@ import {
   Download,
   FilePlus2,
   FileText,
+  Globe,
   History,
   LayoutDashboard,
   Loader2,
@@ -42,11 +43,13 @@ import { ExamActivityTimelineModal } from './ExamActivityTimelineModal';
 import { PracticeAdminPanel } from '../practice/PracticeAdminPanel';
 import { QuestionQualityDashboard } from '../ai-quiz/QuestionQualityDashboard';
 import { AiAuditPyqHub } from '../ai-audit/AiAuditPyqHub';
+import { OnlinePyqImporter } from '../ai-audit/OnlinePyqImporter';
 
 export type ExamsHubSection =
   | 'dashboard'
   | 'create'
   | 'bank'
+  | 'online-pyq'
   | 'ai-audit'
   | 'quality'
   | 'practice'
@@ -394,6 +397,7 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
     { id: 'dashboard', label: 'Exam Dashboard', icon: LayoutDashboard },
     { id: 'create', label: 'Create New Exam', icon: FilePlus2 },
     { id: 'bank', label: 'Question Bank', icon: Database },
+    { id: 'online-pyq', label: 'Online PYQ Importer', icon: Globe },
     { id: 'ai-audit', label: 'AI Audit & PYQ Import', icon: Sparkles },
     { id: 'quality', label: 'Quality Dashboard', icon: ShieldAlert },
     { id: 'practice', label: 'Chapterwise Practice', icon: BookOpenCheck },
@@ -642,7 +646,13 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
           courses={courses}
           batches={batches}
           onNotify={onNotify}
+          onOpenOnlineImporter={() => setSection('online-pyq')}
         />
+      )}
+
+      {/* 3a. AUTOMATIC ONLINE PYQ IMPORTER */}
+      {section === 'online-pyq' && (
+        <OnlinePyqImporter onNotify={onNotify} onOpenBank={() => setSection('bank')} />
       )}
 
       {/* 3b. AI QUESTION BANK AUDIT & PYQ IMPORT */}

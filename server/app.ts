@@ -47,6 +47,7 @@ import { registerChapterwisePracticeRoutes } from './chapterwise-practice-routes
 import { registerChapterPracticeRoutes } from './chapter-practice-routes.js';
 import { registerBulkPublishRoutes } from './bulk-publish-routes.js';
 import { registerAiAuditPyqRoutes } from './ai-audit-pyq-routes.js';
+import { registerOnlinePyqRoutes } from './online-pyq-routes.js';
 import {
   ensurePerformanceIndexes,
   getServerCache,
@@ -4032,6 +4033,14 @@ registerAiAuditPyqRoutes(apiApp, {
   requireAuth,
   requireRole,
   canAccessInstitute,
+  isValidUuid,
+  asyncHandler,
+});
+
+registerOnlinePyqRoutes(apiApp, {
+  requirePool,
+  requireAuth,
+  requireRole,
   isValidUuid,
   asyncHandler,
 });

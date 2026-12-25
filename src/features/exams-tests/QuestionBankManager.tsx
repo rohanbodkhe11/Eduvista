@@ -9,6 +9,7 @@ import {
   Database,
   Edit3,
   FileText,
+  Globe,
   Image as ImageIcon,
   Loader2,
   Plus,
@@ -87,6 +88,7 @@ interface Props {
   institutes?: Institute[];
   courses?: Course[];
   batches?: Batch[];
+  onOpenOnlineImporter?: () => void;
 }
 
 const QUESTION_TYPES = [
@@ -99,9 +101,15 @@ const QUESTION_TYPES = [
   'descriptive',
 ] as const;
 
-export function QuestionBankManager({ onNotify, institutes = [], courses = [], batches = [] }: Props) {
+export function QuestionBankManager({
+  onNotify,
+  institutes = [],
+  courses = [],
+  batches = [],
+  onOpenOnlineImporter,
+}: Props) {
   const { user } = useAuth();
-  const canBulkPublish = user?.role === 'superadmin' || user?.role === 'owner' || user?.role === 'teacher';
+  const canBulkPublish = user?.role === 'superadmin' || user?.role === 'owner';
   const [bulkPublishOpen, setBulkPublishOpen] = useState(false);
 
   const [summary, setSummary] = useState<BankSummary | null>(null);
@@ -468,6 +476,15 @@ export function QuestionBankManager({ onNotify, institutes = [], courses = [], b
               <Archive className="h-3.5 w-3.5" />
               {showArchived ? 'Showing Archived' : `Show Archived (${summary?.archived_questions ?? 0})`}
             </button>
+            {canBulkPublish && onOpenOnlineImporter && (
+              <button
+                type="button"
+                onClick={onOpenOnlineImporter}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2563EB]/40 bg-[#2563EB]/10 px-3.5 py-2 text-xs font-semibold text-[#2563EB] hover:bg-[#2563EB]/15"
+              >
+                <Globe className="h-3.5 w-3.5" /> Online PYQ Importer
+              </button>
+            )}
             {canBulkPublish && (
               <button
                 type="button"

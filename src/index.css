@@ -548,3 +548,21 @@
     z-index: 99999;
   }
 }
+
+.strict-exam-content {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.strict-exam-content img {
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+
+.strict-exam-content input,
+.strict-exam-content textarea {
+  -webkit-touch-callout: default;
+  -webkit-user-select: text;
+  user-select: text;
+}

@@ -204,6 +204,8 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
   const [warningModal, setWarningModal] = useState<WarningNotice | null>(null);
   const [securityToast, setSecurityToast] = useState<string | null>(null);
   const [watermarkNonce, setWatermarkNonce] = useState(0);
+  const [watermarkTick, setWatermarkTick] = useState(() => Date.now());
+  const [privacyShieldReason, setPrivacyShieldReason] = useState<string | null>(null);
 
   const attemptRef = useRef<ActiveAttempt | null>(null);
   const answersRef = useRef<Record<string, string[]>>({});
@@ -214,10 +216,25 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
   const submittingRef = useRef(false);
   const watermarkRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const shieldTimerRef = useRef<number | null>(null);
   const lastBlurCheckRef = useRef<number>(0);
   const lastOrientationChangeRef = useRef<number>(0);
+  const lastMultiTouchRef = useRef<number>(0);
   const deviceEnvRef = useRef(detectExamDeviceEnvironment());
   const deviceEnv = deviceEnvRef.current;
+
+  const triggerPrivacyShield = useCallback((reason: string, autoClearMs?: number) => {
+    setPrivacyShieldReason(reason);
+    if (shieldTimerRef.current) {
+      window.clearTimeout(shieldTimerRef.current);
+      shieldTimerRef.current = null;
+    }
+    if (autoClearMs && autoClearMs > 0) {
+      shieldTimerRef.current = window.setTimeout(() => {
+        setPrivacyShieldReason((cur) => (cur === reason ? null : cur));
+      }, autoClearMs);
+    }
+  }, []);
 
   attemptRef.current = attempt;
   answersRef.current = answers;
@@ -807,8 +824,12 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
       const doc = document as Document & { webkitHidden?: boolean };
       const isHidden = Boolean(document.hidden || doc.webkitHidden);
       if (isHidden) {
+        if (policy.strict_mode) {
+          triggerPrivacyShield('Examination content is hidden while you are away from this tab or app.');
+        }
         reportSecurityEvent('tab_hidden', { source: 'visibilitychange' });
       } else {
+        setPrivacyShieldReason(null);
         reportSecurityEvent('tab_returned', { source: 'visibilitychange' });
       }
     };
@@ -826,11 +847,31 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
       if (env.is_mobile && now - lastOrientationChangeRef.current < 1600) return;
       if (env.is_mobile && isEditableTarget(document.activeElement)) return;
       lastBlurCheckRef.current = now;
+      if (policy.strict_mode) {
+        triggerPrivacyShield('Examination paused while window/screen is unfocused.');
+      }
       window.setTimeout(() => {
         if (!document.hasFocus() && attemptRef.current && !submittingRef.current) {
           reportSecurityEvent('window_blur', { source: 'blur' });
         }
       }, 300);
+    };
+
+    const onFocus = () => {
+      setPrivacyShieldReason(null);
+    };
+
+    // Detect 3-finger screenshot gestures common on Android (OnePlus, Xiaomi, Oppo, Realme, Vivo)
+    const onTouchStart = (e: TouchEvent) => {
+      if (!policy.strict_mode) return;
+      if (e.touches && e.touches.length >= 3) {
+        const now = Date.now();
+        if (now - lastMultiTouchRef.current < 2000) return;
+        lastMultiTouchRef.current = now;
+        triggerPrivacyShield('Multi-finger screenshot gesture detected. Content hidden for security.', 2800);
+        showQuickToast('Screenshots are prohibited during this examination.');
+        reportSecurityEvent('display_capture_signal', { source: 'multi_touch_gesture' });
+      }
     };
 
     const onOrientationChange = () => {
@@ -854,10 +895,14 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     };
 
     const onPageHide = () => {
+      if (policy.strict_mode) {
+        triggerPrivacyShield('Examination content hidden while leaving the page.');
+      }
       reportSecurityEvent('page_hide', { source: 'pagehide' });
     };
 
     const onBeforePrint = () => {
+      triggerPrivacyShield('Printing is disabled during this examination.', 2500);
       showQuickToast('Printing is disabled during this examination.');
       reportSecurityEvent('before_print_attempt', { source: 'beforeprint' });
     };
@@ -913,6 +958,7 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
 
       if (ctrl && (key === 'p' || key === 's')) {
         e.preventDefault();
+        if (key === 'p') triggerPrivacyShield('Printing is disabled during this examination.', 2500);
         showQuickToast(key === 'p' ? 'Printing is disabled during the examination.' : 'Saving the exam page is disabled.');
         reportSecurityEvent(key === 'p' ? 'print_attempt' : 'save_attempt', { key: `ctrl+${key}` });
         return;
@@ -938,15 +984,21 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
         }
       }
 
-      if (e.key === 'PrintScreen' && policy.strict_mode) {
+      // Desktop screenshot shortcuts: PrintScreen, Win+Shift+S, macOS Cmd+Shift+3/4/5
+      const isMacShot = e.metaKey && e.shiftKey && (key === '3' || key === '4' || key === '5');
+      const isWinSnip = (e.metaKey || e.ctrlKey) && e.shiftKey && key === 's';
+      if ((e.key === 'PrintScreen' || isMacShot || isWinSnip) && policy.strict_mode) {
+        triggerPrivacyShield('Screenshot shortcut detected. Examination content hidden.', 2800);
         showQuickToast('Screenshots are prohibited by examination rules.');
-        reportSecurityEvent('display_capture_signal', { key: 'PrintScreen' });
+        reportSecurityEvent('display_capture_signal', { key: e.key === 'PrintScreen' ? 'PrintScreen' : `shortcut_${key}` });
       }
     };
 
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('webkitvisibilitychange', onVisibility);
     window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('orientationchange', onOrientationChange);
     document.addEventListener('fullscreenchange', onFullscreenChange);
     document.addEventListener('webkitfullscreenchange', onFullscreenChange);
@@ -964,11 +1016,18 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
 
     return () => {
       document.body.classList.remove('exam-strict-active');
+      if (shieldTimerRef.current) {
+        window.clearTimeout(shieldTimerRef.current);
+        shieldTimerRef.current = null;
+      }
+      setPrivacyShieldReason(null);
       if (nativeActivated) disableNativeExamSecurity();
       unsubscribeNative();
       document.removeEventListener('visibilitychange', onVisibility);
       document.removeEventListener('webkitvisibilitychange', onVisibility);
       window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('touchstart', onTouchStart);
       window.removeEventListener('orientationchange', onOrientationChange);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
@@ -984,7 +1043,7 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
       document.removeEventListener('selectstart', onSelectStart);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [attempt, reportSecurityEvent, showQuickToast]);
+  }, [attempt, reportSecurityEvent, showQuickToast, triggerPrivacyShield]);
 
   // Watermark tamper deterrent via MutationObserver
   useEffect(() => {
@@ -1078,13 +1137,24 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     await persistAnswer(qId, [], '', Boolean(marked[qId]));
   };
 
+  // Refresh forensic watermark timestamp every 30s during active exam
+  useEffect(() => {
+    if (!attempt?.security?.enable_watermark) return;
+    const t = window.setInterval(() => setWatermarkTick(Date.now()), 30000);
+    return () => window.clearInterval(t);
+  }, [attempt?.security?.enable_watermark]);
+
   const watermarkText = useMemo(() => {
     if (!attempt) return '';
     const who = attempt.student_identifier
       ? `${attempt.student_identifier.name} • ${attempt.student_identifier.code}`
       : 'Candidate';
-    return `${who} • ${attempt.quiz.title}`;
-  }, [attempt]);
+    const stamp = new Date(watermarkTick).toLocaleTimeString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return `${who} • ${attempt.quiz.title} • ${stamp}`;
+  }, [attempt, watermarkTick]);
 
   // Prefetch diagrams for the current question and upcoming questions in the background
   useEffect(() => {
@@ -1175,22 +1245,46 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     return (
       <div
         className={`fixed inset-0 z-50 h-[100dvh] w-full bg-slate-100 dark:bg-[#070D1F] overflow-y-auto ${
-          policy?.disable_copy_paste ? 'select-none' : ''
+          policy?.disable_copy_paste || policy?.strict_mode ? 'strict-exam-content select-none' : ''
         }`}
       >
-        {/* Subtle Student Watermark Overlay */}
+        {/* Instant Browser Privacy Shield Curtain (focus loss, notification shade, 3-finger swipe, screenshot shortcuts) */}
+        {privacyShieldReason && (
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[80] flex items-center justify-center bg-[#0B1228] p-6 text-center text-white"
+          >
+            <div className="max-w-md space-y-4">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-amber-500/20 text-amber-300">
+                <ShieldAlert className="h-7 w-7" />
+              </div>
+              <h2 className="font-display text-lg font-bold">Screen Protected</h2>
+              <p className="text-sm text-slate-300 leading-relaxed">{privacyShieldReason}</p>
+              <button
+                type="button"
+                onClick={() => setPrivacyShieldReason(null)}
+                className="inline-flex items-center justify-center rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-500"
+              >
+                Return to Examination
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Forensic Timestamped Student Watermark Overlay (visible in any captured screenshot/photo) */}
         {policy?.enable_watermark && (
           <div
             key={watermarkNonce}
             ref={watermarkRef}
             aria-hidden="true"
-            className="pointer-events-none fixed inset-0 z-10 overflow-hidden opacity-[0.06] select-none"
+            className="pointer-events-none fixed inset-0 z-10 overflow-hidden opacity-[0.11] select-none"
           >
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-12 gap-y-24 -rotate-12 scale-125 p-8">
-              {Array.from({ length: 18 }).map((_, i) => (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-10 gap-y-20 -rotate-12 scale-125 p-6">
+              {Array.from({ length: 24 }).map((_, i) => (
                 <div
                   key={i}
-                  className="text-xs sm:text-sm font-bold tracking-wide text-slate-900 dark:text-white whitespace-nowrap truncate"
+                  className="text-[11px] sm:text-xs font-bold tracking-wide text-slate-900 dark:text-white whitespace-nowrap truncate"
                 >
                   {watermarkText}
                 </div>

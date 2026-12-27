@@ -162,6 +162,21 @@ export function ExamSecuritySettingsSection({
                 <div className="text-[11px] text-slate-500">Logs tab switches, fullscreen exits & attempts server-side.</div>
               </div>
             </label>
+            <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-slate-200 cursor-pointer hover:border-slate-300 sm:col-span-2">
+              <input
+                type="checkbox"
+                checked={Boolean(value.allow_mobile_auto_submit)}
+                disabled={!value.strict_mode || !value.auto_submit_on_max_warnings}
+                onChange={(e) => toggle('allow_mobile_auto_submit', e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-indigo-600"
+              />
+              <div>
+                <div className="text-xs font-semibold text-slate-800">Allow Auto-Submit on Mobile Browser Warnings</div>
+                <div className="text-[11px] text-slate-500">
+                  Off by default so unreliable mobile browser signals (notifications, keyboard focus, rotation) only warn &amp; log for faculty review instead of auto-submitting. Verified native Android APK violations still follow your main warning policy.
+                </div>
+              </div>
+            </label>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
@@ -203,7 +218,7 @@ export function ExamSecuritySettingsSection({
           <div className="flex items-start gap-2 rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-[11px] text-slate-600">
             <Info className="w-3.5 h-3.5 text-slate-500 mt-0.5 shrink-0" />
             <span>
-              Browser security controls act as deterrents and activity signals for review. No website can guarantee blocking operating-system screenshots, external cameras, or external recording software.
+              Desktop browsers monitor fullscreen, focus, and clipboard actions. Mobile browsers (Android Chrome, iOS/iPad Safari) cannot block OS-level screenshots or screen recording; hardware screenshot blocking requires the native Android APK with FLAG_SECURE enabled.
             </span>
           </div>
         </div>

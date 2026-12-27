@@ -38,6 +38,13 @@ import { EduVistaDocumentFooter, EduVistaDocumentHeader } from '../../components
 import { SecureAssetImage, prefetchSecureAssets } from '../exams-tests/SecureAssetImage';
 import { ExamSecuritySettingsSection } from '../exams-tests/ExamSecuritySettingsSection';
 import { StrictExamInstructions, type PrecheckExamData } from '../exams-tests/StrictExamInstructions';
+import {
+  detectExamDeviceEnvironment,
+  disableNativeExamSecurity,
+  enableNativeExamSecurity,
+  isDocumentFullscreen,
+  subscribeNativeSecurityEvents,
+} from '../../utils/examDeviceSecurity';
 
 interface SafeAsset {
   id: string;
@@ -122,11 +129,14 @@ interface EventApiResponse {
   recorded?: boolean;
   coalesced?: boolean;
   is_violation?: boolean;
+  unreliable_mobile_signal?: boolean;
   violation_count?: number;
+  warning_count?: number;
   max_warnings?: number;
   warning_number?: number | null;
   should_auto_submit?: boolean;
   auto_submit_policy?: boolean;
+  allow_mobile_auto_submit?: boolean;
 }
 
 const DRAFT_PREFIX = 'eduvista_exam_draft_';
@@ -205,6 +215,9 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
   const watermarkRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const lastBlurCheckRef = useRef<number>(0);
+  const lastOrientationChangeRef = useRef<number>(0);
+  const deviceEnvRef = useRef(detectExamDeviceEnvironment());
+  const deviceEnv = deviceEnvRef.current;
 
   attemptRef.current = attempt;
   answersRef.current = answers;
@@ -265,8 +278,11 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
 
   const exitFullscreenSafe = useCallback(() => {
     try {
+      const doc = document as Document & { webkitExitFullscreen?: () => Promise<void> | void };
       if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === 'function' && isDocumentFullscreen()) {
+        doc.webkitExitFullscreen();
       }
     } catch {
       // ignore
@@ -275,10 +291,15 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
 
   const requestFullscreenSafe = useCallback(async (): Promise<boolean> => {
     try {
+      const env = deviceEnvRef.current;
+      if (!env.supports_fullscreen) {
+        setFullscreenNotice(null);
+        return false;
+      }
       const el = document.documentElement as HTMLElement & {
         webkitRequestFullscreen?: () => Promise<void> | void;
       };
-      if (document.fullscreenElement) {
+      if (isDocumentFullscreen()) {
         setIsFullscreen(true);
         setFullscreenNotice(null);
         return true;
@@ -295,10 +316,10 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
         setFullscreenNotice(null);
         return true;
       }
-      setFullscreenNotice('Fullscreen mode is not supported on this browser or device. Stay on this page until submission.');
+      setFullscreenNotice(null);
       return false;
     } catch {
-      setFullscreenNotice('Fullscreen permission was denied. Please click "Enter Fullscreen" to continue in distraction-free mode.');
+      setFullscreenNotice('Fullscreen permission was denied. Please tap "Enter Fullscreen" to continue in distraction-free mode.');
       return false;
     }
   }, []);
@@ -461,6 +482,7 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
         clearDraft(active.attempt_id);
         pendingRef.current = {};
         setPendingCount(0);
+        disableNativeExamSecurity();
         exitFullscreenSafe();
         setAttempt(null);
         setSubmittedResult(res);
@@ -489,16 +511,24 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
       const policy = active.security;
       if (!policy?.strict_mode && !policy?.enable_activity_monitoring) return;
 
+      const env = deviceEnvRef.current;
       try {
         const res = await apiRequest<EventApiResponse>(`/api/exams/attempts/${active.attempt_id}/events`, {
           method: 'POST',
           body: JSON.stringify({
             event_type: eventType,
+            device_type: env.device_type,
+            browser: env.browser,
+            os_name: env.os_name,
+            protection_level: env.protection_level,
             metadata: {
               ...metadata,
               viewport_w: window.innerWidth,
               viewport_h: window.innerHeight,
-              fullscreen: Boolean(document.fullscreenElement),
+              screen_w: window.screen?.width || 0,
+              screen_h: window.screen?.height || 0,
+              fullscreen: isDocumentFullscreen(),
+              fullscreen_supported: env.supports_fullscreen,
               visibility: document.visibilityState,
               online: navigator.onLine,
             },
@@ -512,6 +542,19 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
         if (res.is_violation && typeof res.warning_number === 'number') {
           const max = res.max_warnings || policy?.max_tab_warnings || 3;
           const n = res.warning_number;
+          const eventMsg =
+            eventType === 'screenshot_detected'
+              ? 'A screenshot attempt was detected by your device. Screenshots are strictly prohibited during this examination.'
+              : eventType === 'screen_recording_detected'
+                ? 'Screen recording was detected on your device. Please stop recording immediately.'
+                : eventType === 'multi_window_entered'
+                  ? 'Split-screen or multi-window mode was detected. Please return the examination to full window.'
+                  : eventType === 'app_backgrounded'
+                    ? 'You moved the examination app to the background. Please stay inside the exam until submission.'
+                    : n === 1
+                      ? 'You left the examination window or switched tabs/apps. Please stay on this page until you submit.'
+                      : 'Another examination rule violation has been recorded. Continued violations may lead to automatic submission.';
+
           if (n >= max) {
             if (res.should_auto_submit && policy?.auto_submit_on_max_warnings) {
               setWarningModal({
@@ -527,24 +570,19 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
             } else {
               setWarningModal({
                 title: `Final Warning (${n}/${max})`,
-                message: 'You have reached the maximum allowed rule violation warnings. This event has been recorded for faculty review.',
+                message:
+                  env.protection_level === 'mobile_browser_limited'
+                    ? 'You have reached the warning limit. Because mobile browser signals can vary, your exam was not auto-submitted — all events are recorded for faculty review.'
+                    : 'You have reached the maximum allowed rule violation warnings. This event has been recorded for faculty review.',
                 count: n,
                 max,
                 isFinal: true,
               });
             }
-          } else if (n === 1) {
-            setWarningModal({
-              title: `Warning ${n}/${max}`,
-              message: 'You left the examination window or switched tabs. Please stay on this page until you submit.',
-              count: n,
-              max,
-              isFinal: false,
-            });
           } else {
             setWarningModal({
               title: `Warning ${n}/${max}`,
-              message: 'Another examination rule violation has been recorded. Continued violations may lead to automatic submission.',
+              message: eventMsg,
               count: n,
               max,
               isFinal: false,
@@ -586,7 +624,8 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     setStartingExam(true);
     setPrecheckError(null);
 
-    const requiresFs = Boolean(precheck.exam.security?.require_fullscreen);
+    const env = deviceEnvRef.current;
+    const requiresFs = Boolean(precheck.exam.security?.require_fullscreen) && env.supports_fullscreen;
     let fsEntered = true;
     if (requiresFs) {
       fsEntered = await requestFullscreenSafe();
@@ -621,18 +660,20 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
       setTextAnswers(mergedText);
       setMarked(mergedMarked);
       setVisited(res.questions[0] ? { [res.questions[0].id]: true } : {});
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      setIsFullscreen(isDocumentFullscreen());
       autoSubmittedRef.current = false;
       submittingRef.current = false;
 
       if (requiresFs && !fsEntered) {
-        setFullscreenNotice('Fullscreen was denied or unsupported by your browser. Click "Enter Fullscreen" to resume fullscreen mode.');
+        setFullscreenNotice('Fullscreen was denied by your browser. Tap "Enter Fullscreen" to resume fullscreen mode.');
         reportSecurityEvent('fullscreen_denied', { source: 'start' });
       } else if (fsEntered && requiresFs) {
         setFullscreenNotice(null);
         setTimeout(() => {
           reportSecurityEvent('fullscreen_entered', { source: 'start' });
         }, 300);
+      } else {
+        setFullscreenNotice(null);
       }
 
       if (res.reconnected) {
@@ -694,47 +735,120 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     };
   }, [attempt, flushPendingAnswers]);
 
-  // Anti-cheating listeners during active exam
+  // Cross-device anti-cheating & native bridge listeners during active exam
   useEffect(() => {
     if (!attempt) return;
+    const env = deviceEnvRef.current;
     const policy = attempt.security || {
       strict_mode: false,
       require_fullscreen: false,
       max_tab_warnings: 3,
       auto_submit_on_max_warnings: true,
+      allow_mobile_auto_submit: false,
       disable_copy_paste: false,
       disable_context_menu: false,
       enable_watermark: false,
       enable_activity_monitoring: false,
     };
 
+    // Enable CSS print shield during active strict exam
+    if (policy.strict_mode || policy.disable_copy_paste) {
+      document.body.classList.add('exam-strict-active');
+    }
+
+    // Activate native Android FLAG_SECURE / iOS WKWebView monitoring when available
+    let nativeActivated = false;
+    if (policy.strict_mode) {
+      nativeActivated = enableNativeExamSecurity();
+      if (nativeActivated) {
+        reportSecurityEvent('native_security_enabled', { source: 'native_bridge', native_bridge: true });
+      } else if (env.is_mobile || env.is_webview) {
+        reportSecurityEvent('native_security_unavailable', { source: 'browser_fallback', native_bridge: false });
+      }
+    }
+
+    const unsubscribeNative = subscribeNativeSecurityEvents((payload) => {
+      if (payload.event_type === 'screenshot_detected') {
+        showQuickToast('Screenshot blocked/detected by device security.');
+      } else if (payload.event_type === 'screen_recording_detected') {
+        showQuickToast('Screen recording detected. Stop recording immediately.');
+      } else if (payload.event_type === 'multi_window_entered') {
+        showQuickToast('Split-screen / multi-window mode is prohibited during strict exams.');
+      }
+      reportSecurityEvent(payload.event_type, {
+        source: payload.source || 'native_bridge',
+        reason: payload.reason,
+        is_recording: payload.is_recording,
+        native_bridge: true,
+      });
+    });
+
+    // Guard Android hardware back button & mobile swipe-back gesture
+    if (policy.strict_mode && typeof window.history.pushState === 'function') {
+      try {
+        window.history.pushState({ eduvistaExamGuard: true, attemptId: attempt.attempt_id }, '');
+      } catch {
+        // ignore
+      }
+    }
+
+    const onPopState = () => {
+      if (!attemptRef.current || submittingRef.current || !policy.strict_mode) return;
+      try {
+        window.history.pushState({ eduvistaExamGuard: true, attemptId: attempt.attempt_id }, '');
+      } catch {
+        // ignore
+      }
+      showQuickToast('Back navigation is blocked during an active examination. Use Submit Exam when finished.');
+      reportSecurityEvent('back_navigation_attempt', { source: 'popstate' });
+    };
+
     const onVisibility = () => {
-      if (document.hidden) {
+      const doc = document as Document & { webkitHidden?: boolean };
+      const isHidden = Boolean(document.hidden || doc.webkitHidden);
+      if (isHidden) {
         reportSecurityEvent('tab_hidden', { source: 'visibilitychange' });
       } else {
         reportSecurityEvent('tab_returned', { source: 'visibilitychange' });
       }
     };
 
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName.toLowerCase();
+      return tag === 'input' || tag === 'textarea' || target.isContentEditable;
+    };
+
     const onBlur = () => {
       const now = Date.now();
       if (now - lastBlurCheckRef.current < 800) return;
+      // Avoid false-positives on mobile soft-keyboard opening or device rotation
+      if (env.is_mobile && now - lastOrientationChangeRef.current < 1600) return;
+      if (env.is_mobile && isEditableTarget(document.activeElement)) return;
       lastBlurCheckRef.current = now;
       window.setTimeout(() => {
         if (!document.hasFocus() && attemptRef.current && !submittingRef.current) {
           reportSecurityEvent('window_blur', { source: 'blur' });
         }
-      }, 250);
+      }, 300);
+    };
+
+    const onOrientationChange = () => {
+      lastOrientationChangeRef.current = Date.now();
+      reportSecurityEvent('orientation_change', {
+        source: 'orientationchange',
+        orientation: window.innerWidth > window.innerHeight ? 'landscape' : 'portrait',
+      });
     };
 
     const onFullscreenChange = () => {
-      const activeFs = Boolean(document.fullscreenElement);
+      const activeFs = isDocumentFullscreen();
       setIsFullscreen(activeFs);
       if (activeFs) {
         setFullscreenNotice(null);
         reportSecurityEvent('fullscreen_entered', { source: 'fullscreenchange' });
-      } else if (policy.require_fullscreen || policy.strict_mode) {
-        setFullscreenNotice('You exited fullscreen mode. Click "Enter Fullscreen" to return to fullscreen.');
+      } else if (env.supports_fullscreen && (policy.require_fullscreen || policy.strict_mode)) {
+        setFullscreenNotice('You exited fullscreen mode. Tap "Enter Fullscreen" to return to fullscreen.');
         reportSecurityEvent('fullscreen_exited', { source: 'fullscreenchange' });
       }
     };
@@ -743,15 +857,14 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
       reportSecurityEvent('page_hide', { source: 'pagehide' });
     };
 
+    const onBeforePrint = () => {
+      showQuickToast('Printing is disabled during this examination.');
+      reportSecurityEvent('before_print_attempt', { source: 'beforeprint' });
+    };
+
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
-    };
-
-    const isEditableTarget = (target: EventTarget | null): boolean => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName.toLowerCase();
-      return tag === 'input' || tag === 'textarea' || target.isContentEditable;
     };
 
     const onCopy = (e: ClipboardEvent) => {
@@ -779,7 +892,7 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     const onContextMenu = (e: MouseEvent) => {
       if (!policy.disable_context_menu) return;
       e.preventDefault();
-      showQuickToast('Right-click menu is disabled during this examination.');
+      showQuickToast('Context menu is disabled during this examination.');
       reportSecurityEvent('context_menu_attempt', { source: 'contextmenu' });
     };
 
@@ -832,10 +945,15 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     };
 
     document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('webkitvisibilitychange', onVisibility);
     window.addEventListener('blur', onBlur);
+    window.addEventListener('orientationchange', onOrientationChange);
     document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeprint', onBeforePrint);
     window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('popstate', onPopState);
     document.addEventListener('copy', onCopy);
     document.addEventListener('cut', onCut);
     document.addEventListener('paste', onPaste);
@@ -845,11 +963,19 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
     window.addEventListener('keydown', onKeyDown, true);
 
     return () => {
+      document.body.classList.remove('exam-strict-active');
+      if (nativeActivated) disableNativeExamSecurity();
+      unsubscribeNative();
       document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('webkitvisibilitychange', onVisibility);
       window.removeEventListener('blur', onBlur);
+      window.removeEventListener('orientationchange', onOrientationChange);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeprint', onBeforePrint);
       window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('popstate', onPopState);
       document.removeEventListener('copy', onCopy);
       document.removeEventListener('cut', onCut);
       document.removeEventListener('paste', onPaste);
@@ -1082,8 +1208,21 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
                   {attempt.quiz.exam_category || 'EduVista Exam'}
                 </span>
                 {policy?.strict_mode && (
-                  <span className="inline-flex items-center gap-1 rounded bg-indigo-50 dark:bg-indigo-950/40 px-1.5 py-0.5 font-semibold text-indigo-700 dark:text-indigo-300">
-                    <ShieldCheck className="h-3 w-3" /> Strict Mode
+                  <span
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold ${
+                      deviceEnv.protection_level === 'native_secure'
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+                        : deviceEnv.protection_level === 'mobile_browser_limited' || deviceEnv.protection_level === 'webview_limited'
+                          ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                          : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300'
+                    }`}
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    {deviceEnv.protection_level === 'native_secure'
+                      ? 'Native Secure'
+                      : deviceEnv.protection_level === 'mobile_browser_limited' || deviceEnv.protection_level === 'webview_limited'
+                        ? 'Limited Mobile Mode'
+                        : 'Strict Mode'}
                   </span>
                 )}
                 {policy?.strict_mode && (
@@ -1097,16 +1236,18 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
                     Warnings: {violationCount}/{maxWarnings}
                   </span>
                 )}
-                <span
-                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium ${
-                    isFullscreen
-                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
-                      : 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
-                  }`}
-                >
-                  {isFullscreen ? <Maximize2 className="h-3 w-3" /> : <Minimize2 className="h-3 w-3" />}
-                  {isFullscreen ? 'Fullscreen' : 'Windowed'}
-                </span>
+                {deviceEnv.supports_fullscreen && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium ${
+                      isFullscreen
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+                        : 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                    }`}
+                  >
+                    {isFullscreen ? <Maximize2 className="h-3 w-3" /> : <Minimize2 className="h-3 w-3" />}
+                    {isFullscreen ? 'Fullscreen' : 'Windowed'}
+                  </span>
+                )}
               </div>
               <h1 className="font-display text-sm sm:text-base font-bold text-[#101B3D] dark:text-white truncate mt-0.5">
                 {attempt.quiz.title}
@@ -1114,7 +1255,7 @@ export function ExamsPage({ role, onNotify }: { role: AppRole; onNotify: (msg: s
             </div>
 
             <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-              {!isFullscreen && (policy?.require_fullscreen || policy?.strict_mode) && (
+              {deviceEnv.supports_fullscreen && !isFullscreen && (policy?.require_fullscreen || policy?.strict_mode) && (
                 <button
                   type="button"
                   onClick={requestFullscreenSafe}

@@ -376,6 +376,7 @@ export interface ExamSecuritySettings {
   require_fullscreen: boolean;
   max_tab_warnings: number;
   auto_submit_on_max_warnings: boolean;
+  allow_mobile_auto_submit?: boolean;
   disable_copy_paste: boolean;
   disable_context_menu: boolean;
   enable_watermark: boolean;
@@ -387,6 +388,7 @@ export const DEFAULT_STRICT_EXAM_SECURITY: ExamSecuritySettings = {
   require_fullscreen: true,
   max_tab_warnings: 3,
   auto_submit_on_max_warnings: true,
+  allow_mobile_auto_submit: false,
   disable_copy_paste: true,
   disable_context_menu: true,
   enable_watermark: true,

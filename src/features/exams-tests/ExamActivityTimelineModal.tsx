@@ -16,6 +16,12 @@ interface ActivityEvent {
   is_violation: boolean;
   violation_count: number;
   warning_number: number | null;
+  warning_count?: number;
+  device_type?: string;
+  browser?: string;
+  os_name?: string;
+  protection_level?: string;
+  event_timestamp?: string;
   submission_reason: string | null;
   metadata_json: Record<string, unknown>;
   created_at: string;
@@ -59,6 +65,12 @@ interface ActivityResponse {
     print_save_attempts: number;
     devtools_signals: number;
     display_capture_signals: number;
+    screenshot_events?: number;
+    screen_recording_events?: number;
+    app_background_events?: number;
+    multi_window_events?: number;
+    back_navigation_attempts?: number;
+    devices_used?: string[];
   };
   events: ActivityEvent[];
   disclaimer: string;
@@ -79,9 +91,18 @@ const EVENT_LABELS: Record<string, string> = {
   paste_attempt: 'Paste attempt detected',
   context_menu_attempt: 'Right-click context menu blocked',
   print_attempt: 'Print shortcut blocked',
+  before_print_attempt: 'Browser print dialog triggered',
   save_attempt: 'Save shortcut blocked',
   devtools_signal: 'Developer tools signal detected',
   display_capture_signal: 'Display capture signal detected',
+  screenshot_detected: 'Screenshot detected (Native OS)',
+  screen_recording_detected: 'Screen recording detected (Native OS)',
+  app_backgrounded: 'App moved to background',
+  multi_window_entered: 'Split-screen / multi-window detected',
+  back_navigation_attempt: 'Back navigation attempted',
+  orientation_change: 'Device orientation changed',
+  native_security_enabled: 'Native FLAG_SECURE / monitoring enabled',
+  native_security_unavailable: 'Native screenshot protection unavailable',
   exam_auto_submitted: 'Examination auto-submitted',
   exam_completed: 'Examination submitted',
 };
@@ -244,6 +265,22 @@ export function ExamActivityTimelineModal({
                 </div>
               </div>
 
+              {data.summary.devices_used && data.summary.devices_used.length > 0 && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 flex flex-wrap items-center gap-1.5">
+                  <span className="font-semibold text-slate-700">Device(s):</span>
+                  {data.summary.devices_used.map((d) => (
+                    <span key={d} className="rounded bg-white border border-slate-200 px-2 py-0.5 text-slate-700">
+                      {d}
+                    </span>
+                  ))}
+                  {((data.summary.screenshot_events || 0) > 0 || (data.summary.screen_recording_events || 0) > 0) && (
+                    <span className="ml-auto font-semibold text-rose-700">
+                      Native Capture Alerts: {(data.summary.screenshot_events || 0) + (data.summary.screen_recording_events || 0)}
+                    </span>
+                  )}
+                </div>
+              )}
+
               {/* Chronological Timeline */}
               <div>
                 <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600 mb-2">
@@ -260,7 +297,7 @@ export function ExamActivityTimelineModal({
                         <div className="flex items-start gap-2.5 min-w-0">
                           {ev.is_violation ? (
                             <AlertTriangle className="w-3.5 h-3.5 text-red-600 mt-0.5 shrink-0" />
-                          ) : ev.event_type === 'exam_completed' || ev.event_type === 'fullscreen_entered' ? (
+                          ) : ev.event_type === 'exam_completed' || ev.event_type === 'fullscreen_entered' || ev.event_type === 'native_security_enabled' ? (
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 mt-0.5 shrink-0" />
                           ) : (
                             <Clock className="w-3.5 h-3.5 text-slate-400 mt-0.5 shrink-0" />
@@ -274,13 +311,21 @@ export function ExamActivityTimelineModal({
                                 </span>
                               )}
                             </div>
-                            {ev.submission_reason && (
-                              <div className="text-[11px] text-slate-500">Reason: {formatReason(ev.submission_reason)}</div>
-                            )}
+                            <div className="text-[11px] text-slate-500 flex flex-wrap gap-x-2">
+                              {ev.device_type && ev.device_type !== 'unknown' && (
+                                <span>{ev.device_type} · {ev.browser || 'Browser'}</span>
+                              )}
+                              {ev.protection_level && (
+                                <span className="capitalize">{ev.protection_level.replace(/_/g, ' ')}</span>
+                              )}
+                              {ev.submission_reason && (
+                                <span>Reason: {formatReason(ev.submission_reason)}</span>
+                              )}
+                            </div>
                           </div>
                         </div>
                         <div className="text-[11px] text-slate-500 whitespace-nowrap shrink-0">
-                          {formatTime(ev.created_at)}
+                          {formatTime(ev.event_timestamp || ev.created_at)}
                         </div>
                       </div>
                     ))}

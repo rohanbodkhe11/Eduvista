@@ -528,4 +528,23 @@
     background: #FFFFFF !important;
     page-break-inside: avoid !important;
   }
+  body.exam-strict-active * {
+    visibility: hidden !important;
+  }
+  body.exam-strict-active::before {
+    visibility: visible !important;
+    content: "Printing is disabled during an active strict examination.";
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2rem;
+    font-size: 1.25rem;
+    font-weight: 700;
+    color: #101B3D;
+    background: #FFFFFF;
+    text-align: center;
+    z-index: 99999;
+  }
 }

@@ -2304,6 +2304,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
             { col: 'require_fullscreen', value: sec.require_fullscreen },
             { col: 'max_tab_warnings', value: sec.max_tab_warnings },
             { col: 'auto_submit_on_max_warnings', value: sec.auto_submit_on_max_warnings },
+            { col: 'allow_mobile_auto_submit', value: sec.allow_mobile_auto_submit },
             { col: 'disable_copy_paste', value: sec.disable_copy_paste },
             { col: 'disable_context_menu', value: sec.disable_context_menu },
             { col: 'enable_watermark', value: sec.enable_watermark },
@@ -2635,6 +2636,7 @@ export function registerExamsTestsRoutes(apiApp: Express, deps: ExamsTestsDeps) 
           if (d.security.require_fullscreen !== undefined) add('require_fullscreen', d.security.require_fullscreen);
           if (d.security.max_tab_warnings !== undefined) add('max_tab_warnings', d.security.max_tab_warnings);
           if (d.security.auto_submit_on_max_warnings !== undefined) add('auto_submit_on_max_warnings', d.security.auto_submit_on_max_warnings);
+          if (d.security.allow_mobile_auto_submit !== undefined) add('allow_mobile_auto_submit', d.security.allow_mobile_auto_submit);
           if (d.security.disable_copy_paste !== undefined) add('disable_copy_paste', d.security.disable_copy_paste);
           if (d.security.disable_context_menu !== undefined) add('disable_context_menu', d.security.disable_context_menu);
           if (d.security.enable_watermark !== undefined) add('enable_watermark', d.security.enable_watermark);

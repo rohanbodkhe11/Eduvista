@@ -312,6 +312,7 @@ export function ExamsTestsHub({ institutes, courses, subjects, batches, onNotify
         require_fullscreen: false,
         max_tab_warnings: 3,
         auto_submit_on_max_warnings: true,
+        allow_mobile_auto_submit: false,
         disable_copy_paste: false,
         disable_context_menu: false,
         enable_watermark: false,

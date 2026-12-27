@@ -213,6 +213,7 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['qz_req_fs', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS require_fullscreen boolean NOT NULL DEFAULT false`],
     ['qz_max_warn', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS max_tab_warnings integer NOT NULL DEFAULT 3`],
     ['qz_auto_sub_warn', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS auto_submit_on_max_warnings boolean NOT NULL DEFAULT true`],
+    ['qz_allow_mob_sub', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS allow_mobile_auto_submit boolean NOT NULL DEFAULT false`],
     ['qz_dis_copy', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS disable_copy_paste boolean NOT NULL DEFAULT false`],
     ['qz_dis_ctx', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS disable_context_menu boolean NOT NULL DEFAULT false`],
     ['qz_watermark', `ALTER TABLE public.quizzes ADD COLUMN IF NOT EXISTS enable_watermark boolean NOT NULL DEFAULT false`],
@@ -370,20 +371,75 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
           'paste_attempt',
           'context_menu_attempt',
           'print_attempt',
+          'before_print_attempt',
           'save_attempt',
           'devtools_signal',
           'display_capture_signal',
+          'screenshot_detected',
+          'screen_recording_detected',
+          'app_backgrounded',
+          'multi_window_entered',
+          'back_navigation_attempt',
+          'orientation_change',
+          'native_security_enabled',
+          'native_security_unavailable',
           'exam_auto_submitted',
           'exam_completed'
         )),
       is_violation boolean NOT NULL DEFAULT false,
       violation_count integer NOT NULL DEFAULT 0,
       warning_number integer,
+      warning_count integer NOT NULL DEFAULT 0,
+      examination_id uuid,
+      device_type text NOT NULL DEFAULT 'unknown',
+      browser text NOT NULL DEFAULT 'unknown',
+      os_name text NOT NULL DEFAULT 'unknown',
+      protection_level text NOT NULL DEFAULT 'desktop_browser',
+      event_timestamp timestamptz NOT NULL DEFAULT now(),
       submission_reason text,
       metadata_json jsonb NOT NULL DEFAULT '{}'::jsonb,
       created_at timestamptz NOT NULL DEFAULT now()
     )
   `);
+
+  const ealAlters: Array<[string, string]> = [
+    ['eal_exam_id', `ALTER TABLE public.exam_activity_logs ADD COLUMN IF NOT EXISTS examination_id uuid`],
+    ['eal_device_type', `ALTER TABLE public.exam_activity_logs ADD COLUMN IF NOT EXISTS device_type text NOT NULL DEFAULT 'unknown'`],
+    ['eal_browser', `ALTER TABLE public.exam_activity_logs ADD COLUMN IF NOT EXISTS browser text NOT NULL DEFAULT 'unknown'`],
+    ['eal_os_name', `ALTER TABLE public.exam_activity_logs ADD COLUMN IF NOT EXISTS os_name text NOT NULL DEFAULT 'unknown'`],
+    ['eal_prot_level', `ALTER TABLE public.exam_activity_logs ADD COLUMN IF NOT EXISTS protection_level text NOT NULL DEFAULT 'desktop_browser'`],
+    ['eal_ev_ts', `ALTER TABLE public.exam_activity_logs ADD COLUMN IF NOT EXISTS event_timestamp timestamptz NOT NULL DEFAULT now()`],
+    ['eal_warn_cnt', `ALTER TABLE public.exam_activity_logs ADD COLUMN IF NOT EXISTS warning_count integer NOT NULL DEFAULT 0`],
+    [
+      'eal_event_type_check',
+      `DO $$
+       DECLARE c_name text;
+       BEGIN
+         FOR c_name IN
+           SELECT conname FROM pg_constraint
+           WHERE conrelid = 'public.exam_activity_logs'::regclass
+             AND contype = 'c'
+             AND pg_get_constraintdef(oid) LIKE '%event_type%'
+         LOOP
+           EXECUTE format('ALTER TABLE public.exam_activity_logs DROP CONSTRAINT %I', c_name);
+         END LOOP;
+         ALTER TABLE public.exam_activity_logs
+           ADD CONSTRAINT exam_activity_logs_event_type_check
+           CHECK (event_type IN (
+             'exam_started','exam_resumed','fullscreen_entered','fullscreen_exited','fullscreen_denied',
+             'tab_hidden','window_blur','tab_returned','page_hide','copy_attempt','cut_attempt',
+             'paste_attempt','context_menu_attempt','print_attempt','before_print_attempt','save_attempt',
+             'devtools_signal','display_capture_signal','screenshot_detected','screen_recording_detected',
+             'app_backgrounded','multi_window_entered','back_navigation_attempt','orientation_change',
+             'native_security_enabled','native_security_unavailable','exam_auto_submitted','exam_completed'
+           ));
+       EXCEPTION WHEN duplicate_object THEN NULL;
+       END $$;`,
+    ],
+  ];
+  for (const [label, sql] of ealAlters) {
+    await safeQuery(pool, label, sql);
+  }
 
   await safeQuery(
     pool,
@@ -416,6 +472,7 @@ async function runExamsSchemaSteps(pool: Pool): Promise<void> {
     ['idx_eq_question', `CREATE INDEX IF NOT EXISTS idx_exam_questions_question ON public.exam_questions(question_id)`],
     ['idx_eal_attempt_time', `CREATE INDEX IF NOT EXISTS idx_exam_activity_logs_attempt_time ON public.exam_activity_logs(attempt_id, created_at ASC)`],
     ['idx_eal_quiz_student', `CREATE INDEX IF NOT EXISTS idx_exam_activity_logs_quiz_student ON public.exam_activity_logs(quiz_id, student_id)`],
+    ['idx_eal_device_time', `CREATE INDEX IF NOT EXISTS idx_exam_activity_logs_device_time ON public.exam_activity_logs(device_type, event_timestamp DESC)`],
     ['idx_spa_student_time', `CREATE INDEX IF NOT EXISTS idx_practice_attempts_student_time ON public.student_practice_attempts(student_id, started_at DESC)`],
     ['idx_spa_scope', `CREATE INDEX IF NOT EXISTS idx_practice_attempts_scope ON public.student_practice_attempts(exam_name, subject_name, chapter_name, status)`],
     ['idx_spqh_student', `CREATE INDEX IF NOT EXISTS idx_practice_qhist_student ON public.student_practice_question_history(student_id, last_attempted_at DESC)`],

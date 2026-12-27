@@ -28,20 +28,73 @@ export const EXAM_EVENT_TYPES = [
   'paste_attempt',
   'context_menu_attempt',
   'print_attempt',
+  'before_print_attempt',
   'save_attempt',
   'devtools_signal',
   'display_capture_signal',
+  'screenshot_detected',
+  'screen_recording_detected',
+  'app_backgrounded',
+  'multi_window_entered',
+  'back_navigation_attempt',
+  'orientation_change',
+  'native_security_enabled',
+  'native_security_unavailable',
   'exam_auto_submitted',
   'exam_completed',
 ] as const;
 
 export type ExamEventType = (typeof EXAM_EVENT_TYPES)[number];
 
+export const EXAM_DEVICE_TYPES = [
+  'desktop',
+  'laptop',
+  'android_browser',
+  'android_native',
+  'android_webview',
+  'ios_safari',
+  'ios_native',
+  'ios_webview',
+  'tablet',
+  'unknown',
+] as const;
+
+export type ExamDeviceType = (typeof EXAM_DEVICE_TYPES)[number];
+
+export const EXAM_PROTECTION_LEVELS = [
+  'native_secure',
+  'desktop_browser',
+  'mobile_browser_limited',
+  'webview_limited',
+] as const;
+
+export type ExamProtectionLevel = (typeof EXAM_PROTECTION_LEVELS)[number];
+
 const VIOLATION_EVENT_SET = new Set<ExamEventType>([
   'tab_hidden',
   'window_blur',
   'fullscreen_exited',
   'page_hide',
+  'screenshot_detected',
+  'screen_recording_detected',
+  'app_backgrounded',
+  'multi_window_entered',
+]);
+
+// High-confidence OS/native violations that remain reliable on mobile devices
+const NATIVE_RELIABLE_VIOLATIONS = new Set<ExamEventType>([
+  'screenshot_detected',
+  'screen_recording_detected',
+  'app_backgrounded',
+  'multi_window_entered',
+]);
+
+const MOBILE_BROWSER_DEVICE_SET = new Set<ExamDeviceType>([
+  'android_browser',
+  'android_webview',
+  'ios_safari',
+  'ios_webview',
+  'tablet',
 ]);
 
 export interface ExamSecurityPolicy {
@@ -49,6 +102,7 @@ export interface ExamSecurityPolicy {
   require_fullscreen: boolean;
   max_tab_warnings: number;
   auto_submit_on_max_warnings: boolean;
+  allow_mobile_auto_submit: boolean;
   disable_copy_paste: boolean;
   disable_context_menu: boolean;
   enable_watermark: boolean;
@@ -58,12 +112,15 @@ export interface ExamSecurityPolicy {
 /**
  * Sensible strict defaults applied only to NEWLY created exams.
  * Existing published exams retain their stored column values (false by default).
+ * allow_mobile_auto_submit defaults to FALSE so unreliable mobile browser signals
+ * never automatically fail students.
  */
 export const DEFAULT_NEW_EXAM_SECURITY: ExamSecurityPolicy = {
   strict_mode: true,
   require_fullscreen: true,
   max_tab_warnings: 3,
   auto_submit_on_max_warnings: true,
+  allow_mobile_auto_submit: false,
   disable_copy_paste: true,
   disable_context_menu: true,
   enable_watermark: true,
@@ -78,6 +135,7 @@ export function extractSecurityPolicy(row: Record<string, any> | null | undefine
     require_fullscreen: Boolean(row?.require_fullscreen),
     max_tab_warnings: maxTabWarnings,
     auto_submit_on_max_warnings: row?.auto_submit_on_max_warnings !== false,
+    allow_mobile_auto_submit: Boolean(row?.allow_mobile_auto_submit),
     disable_copy_paste: Boolean(row?.disable_copy_paste),
     disable_context_menu: Boolean(row?.disable_context_menu),
     enable_watermark: Boolean(row?.enable_watermark),
@@ -90,6 +148,7 @@ export const examSecurityInputSchema = z.object({
   require_fullscreen: z.boolean().optional(),
   max_tab_warnings: z.coerce.number().int().min(1).max(20).optional(),
   auto_submit_on_max_warnings: z.boolean().optional(),
+  allow_mobile_auto_submit: z.boolean().optional(),
   disable_copy_paste: z.boolean().optional(),
   disable_context_menu: z.boolean().optional(),
   enable_watermark: z.boolean().optional(),
@@ -104,6 +163,7 @@ export function resolveNewExamSecurity(input: z.infer<typeof examSecurityInputSc
       require_fullscreen: false,
       max_tab_warnings: Math.min(20, Math.max(1, input.max_tab_warnings ?? 3)),
       auto_submit_on_max_warnings: input.auto_submit_on_max_warnings ?? false,
+      allow_mobile_auto_submit: false,
       disable_copy_paste: input.disable_copy_paste ?? false,
       disable_context_menu: input.disable_context_menu ?? false,
       enable_watermark: input.enable_watermark ?? false,
@@ -115,6 +175,7 @@ export function resolveNewExamSecurity(input: z.infer<typeof examSecurityInputSc
     require_fullscreen: input.require_fullscreen ?? DEFAULT_NEW_EXAM_SECURITY.require_fullscreen,
     max_tab_warnings: Math.min(20, Math.max(1, input.max_tab_warnings ?? DEFAULT_NEW_EXAM_SECURITY.max_tab_warnings)),
     auto_submit_on_max_warnings: input.auto_submit_on_max_warnings ?? DEFAULT_NEW_EXAM_SECURITY.auto_submit_on_max_warnings,
+    allow_mobile_auto_submit: input.allow_mobile_auto_submit ?? DEFAULT_NEW_EXAM_SECURITY.allow_mobile_auto_submit,
     disable_copy_paste: input.disable_copy_paste ?? DEFAULT_NEW_EXAM_SECURITY.disable_copy_paste,
     disable_context_menu: input.disable_context_menu ?? DEFAULT_NEW_EXAM_SECURITY.disable_context_menu,
     enable_watermark: input.enable_watermark ?? DEFAULT_NEW_EXAM_SECURITY.enable_watermark,
@@ -133,16 +194,23 @@ export async function logExamActivityServer(
     is_violation?: boolean;
     violation_count?: number;
     warning_number?: number | null;
+    device_type?: ExamDeviceType;
+    browser?: string;
+    os_name?: string;
+    protection_level?: ExamProtectionLevel;
     submission_reason?: string | null;
     metadata?: Record<string, unknown>;
   }
 ): Promise<void> {
   try {
+    const vCount = Number(entry.violation_count || 0);
     await db.query(
       `INSERT INTO public.exam_activity_logs (
-         quiz_id, attempt_id, student_id, institute_id, event_type,
-         is_violation, violation_count, warning_number, submission_reason, metadata_json
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`,
+         quiz_id, examination_id, attempt_id, student_id, institute_id, event_type,
+         is_violation, violation_count, warning_count, warning_number,
+         device_type, browser, os_name, protection_level, event_timestamp,
+         submission_reason, metadata_json
+       ) VALUES ($1,$1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,$12,now(),$13,$14::jsonb)`,
       [
         entry.quiz_id,
         entry.attempt_id,
@@ -150,8 +218,12 @@ export async function logExamActivityServer(
         entry.institute_id || null,
         entry.event_type,
         Boolean(entry.is_violation),
-        Number(entry.violation_count || 0),
+        vCount,
         entry.warning_number ?? null,
+        entry.device_type || 'unknown',
+        String(entry.browser || 'unknown').slice(0, 64),
+        String(entry.os_name || 'unknown').slice(0, 48),
+        entry.protection_level || 'desktop_browser',
         entry.submission_reason || null,
         JSON.stringify(entry.metadata || {}),
       ]
@@ -171,10 +243,18 @@ export function sanitizeEventMetadata(raw: unknown): Record<string, unknown> {
     'screen_h',
     'visibility',
     'fullscreen',
+    'fullscreen_supported',
     'key',
     'reason',
     'device',
+    'device_type',
+    'browser',
+    'os_name',
+    'protection_level',
+    'orientation',
     'online',
+    'native_bridge',
+    'is_recording',
   ]);
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
@@ -378,6 +458,10 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
 
       const schema = z.object({
         event_type: z.enum(EXAM_EVENT_TYPES),
+        device_type: z.enum(EXAM_DEVICE_TYPES).optional(),
+        browser: z.string().max(64).optional(),
+        os_name: z.string().max(48).optional(),
+        protection_level: z.enum(EXAM_PROTECTION_LEVELS).optional(),
         metadata: z.record(z.string(), z.unknown()).optional(),
       });
       const parsed = schema.safeParse(req.body);
@@ -388,6 +472,13 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
 
       const eventType = parsed.data.event_type;
       const meta = sanitizeEventMetadata(parsed.data.metadata);
+      const deviceType: ExamDeviceType = parsed.data.device_type || 'unknown';
+      const browserName = (parsed.data.browser || String(meta.browser || 'unknown')).slice(0, 64);
+      const osName = (parsed.data.os_name || String(meta.os_name || 'unknown')).slice(0, 48);
+      const protectionLevel: ExamProtectionLevel =
+        parsed.data.protection_level ||
+        (MOBILE_BROWSER_DEVICE_SET.has(deviceType) ? 'mobile_browser_limited' : 'desktop_browser');
+
       const pool = requirePool();
       await ensureExamsTestsSchema(pool);
 
@@ -396,7 +487,8 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
         await client.query('BEGIN');
         const attRes = await client.query(
           `SELECT qa.id, qa.quiz_id, qa.student_id, qa.institute_id, qa.status, qa.violation_count,
-                  qz.strict_mode, qz.max_tab_warnings, qz.auto_submit_on_max_warnings, qz.enable_activity_monitoring
+                  qz.strict_mode, qz.max_tab_warnings, qz.auto_submit_on_max_warnings,
+                  qz.allow_mobile_auto_submit, qz.enable_activity_monitoring
            FROM public.quiz_attempts qa
            JOIN public.quizzes qz ON qz.id = qa.quiz_id
            WHERE qa.id = $1
@@ -420,6 +512,7 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
             recorded: false,
             attempt_closed: true,
             violation_count: Number(att.violation_count || 0),
+            warning_count: Number(att.violation_count || 0),
           });
           return;
         }
@@ -427,6 +520,22 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
         const policy = extractSecurityPolicy(att);
         const maxWarnings = policy.max_tab_warnings;
         const currentViolations = Number(att.violation_count || 0);
+        const isMobileBrowser = MOBILE_BROWSER_DEVICE_SET.has(deviceType);
+
+        // Determine whether this signal is reliable enough to count as a formal violation
+        // (avoids punishing students for soft-keyboard blur or unsupported iOS fullscreen).
+        const isUnreliableMobileEvent =
+          isMobileBrowser &&
+          ((eventType === 'window_blur' && !NATIVE_RELIABLE_VIOLATIONS.has(eventType)) ||
+            (eventType === 'fullscreen_exited' && meta.fullscreen_supported === false));
+
+        // Only allow auto-submit when policy allows it AND either:
+        //  - it is a desktop browser or native verified event, OR
+        //  - the exam owner explicitly enabled allow_mobile_auto_submit
+        const canAutoSubmitForEvent =
+          policy.strict_mode &&
+          policy.auto_submit_on_max_warnings &&
+          (!isMobileBrowser || NATIVE_RELIABLE_VIOLATIONS.has(eventType) || policy.allow_mobile_auto_submit);
 
         // Hard cap per attempt to prevent log flooding
         const cntRes = await client.query(
@@ -439,9 +548,10 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
             recorded: false,
             capped: true,
             violation_count: currentViolations,
+            warning_count: currentViolations,
             max_warnings: maxWarnings,
             warning_number: null,
-            should_auto_submit: policy.strict_mode && policy.auto_submit_on_max_warnings && currentViolations >= maxWarnings,
+            should_auto_submit: canAutoSubmitForEvent && currentViolations >= maxWarnings,
             auto_submit_policy: policy.auto_submit_on_max_warnings,
           });
           return;
@@ -460,27 +570,29 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
             recorded: false,
             deduplicated: true,
             violation_count: currentViolations,
+            warning_count: currentViolations,
             max_warnings: maxWarnings,
             warning_number: null,
-            should_auto_submit: policy.strict_mode && policy.auto_submit_on_max_warnings && currentViolations >= maxWarnings,
+            should_auto_submit: false,
             auto_submit_policy: policy.auto_submit_on_max_warnings,
           });
           return;
         }
 
-        // Smart coalescing: browser often fires blur + visibilitychange + fullscreenchange together
-        // for a single tab-switch/alt-tab. Count at most 1 violation per 2.5s window.
+        // Smart coalescing: browsers often fire blur + visibilitychange + pagehide + fullscreenchange
+        // together for a single app/tab switch. Count at most 1 violation per 3.0s window.
         let isViolation = false;
         let nextViolationCount = currentViolations;
         let warningNumber: number | null = null;
         let coalesced = false;
 
-        if (policy.strict_mode && VIOLATION_EVENT_SET.has(eventType)) {
+        if (policy.strict_mode && VIOLATION_EVENT_SET.has(eventType) && !isUnreliableMobileEvent) {
+          const coalesceWindow = NATIVE_RELIABLE_VIOLATIONS.has(eventType) ? '1500 milliseconds' : '3000 milliseconds';
           const recentVioRes = await client.query(
             `SELECT 1 FROM public.exam_activity_logs
-             WHERE attempt_id = $1 AND is_violation = true AND created_at > now() - interval '2500 milliseconds'
+             WHERE attempt_id = $1 AND is_violation = true AND created_at > now() - $2::interval
              LIMIT 1`,
-            [att.id]
+            [att.id, coalesceWindow]
           );
           if (recentVioRes.rows.length === 0) {
             isViolation = true;
@@ -499,9 +611,10 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
         if (shouldLog) {
           await client.query(
             `INSERT INTO public.exam_activity_logs (
-               quiz_id, attempt_id, student_id, institute_id, event_type,
-               is_violation, violation_count, warning_number, metadata_json
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
+               quiz_id, examination_id, attempt_id, student_id, institute_id, event_type,
+               is_violation, violation_count, warning_count, warning_number,
+               device_type, browser, os_name, protection_level, event_timestamp, metadata_json
+             ) VALUES ($1,$1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,$12,now(),$13::jsonb)`,
             [
               att.quiz_id,
               att.id,
@@ -511,6 +624,10 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
               isViolation,
               nextViolationCount,
               warningNumber,
+              deviceType,
+              browserName,
+              osName,
+              protectionLevel,
               JSON.stringify(meta),
             ]
           );
@@ -521,11 +638,14 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
           recorded: shouldLog,
           coalesced,
           is_violation: isViolation,
+          unreliable_mobile_signal: isUnreliableMobileEvent,
           violation_count: nextViolationCount,
+          warning_count: nextViolationCount,
           max_warnings: maxWarnings,
           warning_number: warningNumber,
-          should_auto_submit: policy.strict_mode && policy.auto_submit_on_max_warnings && nextViolationCount >= maxWarnings,
+          should_auto_submit: isViolation && canAutoSubmitForEvent && nextViolationCount >= maxWarnings,
           auto_submit_policy: policy.auto_submit_on_max_warnings,
+          allow_mobile_auto_submit: policy.allow_mobile_auto_submit,
         });
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
@@ -580,10 +700,12 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
       }
 
       const logsRes = await pool.query(
-        `SELECT id, event_type, is_violation, violation_count, warning_number, submission_reason, metadata_json, created_at
+        `SELECT id, event_type, is_violation, violation_count, warning_count, warning_number,
+                device_type, browser, os_name, protection_level, event_timestamp,
+                submission_reason, metadata_json, created_at
          FROM public.exam_activity_logs
          WHERE attempt_id = $1
-         ORDER BY created_at ASC`,
+         ORDER BY COALESCE(event_timestamp, created_at) ASC`,
         [att.id]
       );
 
@@ -595,8 +717,17 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
       let printSaveCount = 0;
       let devtoolsCount = 0;
       let displayCaptureCount = 0;
+      let screenshotCount = 0;
+      let screenRecordingCount = 0;
+      let appBackgroundCount = 0;
+      let multiWindowCount = 0;
+      let backNavCount = 0;
+      const devicesSeen = new Set<string>();
 
       for (const row of logsRes.rows) {
+        if (row.device_type && row.device_type !== 'unknown') {
+          devicesSeen.add(`${row.device_type} · ${row.browser || 'Browser'}`);
+        }
         switch (row.event_type) {
           case 'tab_hidden':
           case 'page_hide':
@@ -617,6 +748,7 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
             contextMenuCount++;
             break;
           case 'print_attempt':
+          case 'before_print_attempt':
           case 'save_attempt':
             printSaveCount++;
             break;
@@ -625,6 +757,21 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
             break;
           case 'display_capture_signal':
             displayCaptureCount++;
+            break;
+          case 'screenshot_detected':
+            screenshotCount++;
+            break;
+          case 'screen_recording_detected':
+            screenRecordingCount++;
+            break;
+          case 'app_backgrounded':
+            appBackgroundCount++;
+            break;
+          case 'multi_window_entered':
+            multiWindowCount++;
+            break;
+          case 'back_navigation_attempt':
+            backNavCount++;
             break;
           default:
             break;
@@ -669,10 +816,16 @@ export function registerExamSecurityRoutes(apiApp: Express, deps: ExamSecurityDe
           print_save_attempts: printSaveCount,
           devtools_signals: devtoolsCount,
           display_capture_signals: displayCaptureCount,
+          screenshot_events: screenshotCount,
+          screen_recording_events: screenRecordingCount,
+          app_background_events: appBackgroundCount,
+          multi_window_events: multiWindowCount,
+          back_navigation_attempts: backNavCount,
+          devices_used: Array.from(devicesSeen),
         },
         events: logsRes.rows,
         disclaimer:
-          'Browser activity events are automated signals recorded for faculty review. They should not be treated on their own as confirmed misconduct.',
+          'Security events combine native app signals (where installed) and browser activity signals for faculty review. Mobile browsers cannot block OS-level screenshots; automated signals alone should not be treated as confirmed misconduct.',
       });
     })
   );

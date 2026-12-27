@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ExamSecuritySettings } from '../../types/erp';
+import { detectExamDeviceEnvironment } from '../../utils/examDeviceSecurity';
 
 export interface PrecheckExamData {
   id: string;
@@ -81,6 +82,7 @@ export function StrictExamInstructions({
   onConfirmStart,
 }: Props) {
   const [accepted, setAccepted] = useState(false);
+  const deviceEnv = detectExamDeviceEnvironment();
 
   return (
     <div className="fixed inset-0 z-50 h-[100dvh] w-full bg-slate-950/95 text-slate-900 overflow-y-auto">
@@ -210,16 +212,30 @@ export function StrictExamInstructions({
               </ol>
             </div>
 
-            {/* Honest Browser Limitations Note */}
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] sm:text-xs text-slate-600 space-y-1">
-              <div className="font-semibold text-slate-700 flex items-center gap-1.5">
-                <Maximize2 className="w-3.5 h-3.5" /> Security & Privacy Notice
+            {/* Honest Device-Specific Protection & Limitations Notice */}
+            <div
+              className={`rounded-xl border p-3 text-[11px] sm:text-xs space-y-1 ${
+                deviceEnv.protection_level === 'native_secure'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  : deviceEnv.protection_level === 'mobile_browser_limited' || deviceEnv.protection_level === 'webview_limited'
+                    ? 'border-amber-200 bg-amber-50 text-amber-900'
+                    : 'border-slate-200 bg-slate-50 text-slate-600'
+              }`}
+            >
+              <div className="font-semibold flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5">
+                  <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                  {deviceEnv.summary_label}
+                </span>
+                <span className="text-[10px] font-medium opacity-80">
+                  {deviceEnv.os_name} · {deviceEnv.browser}
+                </span>
               </div>
               <p>
-                {exam.security.require_fullscreen
+                {exam.security.require_fullscreen && deviceEnv.supports_fullscreen
                   ? 'Clicking Start Examination will request browser fullscreen mode. '
                   : ''}
-                Browser activity events (such as tab switches, fullscreen exits, or copy attempts) are logged server-side for faculty review. Please note that no web browser can guarantee prevention or detection of operating-system screenshots, external cameras, or external recording software.
+                {deviceEnv.honest_notice}
               </p>
             </div>
 
